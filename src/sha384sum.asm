@@ -1,27 +1,19 @@
-; src/sha384sum.asm -- compute a SHA-384 digest, coreutils output format.
-; Usage: sha384sum [FILE]   (reads stdin when no FILE is given)
+; src/sha384sum.asm -- sha384sum(1): print or (-c) verify SHA-384 digests.
+; The digest is computed in-process; include/digest.inc has the command line.
 
     %include "include/sysdefs.inc"
 
-    %define RBUF_SIZE 65536
+    %define PROG "sha384sum"
+    %define DG_LEN 48
+    %define DG_BLOCK 128
+
+    %include "include/digest.inc"
 
 section .bss
-    H        resq 8                     ;running hash state
-    W        resq 80                    ;message schedule
-    blk      resb 128                   ;current 128-byte block
-    blkfill  resq 1                     ;bytes buffered in blk
-    total    resq 1                     ;message length in bytes
-    lenbuf   resb 16                    ;128-bit big-endian length
-    rbuf     resb RBUF_SIZE             ;read buffer
-    hexbuf   resb 128                   ;hex digest text
-    fname    resq 1                     ;displayed file name pointer
-    fd       resq 1                     ;input file descriptor
-    n_ops    resq 1
-    op_idx   resq 1
-    argv1    resq 1
-    exit_status resq 1
+    H           resq 8                  ;running hash state
+    W           resq 80                 ;message schedule
 
-section .data
+section .rodata
 sha_init:
     dq 0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939
     dq 0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4
@@ -46,177 +38,29 @@ sha_k:
     dq 0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b
     dq 0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c
     dq 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
-    hexchars db "0123456789abcdef"
-    two_spaces db "  "
-    dash db "-", 0
-    newline db 10
-    err_open db "sha384sum cannot open input", 10
-    err_open_len equ $ - err_open
 
 section .text
-global _start
 
-_start:
-    mov     rax, [rsp]                  ;argc
-    lea     rcx, [rsp + 16]             ;&argv[1]
-    mov     [argv1], rcx
-    dec     rax                         ;operand count
-    mov     [n_ops], rax
-    mov     qword [op_idx], 0
-    mov     qword [exit_status], 0
-    test    rax, rax
-    jz      .stdin_only
-.loop:
-    mov     rax, [op_idx]
-    cmp     rax, [n_ops]
-    jge     .done
-    mov     rcx, [argv1]
-    mov     rsi, [rcx + rax*8]
-    call    hash_one
-    inc     qword [op_idx]
-    jmp     .loop
-.done:
-    mov     rdi, [exit_status]
-    mov     rax, SYS_EXIT
-    syscall
-.stdin_only:
-    mov     rsi, dash
-    call    hash_one
-    mov     rdi, [exit_status]
-    mov     rax, SYS_EXIT
-    syscall
+digest_init:
+    mov     rsi, sha_init
+    mov     rdi, H
+    mov     ecx, 8
+    rep     movsq
+    ret
 
-; hash_one: rsi -> file name ("-" = stdin); hash it and print "HEX  NAME"
-hash_one:
-    mov     [fname], rsi
-    cmp     byte [rsi], '-'
-    jne     .open
-    cmp     byte [rsi + 1], 0
-    jne     .open
-    mov     qword [fd], 0
-    jmp     .run
-.open:
-    mov     rax, SYS_OPEN
-    mov     rdi, rsi
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
-    test    rax, rax
-    js      .open_failed
-    mov     [fd], rax
-.run:
-    call    sha_init_state
-.read_loop:
-    mov     rax, SYS_READ
-    mov     rdi, [fd]
-    mov     rsi, rbuf
-    mov     rdx, RBUF_SIZE
-    syscall
-    test    rax, rax
-    js      .open_failed
-    jz      .finish
-    add     [total], rax
-    mov     r12, rax
-    xor     r13, r13
-.feed:
-    cmp     r13, r12
-    jge     .read_loop
-    mov     al, [rbuf + r13]
-    call    append_byte
-    inc     r13
-    jmp     .feed
-.finish:
-    call    sha_pad
-
-    xor     rcx, rcx
-    mov     rdi, hexbuf
-.hword:
+digest_final:
+    md_pad  16, be
+    xor     ecx, ecx
+.word:
     mov     rax, [H + rcx*8]
-    mov     rdx, 16
-.hnib:
-    rol     rax, 4
-    mov     rbx, rax
-    and     rbx, 0xf
-    mov     bl, [hexchars + rbx]
-    mov     [rdi], bl
-    inc     rdi
-    dec     rdx
-    jnz     .hnib
-    inc     rcx
-    cmp     rcx, 6
-    jl      .hword
-
-    write   STDOUT_FILENO, hexbuf, 96
-    write   STDOUT_FILENO, two_spaces, 2
-    mov     rsi, [fname]
-    call    strlen
-    write   STDOUT_FILENO, [fname], rbx
-    write   STDOUT_FILENO, newline, 1
-
-    cmp     qword [fd], 0
-    je      .ret
-    mov     rax, SYS_CLOSE
-    mov     rdi, [fd]
-    syscall
-.ret:
-    ret
-.open_failed:
-    write   STDERR_FILENO, err_open, err_open_len
-    mov     qword [exit_status], 1
-    ret
-
-sha_init_state:
-    xor     rcx, rcx
-.l:
-    mov     rax, [sha_init + rcx*8]
-    mov     [H + rcx*8], rax
-    inc     rcx
-    cmp     rcx, 8
-    jl      .l
-    mov     qword [blkfill], 0
-    mov     qword [total], 0
-    ret
-
-append_byte:
-    push    rbx
-    mov     rbx, [blkfill]
-    mov     [blk + rbx], al
-    inc     rbx
-    cmp     rbx, 128
-    jne     .store
-    call    process_block
-    xor     rbx, rbx
-.store:
-    mov     [blkfill], rbx
-    pop     rbx
-    ret
-
-sha_pad:
-    xor     rax, rax
-    mov     [lenbuf], rax
-    mov     rax, [total]
-    shl     rax, 3
     bswap   rax
-    mov     [lenbuf + 8], rax
-    mov     al, 0x80
-    call    append_byte
-.pad:
-    cmp     qword [blkfill], 112
-    je      .len
-    xor     al, al
-    call    append_byte
-    jmp     .pad
-.len:
-    xor     rcx, rcx
-.lb:
-    mov     al, [lenbuf + rcx]
-    call    append_byte
-    inc     rcx
-    cmp     rcx, 16
-    jl      .lb
+    mov     [dg_out + rcx*8], rax
+    inc     ecx
+    cmp     ecx, 6
+    jb      .word
     ret
 
-process_block:
+digest_block:
     push    rax
     push    rbx
     push    rcx
@@ -233,7 +77,7 @@ process_block:
 
     xor     rcx, rcx
 .load:
-    mov     rax, [blk + rcx*8]
+    mov     rax, [dg_blk + rcx*8]
     bswap   rax
     mov     [W + rcx*8], rax
     inc     rcx

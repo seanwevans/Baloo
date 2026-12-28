@@ -891,10 +891,6 @@ bob\ttty1\t1234567891'
   assert_output "at_ok"
 }
 
-@test "b2sum — BLAKE2b digest" {
-  skip "known bug: b2sum exits 1 without producing a digest"
-}
-
 @test "base32 — encodes like coreutils" {
   printf 'hello world\n' >"$TMP/f"
   run "$BIN/base32" "$TMP/f"
