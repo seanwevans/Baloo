@@ -1,222 +1,142 @@
-; src/expand.asm -- expand(1): convert tabs to spaces. -t N uses a uniform
-; tab width; -t a,b,c uses an explicit list of tab stops (single spaces past
-; the last one). Backspaces move the column back by one.
+; src/expand.asm -- expand(1): convert tabs to spaces.
+; Usage: expand [-i] [-t N | -t N1,N2,...] [FILE...]
+;   -i  only the tabs before the first other character of a line
+;   -t  a tab every N columns (default 8), or just at those given; a tab past
+;       the last of them becomes one space
 
     %include "include/sysdefs.inc"
 
-    %define BUFSZ 65536
+    %define PROG "expand"
+
+    %include "include/util.inc"
+    %include "include/tabstops.inc"
+
+    %define BUFFER_SIZE 65536
 
 section .bss
-    in_buffer   resb BUFSZ
-    out_buffer  resb BUFSZ
-    stops       resq 256
-    nstops      resq 1
-    tabn        resq 1
-    uniform     resb 1
-    col         resq 1
-    out_pos     resq 1
-    fd          resq 1
+    buffer      resb BUFFER_SIZE
+    opt_i       resb 1
+    status      resb 1
+
+section .rodata
+    optstring   db "it:", 0
+    dash        db "-", 0
 
 section .text
-global      _start
+global _start
 
+; r12 = column, r13 = file name, r14 = bytes left in the buffer, r15 = cursor,
+; rbx = fd, ebp = still converting on this line
 _start:
-    mov         byte [uniform], 1
-    mov         qword [tabn], 8
-    mov         qword [nstops], 0
-    mov         qword [col], 0
-    mov         qword [out_pos], 0
-    mov         qword [fd], STDIN_FILENO
-
-    mov         r12, [rsp]              ;argc
-    lea         r13, [rsp + 16]         ;&argv[1]
-    dec         r12
-
-parse:
-    cmp         r12, 0
-    je          run
-    mov         rdi, [r13]
-    cmp         byte [rdi], '-'
-    jne         .file
-    cmp         byte [rdi + 1], 0
-    je          .file                   ;lone "-" is stdin
-    cmp         byte [rdi + 1], 't'
-    jne         .next                   ;ignore other options
-    cmp         byte [rdi + 2], 0
-    jne         .attached
-    add         r13, 8                  ;"-t" LIST
-    dec         r12
-    mov         rdi, [r13]
-    call        parse_tablist
-    jmp         .next
-.attached:
-    lea         rdi, [rdi + 2]          ;"-tLIST"
-    call        parse_tablist
-    jmp         .next
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    cmp     al, 'i'
+    je      .initial
+    cmp     al, 't'
+    jne     .usage
+    mov     rdi, [opt_arg]
+    call    add_stops
+    jc      .badstop
+    jmp     .options
+.initial:
+    mov     byte [opt_i], 1
+    jmp     .options
+.parsed:
+    xor     r12d, r12d
+    mov     ebp, 1
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
 .file:
-    cmp         byte [rdi], '-'
-    je          .next                   ;"-" -> keep stdin
-    mov         rsi, rdi
-    mov         rdi, STDIN_FILENO
-    call        open_file
-    mov         [fd], rax
-.next:
-    add         r13, 8
-    dec         r12
-    jmp         parse
-
-run:
+    mov     r13, rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
+    mov     rbx, rax
 .read:
-    mov         rax, SYS_READ
-    mov         rdi, [fd]
-    mov         rsi, in_buffer
-    mov         rdx, BUFSZ
+    xor     eax, eax
+    mov     rdi, rbx
+    mov     rsi, buffer
+    mov     edx, BUFFER_SIZE
     syscall
-    cmp         rax, 0
-    jle         .eof
-    mov         r14, rax                ;bytes read
-    xor         rbx, rbx                ;index
+    cmp     rax, -EINTR
+    je      .read
+    test    rax, rax
+    jz      .eof
+    js      .unreadable
+    mov     r14, rax
+    mov     r15, buffer
 .byte:
-    cmp         rbx, r14
-    jge         .read
-    movzx       rax, byte [in_buffer + rbx]
-    inc         rbx
-    cmp         al, 9                   ;tab
-    je          .tab
-    cmp         al, 10                  ;newline
-    je          .nl
-    cmp         al, 8                   ;backspace
-    je          .bs
-    call        put_byte
-    inc         qword [col]
-    jmp         .byte
+    mov     al, [r15]
+    inc     r15
+    cmp     al, 10
+    je      .newline
+    test    ebp, ebp
+    jz      .put
+    cmp     al, 9
+    je      .tab
+    cmp     al, 8
+    je      .backspace
+    inc     r12
+    cmp     al, ' '
+    je      .put
+.other:
+    cmp     byte [opt_i], 0
+    je      .put
+    xor     ebp, ebp
+.put:
+    call    out_byte
+.next:
+    dec     r14
+    jnz     .byte
+    jmp     .read
+.backspace:
+    test    r12, r12
+    jz      .other
+    dec     r12
+    jmp     .other
+.newline:
+    xor     r12d, r12d
+    mov     ebp, 1
+    jmp     .put
 .tab:
-    mov         rdi, [col]
-    call        next_spaces             ;rax = spaces to emit
-    add         [col], rax
-    mov         rcx, rax
-.tab_sp:
-    mov         al, ' '
-    call        put_byte
-    dec         rcx
-    jnz         .tab_sp
-    jmp         .byte
-.nl:
-    mov         al, 10
-    call        put_byte
-    mov         qword [col], 0
-    jmp         .byte
-.bs:
-    mov         al, 8
-    call        put_byte
-    cmp         qword [col], 0
-    je          .byte
-    dec         qword [col]
-    jmp         .byte
+    mov     rax, r12
+    call    next_stop
+    lea     rcx, [r12 + 1]
+    cmovc   rax, rcx
+    mov     rcx, r12
+    mov     r12, rax
+    sub     rax, rcx
+    push    rax
+.space:
+    mov     al, ' '
+    call    out_byte
+    dec     qword [rsp]
+    jnz     .space
+    pop     rax
+    jmp     .next
+.unreadable:
+    mov     rdi, r13
+    call    warn_errno
+    mov     byte [status], 1
 .eof:
-    call        flush
-    exit        0
-
-; next_spaces: rdi = column; rax = spaces to advance to the next tab stop
-next_spaces:
-    cmp         byte [uniform], 1
-    jne         .list
-    mov         rcx, [tabn]
-    mov         rax, rdi
-    xor         rdx, rdx
-    div         rcx
-    mov         rax, rcx
-    sub         rax, rdx
-    ret
-.list:
-    xor         rcx, rcx
-.l:
-    cmp         rcx, [nstops]
-    jge         .past
-    mov         rax, [stops + rcx*8]
-    cmp         rax, rdi
-    jle         .lnext
-    sub         rax, rdi
-    ret
-.lnext:
-    inc         rcx
-    jmp         .l
-.past:
-    mov         rax, 1
-    ret
-
-; parse_tablist: rdi -> "N" or "a,b,c"; fill stops[]/nstops, set uniform mode
-parse_tablist:
-    xor         rcx, rcx
-.num:
-    xor         rax, rax
-.d:
-    movzx       rdx, byte [rdi]
-    cmp         dl, '0'
-    jb          .end
-    cmp         dl, '9'
-    ja          .end
-    imul        rax, rax, 10
-    sub         dl, '0'
-    add         rax, rdx
-    inc         rdi
-    jmp         .d
-.end:
-    mov         [stops + rcx*8], rax
-    inc         rcx
-    cmp         byte [rdi], ','
-    jne         .fin
-    inc         rdi
-    jmp         .num
-.fin:
-    mov         [nstops], rcx
-    cmp         rcx, 1
-    jne         .islist
-    mov         rax, [stops]
-    mov         [tabn], rax
-    mov         byte [uniform], 1
-    ret
-.islist:
-    mov         byte [uniform], 0
-    ret
-
-; put_byte: append al to out_buffer, flushing when near full
-put_byte:
-    push        rcx
-    mov         rcx, [out_pos]
-    mov         [out_buffer + rcx], al
-    inc         rcx
-    mov         [out_pos], rcx
-    cmp         rcx, BUFSZ - 16
-    jl          .ok
-    call        flush
-.ok:
-    pop         rcx
-    ret
-
-; flush: write out_buffer to stdout, reset (preserves working registers)
-flush:
-    push        rax
-    push        rbx
-    push        rcx
-    push        rdx
-    push        rsi
-    push        rdi
-    push        r11
-    mov         rdx, [out_pos]
-    test        rdx, rdx
-    jz          .empty
-    mov         rax, SYS_WRITE
-    mov         rdi, STDOUT_FILENO
-    mov         rsi, out_buffer
-    syscall
-    mov         qword [out_pos], 0
-.empty:
-    pop         r11
-    pop         rdi
-    pop         rsi
-    pop         rdx
-    pop         rcx
-    pop         rbx
-    pop         rax
-    ret
+    mov     rdi, rbx
+    call    close_in
+    jmp     .following
+.failed:
+    mov     byte [status], 1
+.following:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.badstop:
+    die     1, "invalid tab stops"
+.usage:
+    usage   1, "expand [-i] [-t STOPS] [FILE...]"
