@@ -15,9 +15,9 @@ section .bss
     cmd_index   resq 1
 
 section .data
-exec_fail_msg db "env: exec failed", 10
+    exec_fail_msg db "env: exec failed", 10
     exec_fail_len equ $ - exec_fail_msg
-badopt_msg    db "env: invalid option", 10
+    badopt_msg    db "env: invalid option", 10
     badopt_len    equ $ - badopt_msg
     newline       db WHITESPACE_NL
     nulbyte       db 0

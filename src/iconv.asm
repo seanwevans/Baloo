@@ -74,11 +74,11 @@ section .data
     l_from      db "--from-code", 0
     l_to        db "--to-code", 0
 
-usage_msg   db "Usage: iconv [-f FROM] [-t TO] [-c] [FILE...]", 10
+    usage_msg   db "Usage: iconv [-f FROM] [-t TO] [-c] [FILE...]", 10
     usage_len   equ $ - usage_msg
-badenc_msg  db "iconv: unsupported encoding", 10
+    badenc_msg  db "iconv: unsupported encoding", 10
     badenc_len  equ $ - badenc_msg
-openerr_msg db "iconv: cannot open input file", 10
+    openerr_msg db "iconv: cannot open input file", 10
     openerr_len equ $ - openerr_msg
 
 section .text

@@ -144,10 +144,10 @@ section .data
     pts_prefix  db "pts/", 0
     tty_prefix  db "tty", 0
 
-usage_msg   db "Usage: ps [-efA] [-p PIDLIST] [-o FIELD[,FIELD...]] "
+    usage_msg   db "Usage: ps [-efA] [-p PIDLIST] [-o FIELD[,FIELD...]] "
     db "[PID...]", 10
     usage_len   equ $ - usage_msg
-badfld_msg  db "ps: unknown field", 10
+    badfld_msg  db "ps: unknown field", 10
     badfld_len  equ $ - badfld_msg
     newline     db WHITESPACE_NL
 
@@ -169,7 +169,7 @@ parse:
     je      .flags
     call    is_number
     test    al, al
-jz      .next                       ;a BSD-style option word: ignore it
+    jz      .next                       ;a BSD-style option word: ignore it
     mov     rdi, [r13]
     call    add_pid_list
     jmp     .next
@@ -186,7 +186,7 @@ jz      .next                       ;a BSD-style option word: ignore it
     je      .f_o
     cmp     al, 'p'
     je      .f_p
-jmp     .flag                       ;-e/-A/-f and friends: list everything
+    jmp     .flag                       ;-e/-A/-f and friends: list everything
 .f_o:
     call    opt_value
     mov     rdi, rdx
@@ -698,11 +698,11 @@ time_to_fld:
     mov     rdi, fldbuf
     mov     rax, r10
     call    two_digits
-mov     byte [rdi], ':'
+    mov     byte [rdi], ':'
     inc     rdi
     mov     rax, r9
     call    two_digits
-mov     byte [rdi], ':'
+    mov     byte [rdi], ':'
     inc     rdi
     mov     rax, r8
     call    two_digits
@@ -1056,7 +1056,7 @@ id_to_name:
     cmp     r11, r10
     jae     .none
     mov     al, [r9 + r11]
-cmp     al, ':'
+    cmp     al, ':'
     je      .after_name
     cmp     al, WHITESPACE_NL
     je      .next_line
@@ -1070,7 +1070,7 @@ cmp     al, ':'
     jae     .none
     mov     al, [r9 + r11]
     inc     r11
-cmp     al, ':'
+    cmp     al, ':'
     jne     .skip_passwd
     xor     rax, rax                    ;parse the id field
     xor     rsi, rsi                    ;digits seen

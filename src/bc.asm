@@ -222,15 +222,15 @@ section .data
 
     hex_digits  db "0123456789ABCDEF"
 
-e_syntax    db "bc: syntax error", 10
+    e_syntax    db "bc: syntax error", 10
     e_syntax_len equ $ - e_syntax
-e_divzero   db "bc: divide by zero", 10
+    e_divzero   db "bc: divide by zero", 10
     e_divzero_len equ $ - e_divzero
-e_negsqrt   db "bc: square root of a negative number", 10
+    e_negsqrt   db "bc: square root of a negative number", 10
     e_negsqrt_len equ $ - e_negsqrt
-e_open      db "bc: cannot open file", 10
+    e_open      db "bc: cannot open file", 10
     e_open_len  equ $ - e_open
-e_memory    db "bc: out of memory", 10
+    e_memory    db "bc: out of memory", 10
     e_memory_len equ $ - e_memory
 
 ; the standard maths library, which is written in bc itself

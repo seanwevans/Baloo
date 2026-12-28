@@ -5,9 +5,9 @@
 section .bss
 
 section .data
-usage_msg   db "Usage: nohup COMMAND [ARGS...]", 10
+    usage_msg   db "Usage: nohup COMMAND [ARGS...]", 10
     usage_len   equ $ - usage_msg
-exec_fail   db "nohup: exec failed", 10
+    exec_fail   db "nohup: exec failed", 10
     exec_fail_len equ $ - exec_fail
     out_path    db "nohup.out", 0
 

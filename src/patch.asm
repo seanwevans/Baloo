@@ -75,10 +75,10 @@ section .data
     s_plus      db "+++ ", 0
     s_at        db "@@ ", 0
     s_patching  db "patching file ", 0
-s_badname   db "patch: bad ", 0
-s_failed    db "patch: hunk failed", 10, 0
-s_nofile    db "patch: cannot open file", 10, 0
-s_usage     db "Usage: patch [-pN] [-i DIFF] [--dry-run] [FILE]", 10
+    s_badname   db "patch: bad ", 0
+    s_failed    db "patch: hunk failed", 10, 0
+    s_nofile    db "patch: cannot open file", 10, 0
+    s_usage     db "Usage: patch [-pN] [-i DIFF] [--dry-run] [FILE]", 10
     s_usage_len equ $ - s_usage
 
 section .text

@@ -8,7 +8,7 @@ section .data
     dot         db ".", 0
     newline     db WHITESPACE_NL
     slash       db "/"
-err_msg     db "dirname: missing operand", 10
+    err_msg     db "dirname: missing operand", 10
     err_len     equ $ - err_msg
 
 section .text

@@ -23,12 +23,12 @@ section .data
     hex_chars   db "0123456789abcdef"
     two_spaces  db "  "
     dash        db "-", 0
-colon_ok    db ": OK", WHITESPACE_NL
+    colon_ok    db ": OK", WHITESPACE_NL
     colon_ok_len equ $ - colon_ok
-colon_fail  db ": FAILED", WHITESPACE_NL
+    colon_fail  db ": FAILED", WHITESPACE_NL
     colon_fail_len equ $ - colon_fail
     newline     db WHITESPACE_NL
-err_open    db "md5sum: cannot open input", WHITESPACE_NL
+    err_open    db "md5sum: cannot open input", WHITESPACE_NL
     err_open_len equ $ - err_open
 
 md5_K:

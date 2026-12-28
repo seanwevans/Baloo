@@ -89,7 +89,7 @@ _start:
 
 .env_done:
     test    r13, r13
-jnz     .not_found      ; single NAME mode: not found => exit 1 (GNU printenv behavior)
+    jnz     .not_found                  ;single NAME mode: not found => exit 1 (GNU printenv behavior)
     exit    0
 
 .not_found:

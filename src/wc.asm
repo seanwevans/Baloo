@@ -52,7 +52,7 @@ section .bss
 
 section .data
     total_str   db "total", 0
-err_msg     db "wc: cannot open file", WHITESPACE_NL
+    err_msg     db "wc: cannot open file", WHITESPACE_NL
     err_len     equ $ - err_msg
 
 ; zero-width (combining) codepoint ranges, lo/hi pairs, 0 sentinel.
@@ -289,7 +289,7 @@ do_wc_and_print:
     jz      .ascii
     dec     qword [dw_clen]
     cmp     qword [dw_clen], 1
-jge     .word                       ;continuation byte: reuse dw_space
+    jge     .word                       ;continuation byte: reuse dw_space
     call    utf8_decode
     inc     qword [lengths + 16]        ;chars (index 2)
     call    wc_addwidth

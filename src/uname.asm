@@ -8,7 +8,7 @@ section .bss
 
 section .data
     newline     db WHITESPACE_NL
-usage_msg   db "Usage: uname [-s]", WHITESPACE_NL
+    usage_msg   db "Usage: uname [-s]", WHITESPACE_NL
     usage_len   equ $ - usage_msg
 
 section .text

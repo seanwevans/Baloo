@@ -91,7 +91,7 @@ section .data
     t_ar        db "current ar archive", 0
     t_java      db "compiled Java class data, version ", 0
     t_macho     db "Mach-O universal binary with ", 0
-t_arches    db " architectures: ", 0
+    t_arches    db " architectures: ", 0
     t_tar_gnu   db "POSIX tar archive (GNU)", 0
     t_tar       db "POSIX tar archive", 0
     t_png       db "PNG image data", 0
@@ -137,11 +137,11 @@ t_arches    db " architectures: ", 0
     a_sep       db ", ", 0
 
     stdin_name  db "-", 0
-colon       db ": ", 0
+    colon       db ": ", 0
     slash       db "/", 0
     dot         db ".", 0
     close_paren db ")", 0
-usage_msg   db "Usage: file [-bhL] FILE...", 10
+    usage_msg   db "Usage: file [-bhL] FILE...", 10
     usage_len   equ $ - usage_msg
 
 section .text

@@ -9,7 +9,7 @@ section .bss
 
 section .data
     dash_c      db "-c", 0
-exec_fail   db "Error: execve failed", WHITESPACE_NL
+    exec_fail   db "Error: execve failed", WHITESPACE_NL
     exec_fail_len equ $ - exec_fail
 
 section .text

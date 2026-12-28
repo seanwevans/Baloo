@@ -28,9 +28,9 @@ section .bss
 
 section .data
     passwd_path db "/etc/passwd", 0
-usage_msg   db "Usage: renice -n INCREMENT [-p|-g|-u] ID...", WHITESPACE_NL
+    usage_msg   db "Usage: renice -n INCREMENT [-p|-g|-u] ID...", WHITESPACE_NL
     usage_len   equ $ - usage_msg
-err_pre     db "renice: "
+    err_pre     db "renice: "
     err_pre_len equ $ - err_pre
     err_incr    db "invalid increment "
     err_incr_len equ $ - err_incr
@@ -38,7 +38,7 @@ err_pre     db "renice: "
     err_id_len  equ $ - err_id
     err_user    db "unknown user "
     err_user_len equ $ - err_user
-err_many    db "renice: too many ids", WHITESPACE_NL
+    err_many    db "renice: too many ids", WHITESPACE_NL
     err_many_len equ $ - err_many
     quote       db "'"
     newline     db WHITESPACE_NL
@@ -240,14 +240,14 @@ user_id:
 .name_end:
     cmp     r13, [pw_len]
     jae     .nextline
-cmp     byte [pw_buf + r13], ':'
+    cmp     byte [pw_buf + r13], ':'
     jne     .nextline
     inc     r13                         ;past the name's colon
 .skip_pw:
     cmp     r13, [pw_len]
     jae     .none
     mov     al, [pw_buf + r13]
-cmp     al, ':'
+    cmp     al, ':'
     je      .at_uid
     cmp     al, WHITESPACE_NL
     je      .nextline

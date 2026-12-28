@@ -7,15 +7,15 @@ section .bss
     env_ptr         resq 1
 
 section .data
-error_msg       db "Error: Usage: chroot <directory>", 10, 0
+    error_msg       db "Error: Usage: chroot <directory>", 10, 0
     error_len       equ $ - error_msg
-chroot_fail_msg db "Error: chroot failed (requires root privileges)", 10, 0
+    chroot_fail_msg db "Error: chroot failed (requires root privileges)", 10, 0
     chroot_fail_len equ $ - chroot_fail_msg
-execve_fail_msg db "Error: execve failed", 10, 0
+    execve_fail_msg db "Error: execve failed", 10, 0
     execve_fail_len equ $ - execve_fail_msg
-chdir_fail_msg  db "Error: chdir failed", 10, 0
+    chdir_fail_msg  db "Error: chdir failed", 10, 0
     chdir_fail_len  equ $ - chdir_fail_msg
-not_root_msg    db "Error: Must be run as root (UID 0)", 10, 0
+    not_root_msg    db "Error: Must be run as root (UID 0)", 10, 0
     not_root_len    equ $ - not_root_msg
     root_path       db "/", 0
 

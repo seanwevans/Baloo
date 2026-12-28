@@ -7,7 +7,7 @@ section .bss
 section .data
     nl          db WHITESPACE_NL
     slash       db "/"
-err_msg     db "basename: missing operand", 10
+    err_msg     db "basename: missing operand", 10
     err_len     equ $ - err_msg
 
 section .text

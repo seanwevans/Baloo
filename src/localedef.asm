@@ -8,7 +8,7 @@ section .bss
     buffer      resb BUFFER_SIZE
 
 section .data
-usage_msg   db "Usage: localedef -i INPUT -f CHARMAP OUTPUT", WHITESPACE_NL
+    usage_msg   db "Usage: localedef -i INPUT -f CHARMAP OUTPUT", WHITESPACE_NL
     usage_len   equ $ - usage_msg
 
 section .text

@@ -22,15 +22,15 @@ section .bss
     s_flag      resb 1
 
 section .data
-s_differ    db " differ: char "
+    s_differ    db " differ: char "
     s_differ_len equ $ - s_differ
     s_line      db ", line "
     s_line_len  equ $ - s_line
-s_eof       db "cmp: EOF on "
+    s_eof       db "cmp: EOF on "
     s_eof_len   equ $ - s_eof
     s_after     db " after byte "
     s_after_len equ $ - s_after
-s_open      db "cmp: cannot open file", WHITESPACE_NL
+    s_open      db "cmp: cannot open file", WHITESPACE_NL
     s_open_len  equ $ - s_open
     spc         db " "
     nl          db WHITESPACE_NL
@@ -241,7 +241,7 @@ run:
     mov     r9, [eff2v]
 ;compared cmplen bytes with no early exit (default) or listed diffs (-l)
     cmp     r14, r13
-jb      .finish                     ;stopped at the -n limit: no EOF
+    jb      .finish                     ;stopped at the -n limit: no EOF
 ;cmplen == minlen: EOF unless the effective lengths are equal
     cmp     r8, r9
     je      .finish

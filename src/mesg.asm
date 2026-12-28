@@ -8,9 +8,9 @@ section .bss
 
 section .data
     tty_path    db "/dev/tty", 0
-usage_msg   db "Usage: mesg [y|n]", WHITESPACE_NL
+    usage_msg   db "Usage: mesg [y|n]", WHITESPACE_NL
     usage_len   equ $ - usage_msg
-err_msg     db "mesg: tty failure", WHITESPACE_NL
+    err_msg     db "mesg: tty failure", WHITESPACE_NL
     err_len     equ $ - err_msg
     msg_y       db "is y", WHITESPACE_NL
     msg_y_len   equ $ - msg_y

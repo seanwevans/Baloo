@@ -24,7 +24,7 @@ section .bss
     had_err     resb 1
 
 section .data
-usage_msg   db "Usage: ln [-sfnT] [-t DIR] SOURCE... DEST", WHITESPACE_NL
+    usage_msg   db "Usage: ln [-sfnT] [-t DIR] SOURCE... DEST", WHITESPACE_NL
     usage_len   equ $ - usage_msg
 
 section .text
@@ -132,7 +132,7 @@ after_parse:
     mov     r13, rax                    ;source count
     xor     r14, r14
     cmp     byte [notdir], 1
-je      .loop                       ;-n/-T: dest is the link name
+    je      .loop                       ;-n/-T: dest is the link name
     mov     rdi, r15
     mov     rsi, stat_buf
     mov     rax, SYS_STAT

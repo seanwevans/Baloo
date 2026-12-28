@@ -8,7 +8,7 @@ section .bss
     buf_e      resb 64
 
 section .data
-usage_msg  db "Usage: stdbuf [-i MODE] [-o MODE] [-e MODE] COMMAND [ARGS...]", 10
+    usage_msg  db "Usage: stdbuf [-i MODE] [-o MODE] [-e MODE] COMMAND [ARGS...]", 10
     usage_len  equ $ - usage_msg
     prefix_i   db "_STDBUF_I="
     prefix_i_len equ $ - prefix_i

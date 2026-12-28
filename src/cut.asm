@@ -19,7 +19,7 @@ section .bss
     suppress     resb 1
 
 section .data
-usage_msg   db "Usage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [FILE]", 10
+    usage_msg   db "Usage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [FILE]", 10
     usage_len   equ $ - usage_msg
 
 section .text

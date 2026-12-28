@@ -5,7 +5,7 @@
 section .bss
 
 section .data
-execve_fail_msg db "Error: execve failed", 10
+    execve_fail_msg db "Error: execve failed", 10
     execve_fail_len equ $ - execve_fail_msg
 
 section .text

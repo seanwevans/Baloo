@@ -10,13 +10,13 @@ section .bss
     pid_set     resb 1                  ;Whether a PID has already been parsed
 
 section .data
-usage_msg   db "Usage: kill [-s signum] pid", 10, 0
+    usage_msg   db "Usage: kill [-s signum] pid", 10, 0
     usage_len   equ $ - usage_msg
-invalid_pid db "kill: invalid pid", 10, 0
+    invalid_pid db "kill: invalid pid", 10, 0
     invalid_pid_len equ $ - invalid_pid
-invalid_sig db "kill: invalid signal specification", 10, 0
+    invalid_sig db "kill: invalid signal specification", 10, 0
     invalid_sig_len equ $ - invalid_sig
-debug_msg   db "Debug: signal=", 0
+    debug_msg   db "Debug: signal=", 0
     debug_msg_len   equ $ - debug_msg
     newline     db WHITESPACE_NL, 0
     default_signal  equ 15

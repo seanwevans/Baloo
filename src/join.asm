@@ -20,7 +20,7 @@ section .bss
     len2            resq 1
 
 section .data
-usage_msg       db "Usage: join FILE1 FILE2", 10
+    usage_msg       db "Usage: join FILE1 FILE2", 10
     usage_len       equ $ - usage_msg
     space_char      db " ", 0
 

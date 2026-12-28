@@ -6,11 +6,11 @@ section .bss
     env_ptr     resq 1
 
 section .data
-usage_msg       db "Usage: newgrp GROUP [COMMAND...]", 10
+    usage_msg       db "Usage: newgrp GROUP [COMMAND...]", 10
     usage_len       equ $ - usage_msg
-setgid_fail_msg db "Error: setgid failed", 10
+    setgid_fail_msg db "Error: setgid failed", 10
     setgid_fail_len equ $ - setgid_fail_msg
-exec_fail_msg   db "Error: execve failed", 10
+    exec_fail_msg   db "Error: execve failed", 10
     exec_fail_len   equ $ - exec_fail_msg
 
 section .text

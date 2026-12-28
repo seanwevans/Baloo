@@ -9,7 +9,7 @@ section .bss
 
 section .data
     space       db WHITESPACE_SPACE
-colon       db ":"
+    colon       db ":"
     newline     db WHITESPACE_NL
     error_msg   db "Invalid input", WHITESPACE_NL
     error_len   equ $ - error_msg

@@ -238,11 +238,11 @@ section .data
     total_str   db "total ", 0
     arrow_str   db " -> ", 0
     comma_str   db ", ", 0
-colon_str   db ":", 0
+    colon_str   db ":", 0
     noctx_str   db "?", 0
-err_pre     db "ls: cannot access '", 0
-err_post    db "': No such file or directory", 10, 0
-usage_msg   db "Usage: ls [-1CxmlodaAFpiRrtcuSXUfkbqNZ] [-w COLS] [FILE...]", 10
+    err_pre     db "ls: cannot access '", 0
+    err_post    db "': No such file or directory", 10, 0
+    usage_msg   db "Usage: ls [-1CxmlodaAFpiRrtcuSXUfkbqNZ] [-w COLS] [FILE...]", 10
     usage_len   equ $ - usage_msg
     modechars   db "rwxrwxrwx"
     typechars   db "?pc?d?b?-?l?s???"
@@ -1974,14 +1974,14 @@ next_column:
     mov     rax, r9
     xor     rdx, rdx
     div     r11
-mov     rbx, rdx                    ;count modulo height: full columns
+    mov     rbx, rdx                    ;count modulo height: full columns
     test    rbx, rbx
     jz      .plain
     mov     rax, rbx
     imul    rax, r10
     cmp     r8, rax
     jb      .plain
-sub     r8, rax                     ;past the full block: one column narrower
+    sub     r8, rax                     ;past the full block: one column narrower
     dec     r10
     jmp     .place
 .plain:
@@ -2460,7 +2460,7 @@ format_time:
     inc     rdi
     mov     rax, [cv_hour]
     call    put_2zero
-mov     byte [rdi], ':'
+    mov     byte [rdi], ':'
     inc     rdi
     mov     rax, [cv_min]
     call    put_2zero
@@ -2493,11 +2493,11 @@ mov     byte [rdi], ':'
     inc     rdi
     mov     rax, [cv_hour]
     call    put_2zero
-mov     byte [rdi], ':'
+    mov     byte [rdi], ':'
     inc     rdi
     mov     rax, [cv_min]
     call    put_2zero
-mov     byte [rdi], ':'
+    mov     byte [rdi], ':'
     inc     rdi
     mov     rax, [cv_sec]
     call    put_2zero
@@ -2849,7 +2849,7 @@ load_timezone:
     xor     rdi, rdi
     call    tz_parse_block
     cmp     byte [tzbuf + 4], '2'
-jb      .out                        ;version 1: that block is all there is
+    jb      .out                        ;version 1: that block is all there is
     mov     rdi, [tz_len_of_block]      ;the 64-bit copy follows the 32-bit one
     cmp     rdi, [tz_len]
     jae     .out
@@ -2938,7 +2938,7 @@ tz_path:
     cmp     byte [rax], 0
     je      .local
     mov     rsi, rax
-cmp     byte [rsi], ':'
+    cmp     byte [rsi], ':'
     jne     .build
     inc     rsi
 .build:
@@ -3160,7 +3160,7 @@ id_to_name:
     cmp     r11, r10
     jae     .none
     mov     al, [r9 + r11]
-cmp     al, ':'
+    cmp     al, ':'
     je      .aftername
     cmp     al, WHITESPACE_NL
     je      .nextline
@@ -3174,7 +3174,7 @@ cmp     al, ':'
     jae     .none
     mov     al, [r9 + r11]
     inc     r11
-cmp     al, ':'
+    cmp     al, ':'
     jne     .skippw
     xor     rax, rax
     xor     rsi, rsi

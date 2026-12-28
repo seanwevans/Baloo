@@ -176,7 +176,7 @@ encode:
 .fin:
     cmp         qword [inlen], INSIZE
     jne         .last
-call        flush_out               ;a full chunk: there may be more
+    call        flush_out               ;a full chunk: there may be more
     jmp         .chunk
 .last:
     mov         rcx, [wrap]
@@ -242,7 +242,7 @@ decode:
 .dfin:
     call        flush_out
     cmp         qword [inlen], INSIZE
-je          .chunk                  ;a full chunk: there may be more
+    je          .chunk                  ;a full chunk: there may be more
     exit        0
 
 ; flush_out: write outbuf[0..r15) to stdout, resuming after short writes.

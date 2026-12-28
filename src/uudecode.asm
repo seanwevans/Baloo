@@ -16,7 +16,7 @@ section .bss
 section .data
     base64_table db BASE64_TABLE
     end_uu       db "end", 0
-err_msg      db "uudecode: malformed input", WHITESPACE_NL
+    err_msg      db "uudecode: malformed input", WHITESPACE_NL
     err_len      equ $ - err_msg
 
 section .text
@@ -137,7 +137,7 @@ open_output:
     mov     rdi, [o_target]
     test    rdi, rdi
     jnz     .have_target
-mov     rdi, hdr_name               ;default: the header file name
+    mov     rdi, hdr_name               ;default: the header file name
 .have_target:
     cmp     byte [rdi], '-'
     jne     .file

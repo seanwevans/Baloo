@@ -8,9 +8,9 @@
 section .bss
 
 section .data
-usage_msg db "Usage: mknod NAME TYPE [MAJOR MINOR]", 10
+    usage_msg db "Usage: mknod NAME TYPE [MAJOR MINOR]", 10
     usage_len equ $ - usage_msg
-error_msg db "Error: mknod failed", 10
+    error_msg db "Error: mknod failed", 10
     error_len equ $ - error_msg
 
 section .text

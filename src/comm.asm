@@ -27,7 +27,7 @@ section .bss
     arg2_ptr    resq 1
 
 section .data
-usage_msg   db "Usage: comm [-123] FILE1 FILE2", 10
+    usage_msg   db "Usage: comm [-123] FILE1 FILE2", 10
     usage_len   equ $ - usage_msg
     tab_char    db WHITESPACE_TAB
 

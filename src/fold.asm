@@ -78,14 +78,14 @@ parse:
     cmp     byte [rsi], 0
     jne     .w_here
     cmp     r15, r12
-jge     parse                       ;-w with no argument: ignore
+    jge     parse                       ;-w with no argument: ignore
     mov     rsi, [rbx + r15*8]
     inc     r15
 .w_here:
     mov     rdi, rsi
     call    atoi
     test    rax, rax
-jle     parse                       ;non-positive width: keep default
+    jle     parse                       ;non-positive width: keep default
     mov     [width], rax
     jmp     parse
 .file:
@@ -144,7 +144,7 @@ handle_char:
     cmp     rcx, [width]
     jbe     .append
     cmp     qword [llen], 0
-je      .append                     ;empty line: nothing to break
+    je      .append                     ;empty line: nothing to break
     cmp     byte [sflag], 1
     jne     .hard
     cmp     qword [lastbl], 0

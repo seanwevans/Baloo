@@ -107,9 +107,9 @@ section .data
     s_dashsp    db "- ", 0
     s_seek      db " - See ", 0
 
-e_usage     db "usage: man [-M PATH] [-k STRING] | [SECTION] PAGE", 10
+    e_usage     db "usage: man [-M PATH] [-k STRING] | [SECTION] PAGE", 10
     e_usage_len equ $ - e_usage
-e_prefix    db "man: "
+    e_prefix    db "man: "
     e_prefix_l  equ $ - e_prefix
     e_no        db "no "
     e_no_l      equ $ - e_no
@@ -190,7 +190,7 @@ sub_pairs:
     r_dquote    db '"', 0
     r_slash     db "/", 0
     env_path    db "PATH=", 0
-default_path db "/usr/bin:/bin", 0
+    default_path db "/usr/bin:/bin", 0
 
 section .text
 global _start
@@ -381,7 +381,7 @@ build_manpath:
     movzx   eax, byte [rbx]
     test    al, al
     jz      .last
-cmp     al, ':'
+    cmp     al, ':'
     je      .colon
     mov     [r13], al
     inc     r13
@@ -887,7 +887,7 @@ exec_on_path:
     movzx   eax, byte [r12]
     test    al, al
     jz      .last
-cmp     al, ':'
+    cmp     al, ':'
     je      .try
     mov     [pathbuf + r13], al
     inc     r13

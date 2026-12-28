@@ -48,7 +48,7 @@ section .bss
     status      resb 1
 
 section .data
-usage_msg   db "Usage: readlink [-f|-e|-m] [-n] [-z] FILE...", 10
+    usage_msg   db "Usage: readlink [-f|-e|-m] [-n] [-z] FILE...", 10
     usage_len   equ $ - usage_msg
     newline     db WHITESPACE_NL
     nulbyte     db 0
@@ -93,7 +93,7 @@ parse:
     je      .noeol
     cmp     al, 'z'
     je      .zero
-inc     rsi                         ;-q/-s/-v: errors are silent anyway
+    inc     rsi                         ;-q/-s/-v: errors are silent anyway
     jmp     .flags
 .canon:
     mov     [mode], al

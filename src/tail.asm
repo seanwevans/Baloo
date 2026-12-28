@@ -67,7 +67,7 @@ section .data
     hdr_open    db "==> "
     hdr_close   db " <==", 10
     stdin_name  db "standard input", 0
-err_pre     db "tail: cannot open '"
+    err_pre     db "tail: cannot open '"
     err_pre_len equ $ - err_pre
     err_post    db "'", 10
     err_post_len equ $ - err_post
@@ -207,7 +207,7 @@ parse:
 run:
     cmp     qword [nfiles], 0
     jne     .banners
-mov     qword [fnames], 0           ;no operands: a single stdin "file"
+    mov     qword [fnames], 0           ;no operands: a single stdin "file"
     mov     qword [nfiles], 1
 .banners:
     cmp     byte [hdrmode], 1
@@ -297,7 +297,7 @@ compute_slice:
 
 ; last K lines
 lines_from_end:
-mov     r14, 0                      ;default: the whole buffer
+    mov     r14, 0                      ;default: the whole buffer
     mov     rcx, [inlen]
     test    rcx, rcx
     jz      .out
@@ -326,7 +326,7 @@ mov     r14, 0                      ;default: the whole buffer
 
 ; from line K (1-based)
 lines_from_start:
-mov     r14, [inlen]                ;default: nothing
+    mov     r14, [inlen]                ;default: nothing
     cmp     qword [kcount], 1
     jbe     .whole
     mov     rdx, [kcount]
@@ -407,7 +407,7 @@ follow_start:
     jmp     .watch
 .watched:
     test    r15, r15
-jz      poll_follow                 ;nothing watchable: poll instead
+    jz      poll_follow                 ;nothing watchable: poll instead
 .wait:
     mov     rax, SYS_READ
     mov     rdi, [ifd]

@@ -23,7 +23,7 @@ section .bss
     xlat_flag   resb 1                  ;translation table in use
 
 section .data
-usage_msg   db "Usage: tr [-dst] SET1 [SET2]", 10
+    usage_msg   db "Usage: tr [-dst] SET1 [SET2]", 10
     usage_len   equ $ - usage_msg
 
 section .text

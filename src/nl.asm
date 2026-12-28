@@ -47,7 +47,7 @@ section .bss
 
 section .data
     def_sep     db 9
-err_msg     db "nl: cannot open file", WHITESPACE_NL
+    err_msg     db "nl: cannot open file", WHITESPACE_NL
     err_len     equ $ - err_msg
 
 section .text
@@ -380,7 +380,7 @@ should_number:
     je      .all
     cmp     al, 'p'
     je      .pat
-test    r8, r8                      ;'t': number non-empty only
+    test    r8, r8                      ;'t': number non-empty only
     jnz     .no
     mov     rax, 1
     ret
@@ -522,7 +522,7 @@ put_bytes:
     pop     rdx
     pop     rsi
     cmp     rdx, OBUFCAP
-jae     write_all                   ;too big to buffer: write it directly
+    jae     write_all                   ;too big to buffer: write it directly
 .copy:
     lea     rdi, [obuf]
     add     rdi, [olen]
