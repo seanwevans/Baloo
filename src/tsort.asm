@@ -1,296 +1,412 @@
-; src/tsort.asm
+; src/tsort.asm -- tsort(1): put pairs into an order.
+; Usage: tsort [FILE]
+;
+; The input is words in pairs: the first has to come before the second. A word
+; paired with itself is only mentioned. When there is a loop, its members are
+; reported, and it is broken up at one of its pairs; the exit status is 1.
 
     %include "include/sysdefs.inc"
 
-    %define MAX_NODES 128
-    %define MAX_EDGES 256
-    %define MAX_NAME_LEN 32
+    %define PROG "tsort"
+
+    %include "include/util.inc"
+    %include "include/slurp.inc"
+
+    struc node
+    .name       resq 1
+    .length     resq 1
+    .count      resq 1                  ;pairs in which it is second
+    .pairs      resq 1                  ;those in which it is first
+    .next       resq 1                  ;in the queue
+    .before     resq 1                  ;while looking for a loop
+.size:
+    endstruc
+
+    struc pair
+    .second     resq 1                  ;0 when it is used up
+    .next       resq 1
+    endstruc
 
 section .bss
-    char_buf        resb 1
-    token_buf       resb MAX_NAME_LEN
-    names           resb MAX_NODES * MAX_NAME_LEN
-    indegree        resq MAX_NODES
-    processed       resb MAX_NODES
-    edges_from      resq MAX_EDGES
-    edges_to        resq MAX_EDGES
-    node_count      resq 1
-    edge_count      resq 1
+    nodes       resq 1
+    nodes_end   resq 1
+    pairs_end   resq 1
+    table       resq 1                  ;for looking up names
+    table_mask  resq 1
+    heap        resq 1
+    status      resb 1
 
-section .data
-    newline         db WHITESPACE_NL
-    cycle_msg       db "tsort: cycle detected", WHITESPACE_NL
-    cycle_len       equ $ - cycle_msg
+section .rodata
+    optstring   db 0
+    dash        db "-", 0
+    m_loop      db PROG, ": the input contains a loop:", 10, 0
+    m_member    db PROG, ": ", 0
+    m_newline   db 10, 0
 
 section .text
 global _start
 
+; rbx = position in the input, rbp = its end; later rbx = first of the queue,
+; rbp = its last; r12 = nodes not printed yet
 _start:
-    mov     qword [node_count], 0
-    mov     qword [edge_count], 0
+    args_init
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jnz     .usage
+    call    next_arg
+    test    rax, rax
+    jz      .stdin
+    mov     rbx, rax
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    jmp     .open
+.stdin:
+    mov     rbx, dash
+.open:
+    mov     rdi, rbx
+    call    open_in
+    jc      .failed
+    mov     rdi, rax
+    call    slurp
+    mov     rax, [slurp_err]
+    test    rax, rax
+    js      .unreadable
+    mov     rbx, [slurp_ptr]
+    mov     r12, [slurp_len]
+    lea     rbp, [rbx + r12]
+    shr     r12, 1                      ;the most words there can be
+    inc     r12
+    imul    rdi, r12, node.size
+    call    xalloc
+    mov     [nodes], rax
+    mov     [nodes_end], rax
+    imul    rdi, r12, 8                 ;a pair for every two words
+    add     rdi, 16
+    call    xalloc
+    mov     [pairs_end], rax
+    lea     rdi, [r12*8 + 8]
+    call    xalloc
+    mov     [heap], rax
+    mov     eax, 16
+.table:
+    cmp     rax, r12
+    jae     .sized
+    add     rax, rax
+    jmp     .table
+.sized:
+    add     rax, rax
+    lea     rcx, [rax - 1]
+    mov     [table_mask], rcx
+    lea     rdi, [rax*8]
+    call    xalloc
+    mov     [table], rax
 
-read_pairs:
-    call    get_token
-    cmp     rax, -1
-    je      build_graph
-; token in token_buf, length rax
-    mov     rsi, token_buf
-    call    get_node_id
-    mov     r12, rax                    ;from node id
+.read:
+    call    word_at
+    jc      .sort
+    mov     r13, rax
+    call    word_at
+    jc      .odd
+    cmp     rax, r13
+    je      .read
+    inc     qword [rax + node.count]
+    mov     rcx, [pairs_end]
+    mov     [rcx + pair.second], rax
+    mov     rdx, [r13 + node.pairs]
+    mov     [rcx + pair.next], rdx
+    mov     [r13 + node.pairs], rcx
+    add     qword [pairs_end], 16
+    jmp     .read
 
-    call    get_token
-    cmp     rax, -1
-    je      build_graph                 ;odd token count -> treat as vertex only
-    mov     rsi, token_buf
-    call    get_node_id
-    mov     r13, rax                    ;to node id
+.sort:                                  ;start with those that nothing is
+    mov     rsi, [nodes]                ;before, in order of their names
+    mov     rdi, [heap]
+    xor     r12d, r12d
+.first:
+    cmp     rsi, [nodes_end]
+    je      .starts
+    inc     r12
+    cmp     qword [rsi + node.count], 0
+    jne     .notfirst
+    mov     [rdi], rsi
+    add     rdi, 8
+.notfirst:
+    add     rsi, node.size
+    jmp     .first
+.starts:
+    xor     ebx, ebx
+    mov     r13, rdi
+    sub     r13, [heap]
+    shr     r13, 3
+    call    make_heap
+.enqueue:
+    test    r13, r13
+    jz      .queue
+    call    pop_heap
+    call    append
+    jmp     .enqueue
 
-    mov     rax, [edge_count]
-    cmp     rax, MAX_EDGES
-    jae     read_pairs
-    mov     [edges_from + rax*8], r12
-    mov     [edges_to + rax*8], r13
-    inc     rax
-    mov     [edge_count], rax
-    jmp     read_pairs
+.queue:
+    test    rbx, rbx
+    jz      .empty
+    mov     rsi, [rbx + node.name]
+    mov     rdx, [rbx + node.length]
+    call    out_buf
+    mov     al, 10
+    call    out_byte
+    dec     r12
+    mov     r14, [rbx + node.pairs]
+.pair:
+    test    r14, r14
+    jz      .next
+    mov     rax, [r14 + pair.second]
+    test    rax, rax
+    jz      .used
+    dec     qword [rax + node.count]
+    jnz     .used
+    call    append
+.used:
+    mov     r14, [r14 + pair.next]
+    jmp     .pair
+.next:
+    mov     qword [rbx + node.pairs], 0
+    mov     qword [rbx + node.count], -1 ;done
+    mov     rbx, [rbx + node.next]
+    jmp     .queue
+.empty:
+    test    r12, r12
+    jz      .done
+    call    break_loop
+    jmp     .queue
+.done:
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.odd:
+    die     1, "the input has an odd number of words"
+.unreadable:
+    mov     rdi, rbx
+    call    warn_errno
+.failed:
+    finish  1
+.usage:
+    usage   1, "tsort [FILE]"
 
-build_graph:
-; initialize indegree and processed arrays
-    mov     rcx, [node_count]
-    xor     rbx, rbx
-zero_loop:
-    cmp     rbx, rcx
-    jge     count_edges
-    mov     qword [indegree + rbx*8], 0
-    mov     byte [processed + rbx], 0
-    inc     rbx
-    jmp     zero_loop
-
-count_edges:
-    mov     rcx, [edge_count]
-    xor     rbx, rbx
-edge_loop:
-    cmp     rbx, rcx
-    jge     sort_start
-    mov     rax, [edges_to + rbx*8]
-    inc     qword [indegree + rax*8]
-    inc     rbx
-    jmp     edge_loop
-
-sort_start:
-    xor     r14, r14                    ;processed count
-
-sort_outer:
-    mov     rcx, [node_count]
-    cmp     r14, rcx
-    je      done
-
-    mov     r15, -1                     ;candidate index
-    xor     rbx, rbx
-find_zero:
-    cmp     rbx, rcx
-    jge     check_cycle
-    cmp     byte [processed + rbx], 0
-    jne     next_node
-    cmp     qword [indegree + rbx*8], 0
-    jne     next_node
-    mov     r15, rbx
-    jmp     found
-next_node:
-    inc     rbx
-    jmp     find_zero
-
-check_cycle:
-    cmp     r15, -1
-    je      cycle_error
-found:
-    mov     rax, r15
-    shl     rax, 5                      ;r15 * MAX_NAME_LEN
-    lea     rsi, [names + rax]
-    call    strlen                      ;rbx = length
-    write   STDOUT_FILENO, rsi, rbx
-    write   STDOUT_FILENO, newline, 1
-    mov     byte [processed + r15], 1
-    inc     r14
-
-; decrease indegree for outgoing edges
-    mov     rcx, [edge_count]
-    xor     rbx, rbx
-update_edges:
-    cmp     rbx, rcx
-    jge     sort_outer
-    mov     rax, [edges_from + rbx*8]
-    cmp     rax, r15
-    jne     next_edge2
-    mov     rax, [edges_to + rbx*8]
-    dec     qword [indegree + rax*8]
-next_edge2:
-    inc     rbx
-    jmp     update_edges
-
-cycle_error:
-    write   STDERR_FILENO, cycle_msg, cycle_len
-    exit    1
-
-done:
-    exit    0
-
-; -------- helper: get_token --------
-; returns length in rax, -1 on EOF
-get_token:
-; skip whitespace
-.skip_ws:
-    call    read_char
-    cmp     rax, -1
-    je      .eof
-    mov     dl, al
-    cmp     dl, WHITESPACE_SPACE
-    je      .skip_ws
-    cmp     dl, WHITESPACE_NL
-    je      .skip_ws
-    cmp     dl, WHITESPACE_TAB
-    je      .skip_ws
-; start token
-    mov     rdi, token_buf
-    xor     rcx, rcx
-.store_loop:
-    mov     [rdi + rcx], dl
-    inc     rcx
-    cmp     rcx, MAX_NAME_LEN - 1
-    je      .skip_to_delim
-    call    read_char
-    cmp     rax, -1
-    je      .finish
-    mov     dl, al
-    cmp     dl, WHITESPACE_SPACE
-    je      .finish_with_delim
-    cmp     dl, WHITESPACE_NL
-    je      .finish_with_delim
-    cmp     dl, WHITESPACE_TAB
-    je      .finish_with_delim
-    jmp     .store_loop
-
-.skip_to_delim:
-    call    read_char
-    cmp     rax, -1
-    je      .finish
-    mov     dl, al
-    cmp     dl, WHITESPACE_SPACE
-    je      .finish_with_delim
-    cmp     dl, WHITESPACE_NL
-    je      .finish_with_delim
-    cmp     dl, WHITESPACE_TAB
-    je      .finish_with_delim
-    jmp     .skip_to_delim
-
-.finish_with_delim:
-.finish:
-    mov     byte [rdi + rcx], 0
-    mov     rax, rcx
+; append: put the node rax at the end of the queue rbx, rbp
+append:
+    mov     qword [rax + node.next], 0
+    test    rbx, rbx
+    jz      .only
+    mov     [rbp + node.next], rax
+    mov     rbp, rax
     ret
-.eof:
-    mov     rax, -1
+.only:
+    mov     rbx, rax
+    mov     rbp, rax
     ret
 
-; -------- helper: read_char --------
-; returns char in al, or -1 in rax on EOF
-read_char:
-    push    rcx                         ;preserve the caller's token cursor state
-    push    rdx
+; word_at: the node for the next word -> rax. CF set at the end.
+word_at:
+    cmp     rbx, rbp
+    jae     .none
+    mov     al, [rbx]
+    call    .blank
+    jne     .word
+    inc     rbx
+    jmp     word_at
+.none:
+    stc
+    ret
+.blank:
+    cmp     al, ' '
+    je      .is
+    cmp     al, 10
+    je      .is
+    cmp     al, 9
+.is:
+    ret
+.word:
+    mov     rsi, rbx
+    mov     r8, 0xcbf29ce484222325      ;FNV-1a
+    mov     r9, 0x100000001b3
+.byte:
+    movzx   eax, byte [rbx]
+    call    .blank
+    je      .hashed
+    xor     r8, rax
+    imul    r8, r9
+    inc     rbx
+    cmp     rbx, rbp
+    jb      .byte
+.hashed:
+    mov     rdx, rbx
+    sub     rdx, rsi
+    mov     r9, [table]
+    mov     rax, r8
+    shr     rax, 32
+    xor     r8, rax
+.probe:
+    and     r8, [table_mask]
+    mov     rax, [r9 + r8*8]
+    test    rax, rax
+    jz      .new
+    cmp     rdx, [rax + node.length]
+    jne     .other
+    mov     rdi, [rax + node.name]
+    mov     r10, rsi
+    mov     rcx, rdx
+    repe    cmpsb
+    mov     rsi, r10
+    je      .found
+.other:
+    inc     r8
+    jmp     .probe
+.new:
+    mov     rax, [nodes_end]
+    add     qword [nodes_end], node.size
+    mov     [r9 + r8*8], rax
+    mov     [rax + node.name], rsi
+    mov     [rax + node.length], rdx
+.found:
+    clc
+    ret
+
+; less: CF set when the name of the node rax comes before that of rdx
+less:
     push    rsi
     push    rdi
-    mov     rax, SYS_READ
-    mov     rdi, STDIN_FILENO
-    mov     rsi, char_buf
-    mov     rdx, 1
-    syscall
+    mov     rsi, [rax + node.name]
+    mov     rdi, [rdx + node.name]
+    mov     rcx, [rax + node.length]
+    cmp     rcx, [rdx + node.length]
+    cmova   rcx, [rdx + node.length]
+    test    rcx, rcx                    ;never 0
+    repe    cmpsb
+    jne     .out
+    mov     rcx, [rax + node.length]
+    cmp     rcx, [rdx + node.length]
+    jmp     .popped
+.out:
+    mov     cl, [rsi - 1]
+    cmp     cl, [rdi - 1]
+.popped:
     pop     rdi
     pop     rsi
-    pop     rdx
-    pop     rcx
-    test    rax, rax
-    je      .eof
-    movzx   eax, byte [char_buf]
-    ret
-.eof:
-    mov     rax, -1
     ret
 
-; -------- helper: get_node_id --------
-; rsi -> token string
-; returns node id in rax
-get_node_id:
-    mov     rcx, [node_count]
-    xor     rbx, rbx
-.search:
-    cmp     rbx, rcx
-    je      .add
-    mov     rax, rbx
-    shl     rax, 5                      ;rbx * MAX_NAME_LEN
-    lea     rdi, [names + rax]
-    push    rsi
+; make_heap: order the r13 nodes at [heap], with the first one on top
+make_heap:
+    mov     r14, r13
+    shr     r14, 1
+.next:
+    dec     r14
+    js      .out
+    mov     rsi, r14
+    call    sift
+    jmp     .next
+.out:
+    ret
+
+; pop_heap: take the first one -> rax
+pop_heap:
+    mov     r8, [heap]
+    dec     r13
+    mov     rax, [r8]
+    push    rax
+    mov     rax, [r8 + r13*8]
+    mov     [r8], rax
+    xor     esi, esi
+    call    sift
+    pop     rax
+    ret
+
+; sift: move number rsi down to where it belongs
+sift:
+    mov     r8, [heap]
+.level:
+    lea     rdi, [rsi*2 + 1]
+    cmp     rdi, r13
+    jae     .out
+    lea     r9, [rdi + 1]
+    cmp     r9, r13
+    jae     .smaller
+    mov     rax, [r8 + r9*8]
+    mov     rdx, [r8 + rdi*8]
+    call    less
+    cmovc   rdi, r9
+.smaller:
+    mov     rax, [r8 + rdi*8]
+    mov     rdx, [r8 + rsi*8]
+    call    less
+    jnc     .out
+    mov     [r8 + rdi*8], rdx
+    mov     [r8 + rsi*8], rax
     mov     rsi, rdi
-    lea     rdi, [token_buf]
-    call    strings_equal               ;rax = 1 if equal
-    pop     rsi
-    cmp     rax, 1
-    je      .found
-    inc     rbx
-    jmp     .search
-
-.add:
-    cmp     rcx, MAX_NODES
-    jae     .found                      ;if full, just return last index
-    mov     rax, rcx
-    shl     rax, 5                      ;rcx * MAX_NAME_LEN
-    lea     rdi, [names + rax]
-    call    copy_string
-    mov     rax, rcx
-    inc     rcx
-    mov     [node_count], rcx
+    jmp     .level
+.out:
     ret
 
-.found:
-    mov     rax, rbx
-    ret
-
-; -------- helper: strings_equal --------
-; rdi -> str1, rsi -> str2
-; returns 1 if equal else 0
-strings_equal:
-    push    rcx
-    xor     rcx, rcx
-.eq_loop:
-    mov     al, [rdi + rcx]
-    cmp     al, [rsi + rcx]
-    jne     .not_eq
-    test    al, al
-    je      .is_eq
-    inc     rcx
-    jmp     .eq_loop
-.is_eq:
-    mov     rax, 1
-    jmp     .done
-.not_eq:
-    xor     rax, rax
-.done:
-    pop     rcx
-    ret
-
-; -------- helper: copy_string --------
-; rdi -> dest, token_buf -> src
-copy_string:
-    push    rcx
-    xor     rcx, rcx
-.cpy_loop:
-    mov     al, [token_buf + rcx]
-    mov     [rdi + rcx], al
-    test    al, al
-    je      .done
-    inc     rcx
-    cmp     rcx, MAX_NAME_LEN - 1
-    jb      .cpy_loop
-    mov     byte [rdi + rcx], 0
-.done:
-    pop     rcx
+; break_loop: all nodes left have something before them, so going back from any
+; of them ends up in a loop. Report it, and drop one of its pairs.
+break_loop:
+    mov     byte [status], 1
+    mov     rsi, [nodes]
+    xor     r13d, r13d                  ;some node that is left
+.node:
+    cmp     rsi, [nodes_end]
+    je      .linked
+    cmp     qword [rsi + node.count], 0
+    jle     .skip
+    mov     r13, rsi
+    mov     rdi, [rsi + node.pairs]
+.pair:
+    test    rdi, rdi
+    jz      .skip
+    mov     rax, [rdi + pair.second]
+    test    rax, rax
+    jz      .used
+    mov     [rax + node.before], rsi
+.used:
+    mov     rdi, [rdi + pair.next]
+    jmp     .pair
+.skip:
+    add     rsi, node.size
+    jmp     .node
+.linked:
+    mov     rcx, r12                    ;after so many steps, it is in a loop
+.back:
+    mov     r13, [r13 + node.before]
+    dec     rcx
+    jnz     .back
+    call    out_flush
+    mov     rsi, m_loop
+    call    err_str
+    mov     r14, r13
+.member:
+    mov     rsi, m_member
+    call    err_str
+    mov     rsi, [r14 + node.name]
+    mov     rdx, [r14 + node.length]
+    mov     edi, STDERR_FILENO
+    call    write_all
+    mov     rsi, m_newline
+    call    err_str
+    mov     r14, [r14 + node.before]
+    cmp     r14, r13
+    jne     .member
+    mov     rdi, [r13 + node.before]
+    mov     rdi, [rdi + node.pairs]
+.find:
+    cmp     r13, [rdi + pair.second]
+    je      .drop
+    mov     rdi, [rdi + pair.next]
+    jmp     .find
+.drop:
+    mov     qword [rdi + pair.second], 0
+    dec     qword [r13 + node.count]
+    jnz     .out
+    mov     rax, r13
+    call    append
+.out:
     ret
