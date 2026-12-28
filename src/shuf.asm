@@ -1,206 +1,364 @@
-; src/shuf.asm -- write a random permutation of the input lines.
-; Usage: shuf [FILE]   (reads stdin when no FILE is given)
+; src/shuf.asm -- shuf(1): print lines in random order.
+; Usage: shuf [-rz] [-n COUNT] [-o OUT] [FILE | -e ARG... | -i LOW-HIGH]
+;   -e  shuffle the arguments, -i the numbers from LOW to HIGH
+;   -n  print at most COUNT lines
+;   -r  choose every line anew, so that they can repeat; endless without -n
+;   -o  write to OUT, which may be the file read
+;   -z  lines end in NUL instead of newline
 ;
-; The input and the line tables live in memory sized to the input
-; (include/slurp.inc), so there is no fixed cap on bytes or lines.
-; r15 holds the input base and r8/r9/r10 the line_off/line_len/idx tables.
+; Every order is equally likely: numbers come from getrandom(2), and those
+; that would favour some lines are drawn again.
 
     %include "include/sysdefs.inc"
-    %include "include/slurp.inc"
 
-    %define OUTBUF_SIZE 65536
+    %define PROG "shuf"
+
+    %include "include/util.inc"
+
+    %define SYS_GETRANDOM 318
+    %define RANDOM_WORDS 512
 
 section .bss
-    nlines   resq 1
-    inlen    resq 1
-    randbuf  resq 1
-    outbuf   resb OUTBUF_SIZE
-    outlen   resq 1
+    random      resq RANDOM_WORDS
+    random_left resq 1
+    items       resq 1                  ;pointers to the lines, 0 with -i
+    count       resq 1
+    low         resq 1
+    limit       resq 1
+    output      resq 1
+    opt_e       resb 1
+    opt_i       resb 1
+    opt_r       resb 1
+
+section .data
+    delim       db 10
+
+section .rodata
+    optstring   db "ei:n:o:rz", 0
+    dash        db "-", 0
 
 section .text
 global _start
 
 _start:
-    mov     qword [outlen], 0
-    pop     rax                         ;argc
-    pop     rdi                         ;argv[0] discarded
-    cmp     rax, 2
-    jl      .stdin
-    pop     rsi                         ;argv[1] = file name
-    mov     rax, SYS_OPEN
-    mov     rdi, rsi
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
+    args_init
+    mov     qword [limit], -1
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    mov     rdi, [opt_arg]
+    cmp     al, 'e'
+    je      .echo
+    cmp     al, 'i'
+    je      .range
+    cmp     al, 'n'
+    je      .limit
+    cmp     al, 'o'
+    je      .output
+    cmp     al, 'r'
+    je      .repeat
+    cmp     al, 'z'
+    jne     .usage
+    mov     byte [delim], 0
+    jmp     .options
+.echo:
+    mov     byte [opt_e], 1
+    jmp     .options
+.output:
+    mov     [output], rdi
+    jmp     .options
+.repeat:
+    mov     byte [opt_r], 1
+    jmp     .options
+.limit:
+    call    parse_uint
+    jc      .badcount
+    cmp     rax, [limit]                ;the least of several
+    jae     .options
+    mov     [limit], rax
+    jmp     .options
+.range:
+    mov     byte [opt_i], 1
+    call    number
+    jc      .badrange
+    mov     [low], rax
+    cmp     byte [rdi], '-'
+    jne     .badrange
+    inc     rdi
+    call    number
+    jc      .badrange
+    cmp     byte [rdi], 0
+    jne     .badrange
+    inc     rax
+    sub     rax, [low]
+    jb      .badrange
+    mov     [count], rax
+    jmp     .options
+
+.parsed:
+    cmp     byte [opt_i], 0
+    jne     .numbers
+    cmp     byte [opt_e], 0
+    jne     .arguments
+    call    next_arg
+    test    rax, rax
+    jnz     .named
+    mov     rax, dash
+.named:
+    mov     r12, rax
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    mov     rdi, r12
+    call    open_in
+    jc      .failed
+    mov     rbx, rax
+    mov     rdi, rax
+    call    slurp
+    push    rdx
+    mov     rdi, rbx
+    call    close_in
+    pop     rdx
+    mov     rax, [slurp_err]
+    test    rax, rax
+    js      .unreadable
+    call    split_lines
+    jmp     .loaded
+.numbers:
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    cmp     byte [opt_e], 0
+    jne     .usage
+    jmp     .loaded
+.arguments:
+    mov     rax, [opt_idx]
+    mov     rcx, [opt_argc]
+    sub     rcx, rax
+    mov     [count], rcx
+    mov     rdx, [opt_argv]
+    lea     rax, [rdx + rax*8]
+    mov     [items], rax
+
+.loaded:
+    cmp     qword [output], 0
+    je      .print
+    mov     eax, SYS_OPEN
+    mov     rdi, [output]
+    mov     esi, O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 0o666
     syscall
     test    rax, rax
-    js      .stdin
+    js      .no_output
     mov     rdi, rax
-    jmp     .slurp
-.stdin:
-    xor     rdi, rdi
-.slurp:
-    call    slurp                       ;rax = input, rdx = length
-    mov     r15, rax
-    mov     [inlen], rdx
-
-; size the tables: one entry per newline plus an unterminated last line
-    xor     rbx, rbx
-    xor     rcx, rcx
-.count:
-    cmp     rcx, [inlen]
-    jge     .counted
-    cmp     byte [r15 + rcx], 10
-    jne     .count_adv
-    inc     rbx
-.count_adv:
-    inc     rcx
-    jmp     .count
-.counted:
-    inc     rbx
-    lea     rdi, [rbx * 8]
-    call    xalloc
-    mov     r12, rax                    ;line_off (xalloc clobbers r8-r10)
-    lea     rdi, [rbx * 8]
-    call    xalloc
-    mov     r13, rax                    ;line_len
-    lea     rdi, [rbx * 4]
-    call    xalloc
-    mov     r10, rax                    ;idx (dword line numbers)
-    mov     r8, r12
-    mov     r9, r13
-
-; build the line table
-    xor     r12, r12                    ;line count
-    xor     r13, r13                    ;current line start
-    xor     rcx, rcx                    ;scan position
-.scan:
-    cmp     rcx, [inlen]
-    jge     .scan_done
-    mov     al, [r15 + rcx]
-    cmp     al, 10
-    jne     .scan_adv
-    mov     [r8 + r12*8], r13
-    mov     rax, rcx
-    sub     rax, r13
-    mov     [r9 + r12*8], rax
-    mov     [r10 + r12*4], r12d
-    inc     r12
-    lea     r13, [rcx + 1]
-.scan_adv:
-    inc     rcx
-    jmp     .scan
-.scan_done:
-    mov     rax, [inlen]
-    cmp     r13, rax
-    jge     .have_lines
-    mov     [r8 + r12*8], r13
-    sub     rax, r13
-    mov     [r9 + r12*8], rax
-    mov     [r10 + r12*4], r12d
-    inc     r12
-.have_lines:
-    mov     [nlines], r12
-
-; Fisher-Yates shuffle of idx[]
-    mov     rax, [nlines]
-    cmp     rax, 1
-    jle     .output
-    mov     r12, rax
-    dec     r12
-.shuffle:
-    lea     rdi, [r12 + 1]
-    call    rand_below
-    mov     ecx, [r10 + r12*4]
-    mov     edx, [r10 + rax*4]
-    mov     [r10 + r12*4], edx
-    mov     [r10 + rax*4], ecx
-    dec     r12
-    jnz     .shuffle
-
-.output:
-    xor     r12, r12
-.out_loop:
-    cmp     r12, [nlines]
-    jge     .done
-    mov     eax, [r10 + r12*4]
-    mov     rsi, [r8 + rax*8]
-    mov     rcx, [r9 + rax*8]
-    add     rsi, r15                    ;absolute start of the line
-    xor     rbx, rbx
-.out_bytes:
-    cmp     rbx, rcx
-    jge     .out_nl
-    mov     al, [rsi + rbx]
-    call    out_char
-    inc     rbx
-    jmp     .out_bytes
-.out_nl:
-    mov     al, 10
-    call    out_char
-    inc     r12
-    jmp     .out_loop
-.done:
-    call    out_flush
-    exit    0
-
-; rand_below: rdi = N (>0) -> rax = uniform-ish value in [0, N)
-rand_below:
-    push    rbx
-    push    rcx
-    push    rdx
-    push    rsi
-    push    r11
-    mov     rbx, rdi
-    mov     rax, SYS_GETRANDOM
-    mov     rdi, randbuf
-    mov     rsi, 8
-    xor     rdx, rdx
+    mov     eax, SYS_DUP2
+    mov     esi, STDOUT_FILENO
     syscall
-    mov     rax, [randbuf]
-    xor     rdx, rdx
-    div     rbx
-    mov     rax, rdx
-    pop     r11
-    pop     rsi
-    pop     rdx
+.print:
+    mov     r13, [count]
+    mov     r14, [limit]
+    test    r14, r14
+    jz      .done
+    cmp     byte [opt_r], 0
+    jne     .repeated
+    cmp     r14, r13
+    cmova   r14, r13
+    test    r14, r14
+    jz      .done
+    mov     rax, r13                    ;[r15 + i*8] is i XOR the item in slot
+    shr     rax, 60                     ;i, so the table starts out in order,
+    jnz     .huge                       ;and pages never used take no memory
+    lea     rdi, [r13*8]
+    call    xalloc
+    mov     r15, rax
+    xor     r12d, r12d                  ;the first slot not printed yet
+.pick:
+    mov     rdi, r13
+    sub     rdi, r12
+    call    below
+    add     rax, r12
+    mov     rdi, rax
+    xor     rdi, [r15 + rax*8]
+    mov     rcx, r12                    ;its item moves to the chosen slot
+    xor     rcx, [r15 + r12*8]
+    xor     rcx, rax
+    mov     [r15 + rax*8], rcx
+    call    show
+    inc     r12
+    cmp     r12, r14
+    jb      .pick
+.done:
+    finish  0
+.repeated:
+    test    r13, r13
+    jz      .nothing
+.again:
+    mov     rdi, r13
+    call    below
+    mov     rdi, rax
+    call    show
+    cmp     qword [limit], -1
+    je      .again
+    dec     r14
+    jnz     .again
+    jmp     .done
+.nothing:
+    die     1, "no lines to repeat"
+.huge:
+    die     1, "range too large"
+.unreadable:
+    mov     rdi, r12
+    call    warn_errno
+.failed:
+    finish  1
+.no_output:
+    mov     rdi, [output]
+    call    warn_errno
+    finish  1
+.badcount:
+    die     1, "invalid line count"
+.badrange:
+    die     1, "invalid input range"
+.usage:
+    usage   1, "shuf [-rz] [-n COUNT] [-o OUT] [FILE | -e ARG... | -i LOW-HIGH]"
+
+; number: the digits at rdi -> rax, rdi past them. CF set when there are none
+; or the number does not fit.
+number:
+    xor     eax, eax
+    mov     rsi, rdi
+.digit:
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .end
+    mov     r8d, 10
+    mul     r8
+    jc      .out
+    add     rax, rcx
+    jc      .out
+    inc     rdi
+    jmp     .digit
+.end:
+    cmp     rsi, rdi                    ;CF set when it moved
+    cmc
+.out:
+    ret
+
+; split_lines: set [items] and [count] from the text at [slurp_ptr], rdx bytes
+split_lines:
+    push    rbx
+    mov     rbx, [slurp_ptr]
+    test    rdx, rdx
+    jz      .out
+    mov     al, [delim]
+    cmp     [rbx + rdx - 1], al
+    je      .ended
+    mov     [rbx + rdx], al
+    inc     rdx
+.ended:
+    push    rdx
+    mov     rdi, rbx
+    mov     rcx, rdx
+    xor     edx, edx
+.count:
+    repne   scasb
+    jne     .counted
+    inc     rdx
+    test    rcx, rcx
+    jnz     .count
+.counted:
+    mov     [count], rdx
+    lea     rdi, [rdx*8]
+    call    xalloc
+    mov     [items], rax
+    mov     rsi, rax
     pop     rcx
+    mov     rdi, rbx
+    mov     al, [delim]
+.line:
+    mov     [rsi], rdi
+    add     rsi, 8
+    repne   scasb
+    test    rcx, rcx
+    jnz     .line
+.out:
     pop     rbx
     ret
 
-out_char:
-    push    rdx
-    mov     rdx, [outlen]
-    cmp     rdx, OUTBUF_SIZE
-    jl      .store
-    call    out_flush
-    xor     rdx, rdx
-.store:
-    mov     [outbuf + rdx], al
-    inc     rdx
-    mov     [outlen], rdx
-    pop     rdx
+; show: print item number rdi
+show:
+    push    rbx
+    cmp     byte [opt_i], 0
+    jne     .number
+    mov     rax, [items]
+    mov     rbx, [rax + rdi*8]
+    cmp     byte [opt_e], 0
+    jne     .argument
+    mov     rdi, rbx
+    mov     al, [delim]
+    or      rcx, -1
+    repne   scasb
+    mov     rdx, rdi
+    sub     rdx, rbx
+    mov     rsi, rbx
+    call    out_buf
+    pop     rbx
+    ret
+.argument:
+    mov     rsi, rbx
+    call    out_str
+    jmp     .end
+.number:
+    mov     rax, rdi
+    add     rax, [low]
+    call    out_uint
+.end:
+    mov     al, [delim]
+    call    out_byte
+    pop     rbx
     ret
 
-out_flush:
-    push    rax
-    push    rcx
-    push    rdx
-    push    rsi
-    push    rdi
-    push    r11
-    mov     rdx, [outlen]
-    test    rdx, rdx
-    jz      .empty
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rsi, outbuf
+; below: rax = a random number less than rdi
+below:
+    push    rbx
+    mov     rbx, rdi
+.draw:
+    mov     rcx, [random_left]
+    test    rcx, rcx
+    jnz     .have
+    mov     eax, SYS_GETRANDOM
+    mov     rdi, random
+    mov     esi, RANDOM_WORDS * 8
+    xor     edx, edx
     syscall
-    mov     qword [outlen], 0
-.empty:
-    pop     r11
-    pop     rdi
-    pop     rsi
+    cmp     rax, -EINTR
+    je      .draw
+    mov     ecx, eax
+    shr     ecx, 3
+    test    rax, rax
+    jle     .failed
+.have:
+    dec     rcx
+    mov     [random_left], rcx
+    mov     rax, [random + rcx*8]
+    mul     rbx                         ;the high half is below rbx...
+    cmp     rax, rbx
+    jae     .fair
+    mov     rcx, rax                    ;...evenly, once the low half is at
+    mov     rax, rbx                    ;least 2^64 mod rbx
+    neg     rax
+    push    rdx
+    xor     edx, edx
+    div     rbx
+    cmp     rcx, rdx
     pop     rdx
-    pop     rcx
-    pop     rax
+    jb      .draw
+.fair:
+    mov     rax, rdx
+    pop     rbx
     ret
+.failed:
+    die     1, "cannot get random numbers"
