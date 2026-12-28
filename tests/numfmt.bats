@@ -39,3 +39,50 @@ load common
   run "$BIN/numfmt" --from=si 19E
   assert_failure 2
 }
+
+@test "numfmt — --field and --delimiter" {
+  run "$BIN/numfmt" --field=2- --to=si <<<"1000 2000 3000"
+  assert_output "1000 2.0K 3.0K"
+  run "$BIN/numfmt" -d: --field=1,3 --to=si <<<"1000:2000:3000"
+  assert_output "1.0K:2000:3.0K"
+  run "$BIN/numfmt" --field=3-2 1
+  assert_failure 1
+}
+
+@test "numfmt — --format" {
+  run "$BIN/numfmt" --to=si --format='<%8.2f>' 1500 -999999
+  assert_output $'<   1.50K>\n<  -1.00M>'
+  run "$BIN/numfmt" --format='%06.1f%%' 2.5
+  assert_output "0002.5%"
+  run "$BIN/numfmt" --to=iec --format='%-8f|' 2048
+  assert_output "2.0K    |"
+  run "$BIN/numfmt" --format='%d' 1
+  assert_failure 1
+}
+
+@test "numfmt — --suffix, units, --header and -z" {
+  run "$BIN/numfmt" --suffix=B --from=si 5KB 6K
+  assert_output $'5000B\n6000B'
+  run "$BIN/numfmt" --from-unit=512 --to-unit=Ki 4
+  assert_output 2
+  run "$BIN/numfmt" --header --to=si <<<$'1000\n1000'
+  assert_output $'1000\n1.0K'
+  run bash -c "printf '1000\\0002000\\000' | '$BIN/numfmt' -z --to=si | tr '\\0' @"
+  assert_output "1.0K@2.0K@"
+}
+
+@test "numfmt — --invalid" {
+  run --separate-stderr "$BIN/numfmt" --invalid=fail --to=si <<<$'x\n1000'
+  assert_failure 2
+  assert_output $'x\n1.0K'
+  run "$BIN/numfmt" --invalid=ignore --to=si <<<$'x\n1000'
+  assert_success
+  assert_output $'x\n1.0K'
+}
+
+@test "numfmt — large numbers are exact" {
+  run "$BIN/numfmt" --from=iec 7E
+  assert_output 8070450532247928832
+  run "$BIN/numfmt" --from=si --to=si 1000R
+  assert_output 1.0Q
+}
