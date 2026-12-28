@@ -38,7 +38,7 @@ load common
   assert_equal "$(tar -tf a.tar)" f
   run "$BIN/pax" -f f
   assert_failure 1
-  run "$BIN/pax" -i
+  run "$BIN/pax" -z
   assert_failure 1
   run bash -c "'$BIN/pax' -w f >/dev/full"
   assert_failure 1
@@ -145,4 +145,114 @@ load common
   assert_failure 1
   assert_output --partial "'..'"
   [ ! -e t/x/f ]
+}
+
+# a few files, with a hard link and a symbolic one
+few() {
+  mkdir -p src/sub
+  echo 1 >src/one
+  echo 2 >src/two
+  ln src/one src/sub/hard
+  ln -s one src/sym
+}
+
+@test "pax — cpio archives" {
+  cd "$TMP"
+  few
+  for f in cpio sv4cpio; do
+    run "$BIN/pax" -w -x $f -f a.$f src
+    assert_success
+    assert_equal "$(($(stat -c %s a.$f) % 5120))" 0
+    mkdir x
+    (cd x && "$BIN/pax" -r -pe -f ../a.$f)
+    diff -r src x/src
+    assert_equal "$(stat -c %h x/src/one)" 2
+    assert_equal "$(readlink x/src/sym)" one
+    rm -r x
+  done
+  assert_equal "$(head -c 6 a.cpio)" 070707
+  assert_equal "$(head -c 6 a.sv4cpio)" 070701
+}
+
+@test "pax — adds to archives" {
+  cd "$TMP"
+  few
+  for f in ustar pax cpio; do
+    "$BIN/pax" -w -x $f -f a.$f src/one
+    "$BIN/pax" -w -a -f a.$f src/two
+    assert_equal "$("$BIN/pax" -f a.$f)" $'src/one\nsrc/two'
+  done
+  touch -d '2 seconds' src/two
+  "$BIN/pax" -w -a -u -f a.pax src/one src/two
+  assert_equal "$("$BIN/pax" -f a.pax)" $'src/one\nsrc/two\nsrc/two'
+  run "$BIN/pax" -w -a -x cpio -f a.ustar src/two
+  assert_failure 1
+  assert_output --partial "another format"
+}
+
+@test "pax — -s changes names and what links refer to" {
+  cd "$TMP"
+  few
+  run bash -c "'$BIN/pax' -w -s ',^src/\(o[a-z]*\),new/<\1>,p' -s '/.*two//' src/one src/two src/sub | tar -tvf - | sed 's/.*:.. //'"
+  assert_output $'src/one >> new/<one>\nnew/<one>\nsrc/sub/\nsrc/sub/hard link to new/<one>'
+  mkdir x
+  "$BIN/pax" -rw -s '/^src/x/' -s '/o/O/g' src x
+  assert_equal "$(cd x/x && ls)" $'one\nsub\nsym\ntwo'
+  assert_equal "$(stat -c %h x/x/one)" 2
+}
+
+@test "pax — sparse files as GNU tar writes them" {
+  cd "$TMP"
+  truncate -s 1M sp
+  printf middle | dd of=sp bs=1 seek=500000 conv=notrunc 2>/dev/null
+  for f in gnu "posix --sparse-version=0.0" "posix --sparse-version=0.1" "posix --sparse-version=1.0"; do
+    # shellcheck disable=SC2086
+    tar -cSf a.tar --format=$f sp
+    [ "$(stat -c %s a.tar)" -lt 100000 ]
+    mkdir x
+    (cd x && "$BIN/pax" -r -f ../a.tar)
+    cmp sp x/sp
+    rm -r x
+  done
+}
+
+@test "pax — -o has records for headers and a format for lists" {
+  cd "$TMP"
+  few
+  "$BIN/pax" -w -x pax -o 'comment=c\,d,uname:=somebody' -o 'delete=[am]time' -f a.tar src/one src/sym
+  grep -aq 'comment=c,d' a.tar
+  ! grep -aq 'mtime=' a.tar
+  run "$BIN/pax" -v -o 'gname:=them,listopt=%M|%(uname)s|%-6(gname)s|%3(size)d|%L|%(mode)o' -f a.tar
+  assert_line --index 0 "-rw-r--r--|somebody|them  |  2|src/one|644"
+  assert_line --index 1 --partial "|src/sym -> one|"
+  run "$BIN/pax" -v -o 'listopt=%(mtime=%Y-%m)T' -f a.tar
+  assert_line --index 0 "$(date +%Y-%m)"
+  run "$BIN/pax" -o nonsense -f a.tar
+  assert_failure 1
+}
+
+@test "pax — -t, -b and -i" {
+  cd "$TMP"
+  few
+  touch -a -d '2001-01-01 UTC' src/two
+  "$BIN/pax" -w -t -b 1k -f a.tar src/two
+  assert_equal "$(stat -c %X src/two)" 978307200
+  assert_equal "$(stat -c %s a.tar)" 2048
+  run "$BIN/pax" -w -b 100 -f b.tar src/two
+  assert_failure 1
+  command -v python3 >/dev/null || return 0
+  python3 - "$BIN/pax" <<'EOF'
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], ["pax", "-w", "-i", "-f", "c.tar", "src/one", "src/two", "src/sym"])
+os.write(fd, b"renamed\n\n.\n")
+try:
+    while os.read(fd, 1000):
+        pass
+except OSError:
+    pass
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+EOF
+  assert_equal "$("$BIN/pax" -f c.tar)" $'renamed\nsrc/sym'
 }

@@ -1,26 +1,43 @@
 ; src/pax.asm -- pax(1): write, list and extract archives, and copy files.
-; Usage: pax [-cdnv] [-f ARCHIVE] [PATTERN...]
-;        pax -r [-cdiknuv] [-f ARCHIVE] [-p STRING] [PATTERN...]
-;        pax -w [-dHLv] [-x FORMAT] [-f ARCHIVE] [FILE...]
-;        pax -rw [-dHklLuv] [-p STRING] [FILE...] DIRECTORY
+; Usage: pax [-cdinv] [-f ARCHIVE] [-o OPTIONS] [-s /OLD/NEW/] [PATTERN...]
+;        pax -r [-cdiknuv] [-f ARCHIVE] [-o OPTIONS] [-p STRING] [-s /OLD/NEW/]
+;            [PATTERN...]
+;        pax -w [-adHiLtuvX] [-b SIZE] [-f ARCHIVE] [-o OPTIONS] [-s /OLD/NEW/]
+;            [-x FORMAT] [FILE...]
+;        pax -rw [-dHiklLtuvX] [-p STRING] [-s /OLD/NEW/] [FILE...] DIRECTORY
 ;
+;   -a  add the files to the end of an archive; with -u only those that are newer
+;       than in there
+;   -b  the size of the archive is a multiple of this, 10240, or 5120 for cpio
 ;   -c  the members that match no pattern
 ;   -d  do not go into directories, nor let patterns stand for all in them
 ;   -f  the archive, instead of standard output or input
 ;   -H  follow links that are operands; -L all links
+;   -i  ask on the terminal for the name of each file: nothing leaves it out, and
+;       "." keeps its name
 ;   -k  keep the files that exist
 ;   -l  make links instead of copies where that is possible
 ;   -n  only the first member for each pattern
+;   -o  "KEY=VALUE" and "KEY:=VALUE" records for the extended headers, or
+;       instead of what these have; delete=PATTERN, exthdr.name=,
+;       globexthdr.name=, linkdata, times, and listopt=FORMAT for lists.
+;       invalid= is accepted, but names stay as they are in any case.
 ;   -p  what to preserve: a and m are not the times, o the owner, p the mode,
 ;       e everything
 ;   -r  extract the members; -w write an archive of the files, or of those that
 ;       standard input names; both: copy those into the directory
+;   -s  change names as the command s of ed does, with the flags g, and p to
+;       show it; a name that becomes empty is left out. The first -s that finds
+;       something counts.
+;   -t  set the times of access back to what they were before reading
 ;   -u  keep the files that are not older
 ;   -v  show the names, or when listing more than that
-;   -x  ustar, or pax, which has the exact times as well. Without it, only what
-;       ustar has no space for is stored in the way of pax.
+;   -X  do not go into directories on other devices
+;   -x  ustar, or pax, which has the exact times as well, or cpio, or sv4cpio.
+;       Without it, only what ustar has no space for is stored in the way of pax.
 ;
-; Reads both formats and that of GNU tar, but not sparse files. In patterns "*"
+; Reads all of these, the format of GNU tar, and that of cpio with binary
+; headers. Sparse files are read, but not written as such. In patterns "*"
 ; matches slashes as well.
 ;
 ; Nothing is written outside of the current directory: slashes at the start of
@@ -29,7 +46,7 @@
 ; came from the archive.
 ;
 ; A copy is made by a process that writes an archive to a pipe and one that
-; extracts it. Out of scope are -a, -i, -o, -s, -t and -X, and cpio.
+; extracts it, and changes names.
 
     %include "include/sysdefs.inc"
 
@@ -42,6 +59,10 @@
     %include "include/walk.inc"
     %include "include/paths.inc"
     %include "include/msort.inc"
+    %include "include/regex.inc"
+    %include "include/timezone.inc"
+    %include "include/datefmt.inc"
+    %include "include/numformat.inc"
 
     %define SYS_FSTAT 5
     %define SYS_LSTAT 6
@@ -70,6 +91,10 @@
     %define FORMAT_ANY 0
     %define FORMAT_USTAR 1
     %define FORMAT_PAX 2
+    %define FORMAT_CPIO 3               ;from here on
+    %define FORMAT_NEW 4                ;sv4cpio
+    %define FORMAT_BINARY 5             ;only for reading
+    %define NAME_CAP (2 * WALK_PATH_CAP)
 
 ; where a header has its fields
     %define H_NAME 0
@@ -120,6 +145,19 @@
     %define X_ATIME 16
     %define X_SPARSE 32
 
+; -s and -o
+    %define S_NEXT 0
+    %define S_PROG 8
+    %define S_NEW 16                    ;what is put in, up to a 0
+    %define S_FLAGS 24                  ;1 = g, 2 = p
+    %define S_SIZE 32
+    %define L_NEXT 0
+    %define L_KEY 8
+    %define L_VALUE 16
+    %define L_TEXT 24                   ;"KEY=VALUE"
+    %define L_LEN 32
+    %define L_SIZE 40
+
 section .bss
     reader      resb LR_SIZE
     header      resb BLOCK
@@ -145,6 +183,57 @@ section .bss
     x_gid       resq 1
     x_mtime     resq 2
     x_atime     resq 2
+    x_uname     resq 2
+    x_gname     resq 2
+    x_spname    resq 2                  ;of a sparse file
+    x_real      resq 1                  ;and its size
+    x_mapped    resq 1                  ;1: its map comes before the data
+    link_body   resb 1                  ;a link can have data
+    sp_vals     resq 1                  ;offset and length of its parts
+    sp_n        resq 1
+    sp_cap      resq 1
+    sp_block    resb BLOCK
+    sp_left     resq 1                  ;of that block
+
+    kind        resb 1                  ;FORMAT_... of what is read
+    in_fd       resq 1
+    in_total    resq 1                  ;bytes read
+    header_at   resq 1                  ;where the first header of a member is
+    written     resq 1
+    block_size  resq 1                  ;-b
+    top_dev     resq 1                  ;-X
+    cf          resq 16                 ;the fields of a cpio header
+    cf_raw      resb 112
+    link_key    resq 2
+    link_new    resb 1
+    scanning    resb 1                  ;-a: only look for the end
+    no_rename   resb 1
+    id_next     resq 1                  ;numbers for cpio
+    subs        resq 1                  ;-s, in order
+    subs_end    resq 1
+global_o    resq 2                  ;-o KEY=VALUE: first, and last
+    each_o      resq 2                  ;-o KEY:=VALUE
+    deletes     resq 2                  ;-o delete=
+globals     resq 2                  ;from the archive
+    listopt     resq 1
+    ext_name    resq 1
+    glob_name   resq 1
+    ext_type    resb 1
+    linkdata    resb 1
+    opt_a       resb 1
+    opt_i       resb 1
+    opt_t       resb 1
+    opt_X       resb 1
+    tty         resb LR_SIZE
+    new_len     resq 1
+    m_source    resq 1                  ;the name before -s and -i
+    m_stored    resq 1                  ;size in the archive
+    sub_at      resq 1
+    sub_mem     resb NAME_CAP + 8
+    out_name    resb NAME_CAP + 8
+    key_mem     resb NAME_CAP + 8
+    mode_mem    resb 16
+    mode_at     resq 1
 
     m_name      resq 2                  ;the member
     m_link      resq 2
@@ -183,25 +272,48 @@ section .bss
     time_mem    resb 64
     own_name    resb 264
     own_link    resb 104
-    account_mem resb 40
+    account_mem resb 264
+    one         resb 8
+    time_text   resq 1
     dest        resb WALK_PATH_CAP + 8
     dest_link   resb WALK_PATH_CAP + 8
     ext_mem     resb 2 * WALK_PATH_CAP + IN_CAP + 2 * BLOCK
     in_mem      resb IN_CAP
 
 section .rodata
-    optstring   db "cdf:HklLnp:ruvwx:", 0
+    optstring   db "ab:cdf:HiklLno:p:rs:tuvwXx:", 0
     s_ustar     db "ustar", 0
     s_pax       db "pax", 0
+    s_cpio      db "cpio", 0
+    s_new       db "sv4cpio", 0
+    s_tty       db "/dev/tty", 0
+    s_ask       db ": new name, or . to keep it, or nothing to leave it out? ", 0
+    s_changed   db " >> ", 0
+    s_trailer   db "TRAILER!!!", 0
+    s_global    db "PaxHeaders/g", 0
+    s_cpio_old  db "070707"
+    s_cpio_new  db "070701"
+    hex_digits  db "0123456789abcdef"
+; the fields of cpio headers: numbers of digits, and then 0
+    f_old       db 6, 6, 6, 6, 6, 6, 6, 11, 6, 11, 0
+    s_recent    db "%b %e %H:%M", 0
+    s_ago       db "%b %e  %Y", 0
+    k_delete    db "delete", 0
+    k_exthdr    db "exthdr.name", 0
+    k_globhdr   db "globexthdr.name", 0
+    k_invalid   db "invalid", 0
+    k_linkdata  db "linkdata", 0
+    k_listopt   db "listopt", 0
+    k_times     db "times", 0
+    invalids    db "bypass", 0, "rename", 0, "UTF-8", 0, "write", 0, "binary", 0, 0
     s_extended  db "PaxHeaders/x"
     s_extended_len equ $ - s_extended
-    prefix      db "pax: ", 0
+    s_prog      db "pax: ", 0
     w_name      db ": the name does not fit in the archive", 10, 0
     w_number    db ": the owner, the size or the time does not fit in the archive", 10, 0
     w_socket    db ": sockets are not archived", 10, 0
     w_short     db ": the file became shorter", 10, 0
     r_dots      db ": not extracted, because the name has a '..'", 10, 0
-    r_sparse    db ": not extracted, because it is a sparse file", 10, 0
     r_same      db ": this is the file itself", 10, 0
     r_missing   db ": not found in the archive", 10, 0
     k_path      db "path", 0
@@ -211,12 +323,27 @@ section .rodata
     k_gid       db "gid", 0
     k_mtime     db "mtime", 0
     k_atime     db "atime", 0
-    k_sparse    db "GNU.sparse.", 0
+    k_uname     db "uname", 0
+    k_gname     db "gname", 0
+    k_sp_name   db "GNU.sparse.name", 0
+    k_sp_size   db "GNU.sparse.size", 0
+    k_sp_real   db "GNU.sparse.realsize", 0
+    k_sp_map    db "GNU.sparse.map", 0
+    k_sp_offset db "GNU.sparse.offset", 0
+    k_sp_bytes  db "GNU.sparse.numbytes", 0
+    k_sp_major  db "GNU.sparse.major", 0
+; for listopt
+    k_name      db "name", 0
+    k_linkname  db "linkname", 0
+    k_mode      db "mode", 0
+    k_typeflag  db "typeflag", 0
+    k_devmajor  db "devmajor", 0
+    k_devminor  db "devminor", 0
+    k_chksum    db "chksum", 0
     s_arrow     db " -> ", 0
     s_equal     db " == ", 0
     s_types     db "-hlcbdp"            ;in the order of the type digits
     s_rwx       db "rwxrwxrwx"
-    s_months    db "JanFebMarAprMayJunJulAugSepOctNovDec"
 
 section .text
 global _start
@@ -225,11 +352,26 @@ _start:
     args_init
     mov     byte [keep_atime], 1
     mov     byte [keep_mtime], 1
+    mov     qword [id_next], 1
+    mov     rdi, [opt_envp]
+    call    tz_init
 .options:
     mov     rdi, optstring
     call    getopt_any
     test    al, al
     jz      .parsed
+    mov     rcx, opt_a
+    cmp     al, 'a'
+    je      .set
+    mov     rcx, opt_i
+    cmp     al, 'i'
+    je      .set
+    mov     rcx, opt_t
+    cmp     al, 't'
+    je      .set
+    mov     rcx, opt_X
+    cmp     al, 'X'
+    je      .set
     mov     rcx, opt_c
     cmp     al, 'c'
     je      .set
@@ -265,6 +407,12 @@ _start:
     je      .l
     cmp     al, 'p'
     je      .p
+    cmp     al, 'b'
+    je      .b
+    cmp     al, 'o'
+    je      .o
+    cmp     al, 's'
+    je      .s
     cmp     al, 'x'
     jne     .usage
     mov     byte [format], FORMAT_USTAR
@@ -277,7 +425,26 @@ _start:
     mov     rsi, s_pax
     call    streq
     je      .options
-    die     1, "the format can be ustar or pax"
+    mov     byte [format], FORMAT_CPIO
+    mov     rdi, [opt_arg]
+    mov     rsi, s_cpio
+    call    streq
+    je      .options
+    mov     byte [format], FORMAT_NEW
+    mov     rdi, [opt_arg]
+    mov     rsi, s_new
+    call    streq
+    je      .options
+    die     1, "the format can be ustar, pax, cpio or sv4cpio"
+.b:
+    call    block_option
+    jmp     .options
+.o:
+    call    header_options
+    jmp     .options
+.s:
+    call    substitution
+    jmp     .options
 .set:
     mov     byte [rcx], 1
     jmp     .options
@@ -340,7 +507,16 @@ _start:
     cmp     byte [opt_r], 0
     jne     .copy
 
+    cmp     byte [format], FORMAT_ANY   ;-o is for the headers of pax
+    jne     .has_format
+    mov     rax, [global_o]
+    or      rax, [each_o]
+    jz      .has_format
+    mov     byte [format], FORMAT_PAX
+.has_format:
     mov     rdi, [archive]
+    cmp     byte [opt_a], 0
+    jne     .append
     test    rdi, rdi
     jz      .opened
     mov     eax, SYS_OPEN
@@ -360,7 +536,11 @@ _start:
     syscall
 .write:
     mov     qword [walk_pre], add_member
-    mov     qword [walk_post], .nothing
+    mov     qword [walk_post], reset_atime
+    cmp     byte [no_rename], 0
+    jne     .no_global
+    call    out_global
+.no_global:
     call    next_arg
     mov     rbx, rax
     test    rax, rax
@@ -372,6 +552,57 @@ _start:
     test    rax, rax
     jnz     .operand
     jmp     .finish
+
+.append:                                ;find the end of what is there
+    test    rdi, rdi
+    jz      .usage
+    mov     eax, SYS_OPEN
+    mov     esi, O_RDWR | O_CREAT
+    mov     edx, 0o666
+    syscall
+    test    rax, rax
+    js      .badarchive
+    mov     [in_fd], rax
+    mov     byte [scanning], 1
+    call    read_archive
+    mov     al, [kind]
+    test    al, al
+    jz      .appended                   ;it is empty
+    cmp     al, FORMAT_BINARY
+    je      .other_format
+    cmp     al, FORMAT_CPIO
+    jae     .cpio_there
+    cmp     byte [format], FORMAT_CPIO
+    jae     .other_format
+    jmp     .appended
+.cpio_there:
+    cmp     byte [format], FORMAT_ANY
+    je      .as_there
+    cmp     byte [format], al
+    jne     .other_format
+.as_there:
+    mov     [format], al
+.appended:
+    mov     eax, SYS_LSEEK
+    mov     rdi, [in_fd]
+    mov     rsi, [header_at]
+    mov     [written], rsi
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .badarchive
+    mov     eax, SYS_FTRUNCATE
+    mov     rdi, [in_fd]
+    mov     rsi, [header_at]
+    syscall
+    mov     eax, SYS_DUP2
+    mov     rdi, [in_fd]
+    mov     esi, STDOUT_FILENO
+    syscall
+    jmp     .opened
+.other_format:
+    die     1, "the archive has another format"
+
 .names:
     mov     rdi, reader
     call    lr_next
@@ -387,19 +618,15 @@ _start:
     xor     edi, edi
     call    warn_errno
     mov     byte [status], 1
-.finish:                                ;two empty blocks
-    call    clear_header
-    call    out_header
-    call    out_header
+.finish:
+    call    out_end
     movzx   edi, byte [status]
     or      dil, [walk_failed]
     jmp     finish_rdi
 .add:
     mov     rdi, rbx
     mov     esi, [walk_how]
-    call    walk
-.nothing:
-    ret
+    jmp     walk
 
 .read:
     mov     rax, [opt_idx]
@@ -460,6 +687,8 @@ _start:
     test    rax, rax
     js      .baddir
     mov     [source_dir], rax
+    cmp     byte [opt_a], 0
+    jne     .usage
     mov     byte [format], FORMAT_PAX
     xor     ebx, ebx
     mov     eax, SYS_PIPE
@@ -473,6 +702,8 @@ _start:
     js      .baddir
     jnz     .parent
     mov     byte [opt_v], 0             ;that is for the other one
+    mov     byte [no_rename], 1
+    mov     byte [opt_u], 0
     mov     eax, SYS_CLOSE
     mov     edi, [pipe_fds]
     syscall
@@ -506,7 +737,7 @@ _start:
     call    warn_errno
     finish  1
 .usage:
-    usage   1, "pax [-r | -w | -rw] [-cdHklLnuv] [-p STRING] [-x FORMAT] [-f ARCHIVE] [PATTERN | FILE...] [DIRECTORY]"
+    usage   1, "pax [-r | -w [-a] | -rw] [-cdHiklLntuvX] [-b SIZE] [-o OPTIONS] [-p STRING] [-s /OLD/NEW/[gp]] [-x FORMAT] [-f ARCHIVE] [PATTERN | FILE...] [DIRECTORY]"
 
 ; ---------------------------------------------------------------------------
 ; Memory
@@ -614,6 +845,570 @@ table_add:
     ret
 
 ; ---------------------------------------------------------------------------
+; -b, -o and -s
+; ---------------------------------------------------------------------------
+block_option:
+    mov     rsi, [opt_arg]
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .unit
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     rsi
+    cmp     rax, 1 << 30
+    jbe     .digit
+    jmp     .bad
+.unit:
+    mov     cl, [rsi]
+    test    cl, cl
+    jz      .check
+    cmp     byte [rsi + 1], 0
+    jne     .bad
+    mov     edx, 512
+    cmp     cl, 'b'
+    je      .times
+    mov     edx, 1024
+    cmp     cl, 'k'
+    je      .times
+    mov     edx, 1 << 20
+    cmp     cl, 'm'
+    jne     .bad
+.times:
+    imul    rax, rdx
+.check:
+    test    rax, rax
+    jz      .bad
+    test    eax, BLOCK - 1
+    jnz     .bad
+    mov     rcx, 1 << 30
+    cmp     rax, rcx
+    ja      .bad
+    mov     [block_size], rax
+    ret
+.bad:
+    die     1, "the size for -b has to be a multiple of 512"
+
+; add_node: a node of rdi bytes, zeroed, at the end of the list rbx -> rax
+add_node:
+    call    xalloc
+    mov     rcx, [rbx + 8]
+    test    rcx, rcx
+    jnz     .link
+    mov     rcx, rbx
+.link:
+    mov     [rcx], rax                  ;the first field is the next node
+    mov     [rbx + 8], rax
+    ret
+
+; substitution: the argument of -s
+substitution:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, [opt_arg]
+    mov     r13b, [r12]                 ;what is between the parts
+    test    r13b, r13b
+    jz      .bad
+    inc     r12
+    mov     rbx, subs
+    mov     edi, S_SIZE
+    call    add_node
+    mov     r14, rax
+    call    .part
+    push    rsi
+    mov     rdx, rdi
+    sub     rdx, rsi
+    xor     edi, edi
+    call    rx_compile
+    jc      .expression
+    mov     [r14 + S_PROG], rax
+    pop     rsi
+    call    .part
+    mov     [r14 + S_NEW], rsi
+.flag:
+    mov     al, [r12]
+    inc     r12
+    mov     ecx, 1
+    cmp     al, 'g'
+    je      .set
+    mov     ecx, 2
+    cmp     al, 'p'
+    je      .set
+    test    al, al
+    jnz     .bad
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.set:
+    or      [r14 + S_FLAGS], rcx
+    jmp     .flag
+.bad:
+    die     1, "-s needs /OLD/NEW/, with g or p after it"
+.expression:
+    mov     rbx, rsi
+    mov     rsi, s_prog
+    call    err_str
+    mov     rsi, rbx
+    call    err_str
+    mov     rsi, util_nl
+    call    err_str
+    finish  1
+.part:                                  ;rsi to rdi = a copy of the next part
+    mov     rsi, r12
+    call    length
+    lea     rdi, [rdx + 1]
+    call    xalloc
+    mov     rsi, rax
+    mov     rdi, rax
+.byte:
+    mov     al, [r12]
+    test    al, al
+    jz      .bad
+    inc     r12
+    cmp     al, r13b
+    je      .ended
+    cmp     al, 92
+    jne     .store
+    mov     dl, [r12]
+    test    dl, dl
+    jz      .bad
+    inc     r12
+    cmp     dl, r13b
+    je      .second
+    stosb
+.second:
+    mov     al, dl
+.store:
+    stosb
+    jmp     .byte
+.ended:
+    mov     byte [rdi], 0
+    ret
+
+; header_options: the argument of -o
+header_options:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, [opt_arg]
+.next:
+    mov     al, [r12]                   ;blanks and commas in front
+    cmp     al, ' '
+    je      .skip
+    cmp     al, 9
+    je      .skip
+    cmp     al, 10
+    je      .skip
+    cmp     al, ','
+    je      .skip
+    test    al, al
+    jz      .out
+    mov     rsi, r12
+    call    length
+    push    rdx
+    lea     rdi, [rdx*2 + 8]
+    call    xalloc
+    pop     rdx
+    mov     r13, rax                    ;the key, and after that "KEY=VALUE"
+    lea     r14, [rax + rdx + 2]
+    mov     rdi, rax
+    xor     r15d, r15d                  ;0 without "=", 2 for ":="
+.key:
+    mov     al, [r12]
+    test    al, al
+    jz      .keyed
+    cmp     al, ','
+    je      .keyed
+    inc     r12
+    cmp     al, '='
+    je      .equal
+    cmp     al, ':'
+    jne     .letter
+    cmp     byte [r12], '='
+    jne     .letter
+    inc     r12
+    mov     r15d, 2
+    jmp     .keyed
+.letter:
+    stosb
+    jmp     .key
+.skip:
+    inc     r12
+    jmp     .next
+.equal:
+    mov     r15d, 1
+.keyed:
+    mov     byte [rdi], 0
+    mov     rsi, r13                    ;"KEY="
+    mov     rdi, r14
+.copy:
+    lodsb
+    stosb
+    test    al, al
+    jnz     .copy
+    mov     byte [rdi - 1], '='
+    mov     rbx, rdi                    ;value
+    push    rdi
+    mov     rdi, r13
+    mov     rsi, k_listopt
+    call    streq
+    pop     rdi
+    je      .listopt
+    test    r15d, r15d
+    jz      .valued
+.value:
+    mov     al, [r12]
+    test    al, al
+    jz      .valued
+    cmp     al, ','
+    je      .valued
+    inc     r12
+    cmp     al, 92
+    jne     .store
+    cmp     byte [r12], ','
+    jne     .store
+    mov     al, ','
+    inc     r12
+.store:
+    stosb
+    jmp     .value
+.valued:
+    mov     byte [rdi], 0
+    mov     [time_mem], rdi             ;its end
+    mov     rsi, k_linkdata
+    call    .is
+    je      .linkdata
+    mov     rsi, k_times
+    call    .is
+    je      .pax
+    test    r15d, r15d
+    jz      .bad
+    mov     rcx, deletes
+    mov     rsi, k_delete
+    call    .is
+    je      .node
+    mov     rsi, k_exthdr
+    call    .is
+    mov     rcx, ext_name
+    je      .set
+    mov     rsi, k_globhdr
+    call    .is
+    mov     rcx, glob_name
+    je      .set
+    mov     rsi, k_invalid
+    call    .is
+    je      .invalid
+    mov     rcx, global_o
+    cmp     r15d, 2
+    jne     .node
+    mov     rcx, each_o
+.node:
+    push    rbx
+    mov     rbx, rcx
+    mov     edi, L_SIZE
+    call    add_node
+    pop     rbx
+    mov     [rax + L_KEY], r13
+    mov     [rax + L_VALUE], rbx
+    mov     [rax + L_TEXT], r14
+    mov     rcx, [time_mem]
+    sub     rcx, r14
+    mov     [rax + L_LEN], rcx
+    jmp     .next
+.set:
+    mov     [rcx], rbx
+    jmp     .next
+.linkdata:
+    mov     byte [linkdata], 1
+.pax:
+    cmp     byte [format], FORMAT_ANY
+    jne     .next
+    mov     byte [format], FORMAT_PAX
+    jmp     .next
+.invalid:
+    mov     r15, invalids
+.action:
+    cmp     byte [r15], 0
+    je      .bad
+    mov     rdi, rbx
+    mov     rsi, r15
+    call    streq
+    je      .next
+    mov     rsi, r15
+    call    length
+    lea     r15, [r15 + rdx + 1]
+    jmp     .action
+.listopt:                               ;all that follows, after what was there
+    mov     rsi, r12
+    call    length
+    push    rdx
+    mov     rsi, [listopt]
+    xor     edx, edx
+    test    rsi, rsi
+    jz      .none
+    call    length
+.none:
+    push    rdx
+    lea     rdi, [rdx + 1]
+    add     rdi, [rsp + 8]
+    call    xalloc
+    pop     rcx
+    mov     rsi, [listopt]
+    mov     rdi, rax
+    rep     movsb
+    pop     rcx
+    mov     rsi, r12
+    rep     movsb
+    mov     [listopt], rax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.is:                                    ;ZF set when the key is rsi
+    push    rcx
+    mov     rdi, r13
+    call    streq
+    pop     rcx
+    ret
+.bad:
+    mov     rdi, r13
+    mov     rsi, .unknown
+    call    complain_of
+    finish  1
+section .rodata
+.unknown:
+    db      ": unknown or wrong keyword for -o", 10, 0
+section .text
+
+; deleted: CF set when -o delete= has a pattern for the key rdi
+deleted:
+    push    rbx
+    push    r12
+    mov     r12, rdi
+    mov     rbx, [deletes]
+.next:
+    test    rbx, rbx                    ;CF is clear
+    jz      .out
+    mov     rdi, [rbx + L_VALUE]
+    mov     rsi, r12
+    call    glob
+    mov     rbx, [rbx + L_NEXT]
+    jc      .next
+    stc
+.out:
+    pop     r12
+    pop     rbx
+    ret
+
+; rename: rsi, rdx = a name -> as -s and -i change it, with a 0 after it; rdx = 0
+; when it is to be left out
+rename:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     rbx, [subs]
+.sub:
+    test    rbx, rbx
+    jz      .ask
+    call    substitute
+    mov     rbx, [rbx + S_NEXT]
+    jc      .sub
+    mov     r12, sub_mem
+    mov     r13, [sub_at]
+    sub     r13, r12
+.ask:
+    test    r13, r13
+    jz      .out
+    cmp     byte [opt_i], 0
+    je      .out
+    cmp     qword [tty + LR_FD], 0
+    jne     .prompt
+    mov     eax, SYS_OPEN
+    mov     rdi, s_tty
+    mov     esi, O_RDWR
+    syscall
+    test    rax, rax
+    js      .no_tty
+    mov     [tty + LR_FD], rax
+.prompt:
+    mov     rsi, r12
+    mov     rdx, r13
+    call    .say
+    mov     rsi, s_ask
+    call    length
+    call    .say
+    mov     rdi, tty
+    call    lr_next
+    jc      .ended
+    test    rdx, rdx
+    jz      .nothing
+    mov     byte [rsi + rdx], 0
+    cmp     rdx, NAME_CAP / 2
+    ja      too_long
+    cmp     word [rsi], '.'
+    je      .out
+    mov     r12, rsi
+.nothing:
+    mov     r13, rdx
+.out:
+    mov     rsi, r12
+    mov     rdx, r13
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.say:
+    mov     rdi, [tty + LR_FD]
+    jmp     write_all
+.ended:
+    call    out_flush
+    call    finish_queue
+    finish  1
+.no_tty:
+    mov     rdi, s_tty
+    call    warn_errno
+    finish  1
+
+too_long:
+    die     1, "a new name is too long"
+
+; substitute: do the -s rbx to the r13 bytes at r12 -> sub_mem up to [sub_at]; CF
+; set when it finds nothing
+substitute:
+    push    r14
+    push    r15
+    mov     qword [sub_at], sub_mem
+    xor     r14d, r14d                  ;how far it is done
+    mov     r15, -1                     ;end of the last match
+.next:
+    mov     rdi, [rbx + S_PROG]
+    mov     rsi, r12
+    mov     rdx, r13
+    mov     rcx, r14
+    call    rx_search
+    jc      .rest
+    lea     rsi, [r12 + r14]
+    mov     rdx, [rx_caps]
+    sub     rdx, r14
+    call    .add
+    mov     rax, [rx_caps]
+    cmp     rax, [rx_caps + 8]
+    jne     .replace
+    cmp     rax, r15                    ;nothing, right after a match
+    je      .step
+.replace:
+    push    qword [rx_caps + 8]
+    call    .new
+    pop     r15
+.step:
+    mov     r14, [rx_caps + 8]
+    cmp     r14, [rx_caps]
+    jne     .again
+    cmp     r14, r13
+    jae     .rest
+    test    qword [rbx + S_FLAGS], 1
+    jz      .rest
+    lea     rsi, [r12 + r14]
+    mov     edx, 1
+    call    .add
+    inc     r14
+.again:
+    test    qword [rbx + S_FLAGS], 1
+    jz      .rest
+    cmp     r14, r13
+    jbe     .next
+.rest:
+    cmp     r15, -1
+    je      .nothing
+    lea     rsi, [r12 + r14]
+    mov     rdx, r13
+    sub     rdx, r14
+    call    .add
+    mov     rdi, [sub_at]
+    mov     byte [rdi], 0
+    test    qword [rbx + S_FLAGS], 2
+    jz      .done
+    mov     rsi, r12
+    call    err_str
+    mov     rsi, s_changed
+    call    err_str
+    mov     rsi, sub_mem
+    call    err_str
+    mov     rsi, util_nl
+    call    err_str
+.done:
+    clc
+    jmp     .out
+.nothing:
+    stc
+.out:
+    pop     r15
+    pop     r14
+    ret
+.add:                                   ;rdx bytes at rsi
+    mov     rdi, [sub_at]
+    lea     rax, [rdi + rdx]
+    cmp     rax, sub_mem + NAME_CAP / 2
+    ja      too_long
+    mov     rcx, rdx
+    rep     movsb
+    mov     [sub_at], rdi
+    ret
+.new:                                   ;the replacement
+    push    r14
+    mov     r14, [rbx + S_NEW]
+.byte:
+    mov     al, [r14]
+    inc     r14
+    test    al, al
+    jz      .replaced
+    xor     ecx, ecx
+    cmp     al, '&'
+    je      .group
+    cmp     al, 92
+    jne     .literal
+    mov     al, [r14]
+    test    al, al
+    jz      .replaced
+    inc     r14
+    movzx   ecx, al
+    sub     ecx, '0'
+    cmp     ecx, 9
+    jbe     .group
+.literal:
+    mov     [one], al
+    mov     rsi, one
+    mov     edx, 1
+    call    .add
+    jmp     .byte
+.group:
+    shl     ecx, 4
+    mov     rsi, [rx_caps + rcx]
+    mov     rdx, [rx_caps + rcx + 8]
+    test    rsi, rsi
+    js      .byte
+    sub     rdx, rsi
+    add     rsi, r12
+    call    .add
+    jmp     .byte
+.replaced:
+    pop     r14
+    ret
+
+; ---------------------------------------------------------------------------
 ; Writing
 ; ---------------------------------------------------------------------------
 
@@ -638,11 +1433,18 @@ add_member:
     stc
     ret
 .other:
+    test    edx, edx
+    jnz     .below
+    mov     rax, [rbx + ST_DEV]
+    mov     [top_dev], rax
+.below:
     call    clear_header
     mov     qword [ext_len], 0
+    call    new_name
+    jc      .out                        ;it is not wanted
     cmp     byte [opt_v], 0
     je      .quiet
-    mov     rsi, walk_path
+    mov     rsi, out_name
     call    err_str
     mov     rsi, util_nl
     call    err_str
@@ -672,6 +1474,7 @@ add_member:
     jmp     .complain
 
 .file:
+    mov     byte [link_new], 0
     mov     [header + H_TYPE], cl
     mov     eax, SYS_OPEN
     mov     rdi, walk_path
@@ -686,6 +1489,8 @@ add_member:
     mov     rsi, rbx
     syscall
     mov     r13, [rbx + 48]
+    cmp     byte [format], FORMAT_CPIO  ;that only has the numbers
+    jae     .named
     cmp     qword [rbx + ST_NLINK], 1
     jbe     .named
     mov     rax, [rbx + ST_DEV]         ;is it in the archive already?
@@ -705,7 +1510,10 @@ add_member:
     je      .named                      ;then it is there twice
 .again:
     mov     byte [header + H_TYPE], '1'
+    cmp     byte [linkdata], 0
+    jne     .with_data
     xor     r13d, r13d
+.with_data:
     call    put_link
     jmp     .named
 .link:
@@ -718,6 +1526,8 @@ add_member:
     test    rax, rax
     js      .fail
     mov     rdx, rax
+    cmp     byte [format], FORMAT_CPIO
+    jae     .target
     cmp     rax, 100
     jbe     .fits
     cmp     byte [format], FORMAT_USTAR
@@ -726,21 +1536,15 @@ add_member:
     mov     rsi, in_mem
     call    put_link
     jmp     .named
+.target:                                ;is the data for cpio
+    mov     r13, rax
+    jmp     .named
 .device:
     mov     [header + H_TYPE], cl
+    cmp     byte [format], FORMAT_CPIO
+    jae     .named
     mov     rax, [rbx + 40]             ;st_rdev
-    mov     rdx, rax
-    shr     rdx, 32
-    and     edx, 0xFFFFF000
-    mov     ecx, eax
-    shr     ecx, 8
-    and     ecx, 0xFFF
-    or      edx, ecx                    ;major
-    mov     rcx, rax
-    shr     rcx, 12
-    and     ecx, 0xFFFFFF00
-    movzx   eax, al
-    or      ecx, eax                    ;minor
+    call    split_device
     push    rcx
     mov     eax, edx
     mov     rdi, header + H_MAJOR
@@ -756,6 +1560,21 @@ add_member:
 .typed:
     mov     [header + H_TYPE], cl
 .named:
+    cmp     byte [format], FORMAT_CPIO
+    jb      .tar
+    call    out_cpio
+    jc      .badnumber
+    movzx   eax, byte [header + H_TYPE]
+    cmp     al, '0'
+    je      .data
+    cmp     al, '2'
+    jne     .out
+    mov     rsi, in_mem
+    mov     rdx, r13
+    call    out_buf
+    call    out_pad
+    jmp     .out
+.tar:
     call    put_name
     jc      .badname
     mov     eax, [rbx + ST_MODE]
@@ -787,21 +1606,48 @@ add_member:
     mov     edi, [rbx + 28]
     call    uid_name
     mov     rdi, header + H_UNAME
+    mov     r8, k_uname
     call    .account
     mov     edi, [rbx + 32]
     call    gid_name
     mov     rdi, header + H_GNAME
+    mov     r8, k_gname
     call    .account
+    cmp     byte [format], FORMAT_USTAR
+    je      .extended
+    cmp     byte [no_rename], 0
+    jne     .extended
+    mov     rdi, each_o
+    call    add_records
+    test    r13, r13
+    jz      .extended
+    cmp     byte [header + H_TYPE], '1' ;only with such a header do links have
+    jne     .extended                   ;data
+    cmp     qword [ext_len], 0
+    jne     .extended
+    mov     rsi, k_link
+    mov     rdx, header + H_LINK
+    xor     ecx, ecx
+.link_length:
+    cmp     byte [rdx + rcx], 0
+    je      .link_record
+    inc     ecx
+    cmp     ecx, 100
+    jb      .link_length
+.link_record:
+    call    ext_add
+.extended:
+    mov     byte [ext_type], 'x'
     call    out_extended
     call    out_summed
     test    r12, r12
     js      .out
     cmp     byte [header + H_TYPE], '1'
-    je      .out
+    je      .data
     cmp     qword [rbx + ST_NLINK], 1
     jbe     .data
-    mov     rsi, walk_path              ;further links refer to this one
-    mov     rdx, [walk_len]
+    mov     rsi, out_name               ;further links refer to this one
+    mov     rdx, [new_len]
     call    keep_string
     push    rax
     mov     rsi, file_id
@@ -820,14 +1666,22 @@ add_member:
     call    put_data
     jmp     .out
 
-.account:                               ;31 bytes of rsi, rdx to rdi
-    jc      .unknown
+.account:                               ;31 bytes of rsi, rdx to rdi, or all
+    jc      .unknown                    ;for the key r8
     mov     rcx, rdx
     cmp     rcx, 31
-    ja      .unknown
+    ja      .long_account
     rep     movsb
 .unknown:
     ret
+.long_account:
+    cmp     byte [format], FORMAT_USTAR
+    je      .unknown
+    cmp     rcx, 255
+    ja      .unknown
+    mov     rdx, rsi
+    mov     rsi, r8
+    jmp     ext_add
 
 .badname:
     mov     rsi, w_name
@@ -844,20 +1698,116 @@ add_member:
 .out:
     test    r12, r12
     js      .closed
+    cmp     byte [opt_t], 0
+    je      .close
+    mov     rsi, rbx
+    call    reset_atime
+.close:
     mov     eax, SYS_CLOSE
     mov     rdi, r12
     syscall
 .closed:
+    mov     rax, [rbx + ST_DEV]
+    cmp     byte [opt_X], 0
     pop     r13
     pop     r12
     pop     rbx
+    je      .enter
+    cmp     rax, [top_dev]
+    jne     .stay
+.enter:
     clc
+    ret
+.stay:
+    stc
+    ret
+
+; reset_atime: with -t, the time of access of walk_path from its struct stat rsi
+reset_atime:
+    cmp     byte [opt_t], 0
+    je      .out
+    mov     rax, [rsi + ST_ATIME]
+    mov     [time_mem], rax
+    mov     rax, [rsi + ST_ATIME + 8]
+    mov     [time_mem + 8], rax
+    mov     qword [time_mem + 24], TIME_OMIT
+    mov     eax, SYS_UTIMENSAT
+    mov     rdi, AT_CWD
+    mov     rsi, walk_path
+    mov     rdx, time_mem
+    xor     r10d, r10d
+    syscall
+.out:
+    ret
+
+; new_name: [out_name] = walk_path as -s and -i change it; CF set when the file
+; is not wanted, for that or, with -u, as the archive has it already
+new_name:
+    mov     rsi, walk_path
+    mov     rdx, [walk_len]
+    cmp     byte [no_rename], 0
+    jne     .renamed
+    call    rename
+    test    rdx, rdx
+    jz      .no
+.renamed:
+    mov     [new_len], rdx
+    mov     rcx, rdx
+    mov     rdi, out_name
+    rep     movsb
+    mov     byte [rdi], 0
+    cmp     byte [opt_u], 0
+    je      .yes
+    cmp     byte [opt_a], 0
+    je      .yes
+    mov     rsi, out_name
+    mov     al, 'U'
+    call    find_name
+    test    rax, rax
+    jz      .yes
+    mov     rcx, [rax + N_VALUE]
+    mov     rax, [rcx]
+    cmp     [rbx + ST_MTIME], rax
+    jg      .yes
+    jl      .no
+    mov     rax, [rcx + 8]
+    cmp     [rbx + ST_MTIME + 8], rax
+    jbe     .no
+.yes:
+    clc
+    ret
+.no:
+    stc
+    ret
+
+; find_name: rax = the entry for the rdx bytes at rsi in the names of kind al, or 0;
+; with slashes at the end left out. Leaves the key in rsi, rdx for table_add.
+find_name:
+    mov     [key_mem], al
+.slash:
+    test    rdx, rdx
+    jz      .stripped
+    cmp     byte [rsi + rdx - 1], '/'
+    jne     .stripped
+    dec     rdx
+    jmp     .slash
+.stripped:
+    xor     eax, eax
+    cmp     rdx, NAME_CAP
+    ja      .out
+    mov     rdi, key_mem + 1
+    mov     rcx, rdx
+    rep     movsb
+    mov     rsi, key_mem
+    inc     rdx
+    jmp     table_find
+.out:
     ret
 
 ; complain: "pax: walk_path" and then rsi
 complain:
     push    rsi
-    mov     rsi, prefix
+    mov     rsi, s_prog
     call    err_str
     mov     rsi, walk_path
     call    err_str
@@ -866,19 +1816,19 @@ complain:
     mov     byte [status], 1
     ret
 
-; put_name: walk_path to the header, a directory with a slash, or to the
-; extended one. CF set when it does not fit.
+; put_name: out_name to the header, a directory with a slash, or to the extended
+; one. CF set when it does not fit.
 put_name:
-    mov     rdx, [walk_len]
-    mov     rsi, walk_path
+    mov     rdx, [new_len]
+    mov     rsi, out_name
     cmp     byte [header + H_TYPE], '5'
     jne     .measure
     cmp     byte [rsi + rdx - 1], '/'
     je      .measure
-    cmp     rdx, WALK_PATH_CAP - 1
-    jae     .bad
-    mov     byte [rsi + rdx], '/'       ;for a moment
+    mov     byte [rsi + rdx], '/'
     inc     rdx
+    mov     [new_len], rdx
+    mov     byte [rsi + rdx], 0
 .measure:
     mov     rcx, rdx
     cmp     rdx, 100
@@ -908,12 +1858,11 @@ put_name:
 .short:
     mov     rdi, header + H_NAME
     rep     movsb
-    call    .restore
     clc
     ret
 .no:
     cmp     byte [format], FORMAT_USTAR
-    je      .refused
+    je      .bad
     push    rsi
     mov     rcx, rdx
     mov     rdx, rsi
@@ -923,14 +1872,8 @@ put_name:
     mov     edx, 99                     ;for programs that ignore that
     mov     ecx, 99
     jmp     .short
-.refused:
-    call    .restore
 .bad:
     stc
-    ret
-.restore:
-    mov     rcx, [walk_len]
-    mov     byte [walk_path + rcx], 0
     ret
 
 ; put_data: r13 bytes of the descriptor r12, padded to whole blocks
@@ -968,10 +1911,13 @@ put_data:
     mov     rsi, w_short
     call    complain
 .pad:                                   ;also for what could not be read
-    lea     rcx, [r13 + BLOCK - 1]
-    and     rcx, -BLOCK
-    sub     rcx, r13
+    call    pad_mask
+    mov     rcx, r13
+    neg     rcx
+    and     rcx, rax
     add     r14, rcx
+    add     rcx, r13
+    add     [written], rcx
 .zero:
     test    r14, r14
     jz      .out
@@ -983,6 +1929,398 @@ put_data:
     pop     r14
     ret
 
+; pad_mask: rax = 1 less than what the size of data in the archive is a multiple of
+pad_mask:
+    mov     eax, BLOCK - 1
+    cmp     byte [format], FORMAT_CPIO
+    jb      .out
+    mov     eax, 0
+    je      .out
+    mov     eax, 3
+.out:
+    ret
+
+; out_pad: zeros after data of r13 bytes, which are counted here
+out_pad:
+    push    rbx
+    call    pad_mask
+    mov     rbx, r13
+    neg     rbx
+    and     rbx, rax
+    lea     rax, [rbx + r13]
+    add     [written], rax
+.zero:
+    dec     rbx
+    js      .out
+    xor     eax, eax
+    call    out_byte
+    jmp     .zero
+.out:
+    pop     rbx
+    ret
+
+; split_device: the st_rdev rax -> edx = major, ecx = minor number
+split_device:
+    mov     rdx, rax
+    shr     rdx, 32
+    and     edx, 0xFFFFF000
+    mov     ecx, eax
+    shr     ecx, 8
+    and     ecx, 0xFFF
+    or      edx, ecx                    ;major
+    mov     rcx, rax
+    shr     rcx, 12
+    and     ecx, 0xFFFFFF00
+    movzx   eax, al
+    or      ecx, eax                    ;minor
+    ret
+
+; add_records: those of the list rdi, for the extended header
+add_records:
+    push    rbx
+    mov     rbx, [rdi]
+.next:
+    test    rbx, rbx
+    jz      .out
+    mov     rsi, [rbx + L_VALUE]
+    call    length
+    mov     rcx, rdx
+    mov     rdx, rsi
+    mov     rsi, [rbx + L_KEY]
+    call    ext_add
+    mov     rbx, [rbx + L_NEXT]
+    jmp     .next
+.out:
+    pop     rbx
+    ret
+
+; out_global: the global header with what -o has for it
+out_global:
+    cmp     byte [format], FORMAT_PAX
+    jne     .out
+    mov     qword [ext_len], 0
+    mov     rdi, global_o
+    call    add_records
+    mov     byte [ext_type], 'g'
+    call    out_extended
+.out:
+    ret
+
+; header_name: that of the extended header, as -o has it
+header_name:
+    push    rbx
+    push    r12
+    mov     r12, header + H_NAME
+    mov     rbx, [ext_name]
+    cmp     byte [ext_type], 'g'
+    jne     .which
+    mov     rbx, [glob_name]
+    test    rbx, rbx
+    jnz     .next
+    mov     rbx, s_global
+    jmp     .next
+.which:
+    test    rbx, rbx
+    jnz     .next
+    mov     rsi, s_extended
+    mov     rdi, r12
+    mov     ecx, s_extended_len
+    rep     movsb
+    jmp     .out
+.next:
+    mov     al, [rbx]
+    inc     rbx
+    test    al, al
+    jz      .out
+    cmp     al, '%'
+    jne     .char
+    mov     al, [rbx]
+    inc     rbx
+    test    al, al
+    jz      .out
+    cmp     al, 'd'
+    je      .directory
+    cmp     al, 'f'
+    je      .base
+    cmp     al, 'p'
+    je      .process
+    cmp     al, 'n'
+    jne     .char
+    mov     eax, 1
+    jmp     .number
+.char:
+    mov     [one], al
+    mov     rsi, one
+    mov     edx, 1
+.add:                                   ;as much as there is room for
+    mov     rcx, header + H_NAME + 100
+    sub     rcx, r12
+    cmp     rdx, rcx
+    cmova   rdx, rcx
+    mov     rcx, rdx
+    mov     rdi, r12
+    rep     movsb
+    mov     r12, rdi
+    jmp     .next
+.process:
+    mov     eax, SYS_GETPID
+    syscall
+.number:
+    mov     rdi, time_mem
+    call    to_digits
+    mov     rsi, time_mem
+    mov     rdx, rdi
+    sub     rdx, rsi
+    jmp     .add
+.base:
+    call    .split
+    jmp     .add
+.directory:
+    call    .split
+    mov     rdx, rsi
+    mov     rsi, out_name
+    sub     rdx, rsi
+    jz      .here
+    cmp     rdx, 1
+    je      .add
+    dec     rdx                         ;without the slash
+    jmp     .add
+.here:
+    mov     al, '.'
+    jmp     .char
+.split:                                 ;rsi, rdx = the last part of out_name
+    mov     rdx, [new_len]
+.slash:
+    cmp     rdx, 1
+    jbe     .stripped
+    cmp     byte [out_name + rdx - 1], '/'
+    jne     .stripped
+    dec     rdx
+    jmp     .slash
+.stripped:
+    mov     rcx, rdx
+.look:
+    test    rcx, rcx
+    jz      .found
+    cmp     byte [out_name + rcx - 1], '/'
+    je      .found
+    dec     rcx
+    jmp     .look
+.found:
+    lea     rsi, [out_name + rcx]
+    sub     rdx, rcx
+    ret
+.out:
+    pop     r12
+    pop     rbx
+    ret
+
+; out_end: the end of the archive, and zeros until its size is right
+out_end:
+    push    rbx
+    cmp     byte [format], FORMAT_CPIO
+    jae     .cpio
+    call    clear_header                ;two empty blocks
+    call    out_header
+    call    out_header
+    mov     ebx, 10240
+    jmp     .fill
+.cpio:
+    mov     rsi, s_trailer
+    mov     rdi, out_name
+    mov     ecx, 11
+    rep     movsb
+    mov     qword [new_len], 10
+    mov     rdi, cf
+    mov     ecx, 13
+    xor     eax, eax
+    rep     stosq
+    mov     qword [cf + 5 * 8], 1
+    call    out_fields
+    mov     ebx, 5120
+.fill:
+    cmp     byte [no_rename], 0
+    jne     .out
+    mov     rcx, [block_size]
+    test    rcx, rcx
+    cmovnz  rbx, rcx
+    mov     rax, [written]
+    xor     edx, edx
+    div     rbx
+    test    rdx, rdx
+    jz      .out
+    sub     rbx, rdx
+.zero:
+    xor     eax, eax
+    call    out_byte
+    dec     rbx
+    jnz     .zero
+.out:
+    pop     rbx
+    ret
+
+; out_cpio: the header for the file rbx with r13 bytes; CF set when a number does
+; not fit. [cf] has them in the order of the old format: device, inode, mode,
+; uid, gid, links, special device, mtime, length of the name, size; and then
+; the major and the minor number of the special device.
+out_cpio:
+    push    r12
+    mov     eax, [rbx + ST_MODE]
+    mov     [cf + 2 * 8], rax
+    mov     eax, [rbx + 28]
+    mov     [cf + 3 * 8], rax
+    mov     eax, [rbx + 32]
+    mov     [cf + 4 * 8], rax
+    mov     rax, [rbx + ST_NLINK]
+    mov     [cf + 5 * 8], rax
+    mov     rax, [rbx + ST_MTIME]
+    xor     ecx, ecx
+    test    rax, rax
+    cmovs   rax, rcx
+    mov     [cf + 7 * 8], rax
+    mov     [cf + 9 * 8], r13
+    mov     [cf + 6 * 8], rcx
+    mov     [cf + 10 * 8], rcx
+    mov     [cf + 11 * 8], rcx
+    movzx   eax, byte [header + H_TYPE]
+    sub     al, '3'
+    cmp     al, 1
+    ja      .number
+    mov     rax, [rbx + 40]
+    call    split_device
+    mov     [cf + 10 * 8], rdx
+    mov     [cf + 11 * 8], rcx
+    mov     rax, rdx
+    shl     rax, 8
+    or      rax, rcx
+    cmp     rcx, 256
+    jb      .special
+    or      rax, 1 << 30                ;more than there is room for
+.special:
+    mov     [cf + 6 * 8], rax
+.number:                                ;links have to have the same number
+    mov     r12, [id_next]
+    cmp     byte [header + H_TYPE], '0'
+    jne     .new
+    cmp     qword [rbx + ST_NLINK], 1
+    jbe     .new
+    mov     rax, [rbx + ST_DEV]
+    mov     [link_key], rax
+    mov     rax, [rbx + ST_INO]
+    mov     [link_key + 8], rax
+    call    find_link
+    test    rax, rax
+    jz      .first
+    mov     r12, [rax + N_VALUE]
+    jmp     .known
+.first:
+    mov     rdi, r12
+    call    table_add
+.new:
+    inc     qword [id_next]
+.known:
+    mov     rax, r12
+    shr     rax, 18
+    mov     [cf], rax
+    and     r12d, (1 << 18) - 1
+    mov     [cf + 8], r12
+    pop     r12
+; out_fields: write [cf] and out_name
+out_fields:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rax, [new_len]
+    inc     rax
+    mov     [cf + 8 * 8], rax
+    mov     r12, cf_raw
+    xor     ebx, ebx
+    cmp     byte [format], FORMAT_NEW
+    je      .hex
+    mov     rsi, s_cpio_old
+    call    .magic
+.old:
+    movzx   ecx, byte [f_old + rbx]
+    test    ecx, ecx
+    jz      .put
+    mov     rax, [cf + rbx*8]
+    mov     rdi, r12
+    add     r12, rcx
+    inc     ebx
+    call    put_octal
+    jnc     .old
+.bad:
+    stc
+    jmp     .out
+.hex:
+    mov     rsi, s_cpio_new
+    call    .magic
+.each:
+    mov     al, [.order + rbx]
+    movzx   eax, al
+    mov     rax, [cf + rax*8]
+    test    ebx, ebx
+    jnz     .digits
+    mov     rcx, [cf]                   ;the whole number
+    shl     rcx, 18
+    or      rax, rcx
+.digits:
+    mov     rcx, rax
+    shr     rcx, 32
+    jnz     .bad
+    mov     ecx, 8
+.digit:
+    rol     eax, 4
+    mov     edx, eax
+    and     edx, 15
+    mov     dl, [hex_digits + rdx]
+    mov     [r12], dl
+    inc     r12
+    dec     ecx
+    jnz     .digit
+    inc     ebx
+    cmp     ebx, 13
+    jb      .each
+.put:
+    mov     rsi, cf_raw
+    mov     rdx, r12
+    sub     rdx, rsi
+    mov     r12, rdx
+    call    out_buf
+    mov     rsi, out_name
+    mov     rdx, [new_len]
+    inc     rdx
+    lea     r13, [r12 + rdx]
+    call    out_buf
+    call    out_pad
+    clc
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.magic:
+    mov     rdi, r12
+    mov     ecx, 6
+    rep     movsb
+    mov     r12, rdi
+    ret
+section .rodata
+.order:                                 ;of the numbers in the new format; 12 is 0
+    db      1, 2, 3, 4, 5, 7, 9, 12, 12, 10, 11, 8, 12
+section .text
+
+; find_link: rax = the entry for the file with the numbers [link_key], or 0
+find_link:
+    mov     byte [key_mem], 'H'
+    mov     rax, [link_key]
+    mov     [key_mem + 1], rax
+    mov     rax, [link_key + 8]
+    mov     [key_mem + 9], rax
+    mov     rsi, key_mem
+    mov     edx, 17
+    jmp     table_find
+
 clear_header:
     mov     rdi, header
     xor     eax, eax
@@ -993,6 +2331,7 @@ clear_header:
 out_header:
     mov     rsi, header
     mov     edx, BLOCK
+    add     [written], rdx
     jmp     out_buf
 
 ; put_link: rdx bytes at rsi as the target of the link
@@ -1031,7 +2370,7 @@ put_number:
     call    put_octal
     pop     rax
     mov     rdi, time_mem
-    call    decimal
+    call    to_digits
     pop     rsi
     mov     rdx, time_mem
     mov     rcx, rdi
@@ -1044,8 +2383,8 @@ put_number:
     stc
     ret
 
-; decimal: the number rax to rdi, which goes past it
-decimal:
+; to_digits: the number rax to rdi, which goes past it
+to_digits:
     mov     ecx, 10
     xor     esi, esi
 .digit:
@@ -1110,7 +2449,7 @@ put_times:
     neg     r8
     add     r8, 1000000000
 .positive:
-    call    decimal
+    call    to_digits
     mov     byte [rdi], '.'
     lea     rsi, [rdi + 9]
     lea     rdx, [rdi + 10]
@@ -1147,7 +2486,16 @@ ext_add:
     mov     rbx, rsi
     mov     r12, rdx
     mov     r13, rcx
+    mov     rdi, rsi
+    call    deleted
+    jc      .out
+    mov     rsi, rbx
     call    length
+    mov     rax, [ext_len]
+    add     rax, rdx
+    add     rax, r13
+    cmp     rax, 2 * WALK_PATH_CAP + IN_CAP
+    ja      .full
     lea     r8, [rdx + r13 + 3]         ;" ", "=" and a newline
     mov     ecx, 1                      ;the length counts its own digits
     mov     eax, 10
@@ -1165,7 +2513,7 @@ ext_add:
     mov     rdi, [ext_len]
     add     rdi, ext_mem
     add     [ext_len], r9
-    call    decimal
+    call    to_digits
     mov     al, ' '
     stosb
     mov     rsi, rbx
@@ -1178,10 +2526,13 @@ ext_add:
     rep     movsb
     mov     al, 10
     stosb
+.out:
     pop     r13
     pop     r12
     pop     rbx
     ret
+.full:
+    die     1, "the records of -o are too long"
 
 ; out_extended: the extended header, when there are records for it
 out_extended:
@@ -1192,11 +2543,9 @@ out_extended:
     mov     ecx, BLOCK
     rep     movsb
     call    clear_header
-    mov     rsi, s_extended
-    mov     rdi, header + H_NAME
-    mov     ecx, s_extended_len
-    rep     movsb
-    mov     byte [header + H_TYPE], 'x'
+    call    header_name
+    mov     al, [ext_type]
+    mov     [header + H_TYPE], al
     mov     eax, 0o644
     mov     rdi, header + H_MODE
     mov     ecx, 7
@@ -1225,6 +2574,7 @@ out_extended:
     and     ecx, BLOCK - 1
     lea     rdx, [rcx + rdi]
     sub     rdx, ext_mem
+    add     [written], rdx
     xor     eax, eax
     rep     stosb
     mov     rsi, ext_mem
@@ -1290,10 +2640,28 @@ read_archive:
     mov     [x_have], eax
     mov     [x_path], rax
     mov     [x_link], rax
+    mov     [x_uname], rax
+    mov     [x_gname], rax
+    mov     [x_spname], rax
+    mov     [x_mapped], rax
+    mov     [sp_n], rax
+    mov     [sp_left], rax
+    mov     [link_body], al
+    mov     [link_new], al
     mov     [meta_len], rax
+    mov     rax, [in_total]
+    mov     [header_at], rax
+    cmp     byte [scanning], 0
+    jne     .next
+    mov     rdi, globals
+    call    apply_records
+    mov     rdi, global_o
+    call    apply_records
 .next:
     call    read_header
     jc      .end                        ;nothing at all is fine as well
+    cmp     byte [kind], FORMAT_CPIO
+    jae     .cpio
     cmp     byte [header], 0
     je      .end
     call    checksum
@@ -1315,11 +2683,37 @@ read_archive:
     cmp     bl, 'K'
     je      .longlink
     cmp     bl, 'g'
-    je      .ignored
+    je      .extended
+    jmp     .member
+.cpio:
+    call    cpio_member
+    jc      .end
+.member:
+    cmp     byte [scanning], 0
+    jne     .scan
+    mov     rdi, each_o
+    call    apply_records
+.scan:
     call    describe
-    mov     rax, [m_size]
+    mov     rax, [m_stored]
     call    set_left
+    cmp     byte [scanning], 0
+    jne     .remember
     call    selected
+    jc      .skip
+    cmp     byte [link_new], 0          ;others may be links to this one
+    je      .rename
+    mov     rsi, [m_name]
+    mov     rdx, [m_name + 8]
+    call    keep_string
+    push    rax
+    call    find_link
+    pop     rdi
+    test    rax, rax
+    jnz     .rename
+    call    table_add
+.rename:
+    call    rename_member
     jc      .skip
     cmp     byte [opt_r], 0
     jne     .extract
@@ -1330,15 +2724,42 @@ read_archive:
 .skip:
     call    skip_data
     jmp     .fresh
-.ignored:
-    mov     rax, r12
-    call    set_left
-    call    skip_data
-    jmp     .next
+.remember:                              ;when it was changed, for -a with -u
+    cmp     byte [opt_u], 0
+    je      .skip
+    mov     edi, 16
+    call    keep
+    mov     rcx, [m_mtime]
+    mov     [rax], rcx
+    mov     rcx, [m_mtime + 8]
+    test    dword [x_have], X_MTIME
+    jnz     .exact_time
+    mov     ecx, 999999999              ;it only has the second
+.exact_time:
+    mov     [rax + 8], rcx
+    mov     rbx, rax
+    mov     rsi, [m_name]
+    mov     rdx, [m_name + 8]
+    mov     al, 'U'
+    call    find_name
+    test    rax, rax
+    jz      .new_time
+    mov     [rax + N_VALUE], rbx
+    jmp     .skip
+.new_time:
+    cmp     rdx, NAME_CAP
+    ja      .skip
+    mov     rdi, rbx
+    call    table_add
+    jmp     .skip
 .end:
+    cmp     byte [scanning], 0
+    je      .all_read
+    ret
+.all_read:
     call    finish_queue
     mov     eax, SYS_LSEEK              ;let the writer of a pipe finish
-    xor     edi, edi
+    mov     rdi, [in_fd]
     xor     esi, esi
     mov     edx, 1
     syscall
@@ -1346,7 +2767,7 @@ read_archive:
     jns     .drained
 .drain:
     xor     eax, eax
-    xor     edi, edi
+    mov     rdi, [in_fd]
     mov     rsi, in_mem
     mov     edx, IN_CAP
     syscall
@@ -1375,7 +2796,7 @@ read_archive:
     jmp     finish_rdi
 .bad:
     call    finish_queue
-    die     1, "this is not a tar archive, or it is damaged"
+    die     1, "this is not an archive of tar or cpio, or it is damaged"
 .short:
     call    finish_queue
     die     1, "the archive is incomplete"
@@ -1395,6 +2816,9 @@ read_archive:
     jmp     .next
 ; ...and in that of POSIX records "LENGTH KEY=VALUE" with a newline
 .extended:
+    mov     byte [link_body], 1
+    mov     al, [header + H_TYPE]
+    mov     [ext_type], al
     call    load
     mov     rbx, rax                    ;record
     lea     r12, [rax + r13]            ;end of all
@@ -1421,12 +2845,101 @@ read_archive:
     cmp     rsi, rbp
     jae     .bad
     mov     byte [rbp - 1], 0
+    push    rsi
     call    record
+    pop     rsi
+    cmp     byte [ext_type], 'g'
+    jne     .recorded
+    cmp     byte [scanning], 0
+    jne     .recorded
+    mov     rdx, rbp                    ;it is for all that follow as well
+    sub     rdx, rsi
+    dec     rdx
+    call    keep_string
+    push    rax
+    mov     edi, L_SIZE
+    push    rbx
+    mov     rbx, globals
+    call    add_node
+    pop     rbx
+    pop     qword [rax + L_TEXT]
+    mov     rsi, [rax + L_TEXT]
+    call    length
+    mov     [rax + L_LEN], rdx
+.recorded:
     mov     rbx, rbp
     jmp     .record
 
+; apply_records: those of the list rdi, as if they were in front of a member
+apply_records:
+    push    rbx
+    push    rbp
+    mov     rbx, [rdi]
+.next:
+    test    rbx, rbx
+    jz      .out
+    mov     rsi, [rbx + L_TEXT]
+    mov     rbp, [rbx + L_LEN]
+    lea     rbp, [rsi + rbp + 1]
+    call    record
+    mov     rbx, [rbx + L_NEXT]
+    jmp     .next
+.out:
+    pop     rbp
+    pop     rbx
+    ret
+
+; sp_add: one more number, rax, for the map of a sparse file
+sp_add:
+    mov     rcx, [sp_n]
+    cmp     rcx, [sp_cap]
+    jb      .store
+    push    rax
+    lea     rdi, [rcx*2 + 1024]
+    cmp     rdi, 1 << 26                ;no file has that many parts
+    ja      read_archive.bad
+    mov     [sp_cap], rdi
+    shl     rdi, 3
+    call    xalloc
+    mov     rdi, rax
+    mov     rsi, [sp_vals]
+    mov     rcx, [sp_n]
+    mov     [sp_vals], rax
+    rep     movsq
+    pop     rax
+    mov     rcx, [sp_n]
+.store:
+    test    rax, rax
+    js      read_archive.bad
+    mov     rdi, [sp_vals]
+    mov     [rdi + rcx*8], rax
+    inc     qword [sp_n]
+    ret
+
 ; record: rsi = "KEY=VALUE", which ends at rbp - 1
 record:
+    cmp     qword [deletes], 0
+    je      .wanted
+    push    rsi
+    mov     rdi, key_mem                ;is it to be ignored?
+    mov     ecx, NAME_CAP
+.key_byte:
+    lodsb
+    cmp     al, '='
+    je      .has_key
+    test    al, al
+    jz      .has_key
+    stosb
+    dec     ecx
+    jnz     .key_byte
+.has_key:
+    mov     byte [rdi], 0
+    mov     rdi, key_mem
+    call    deleted
+    pop     rsi
+    jnc     .wanted
+    ret
+.wanted:
     mov     rdi, k_path
     mov     rax, x_path
     call    .key
@@ -1460,12 +2973,66 @@ record:
     mov     rax, x_atime
     call    .key
     je      .time
-    mov     rdi, k_sparse
-    mov     ecx, 11
-    repe    cmpsb
-    jne     .out
-    or      dword [x_have], X_SPARSE
+    mov     rdi, k_uname
+    mov     rax, x_uname
+    call    .key
+    je      .string
+    mov     rdi, k_gname
+    mov     rax, x_gname
+    call    .key
+    je      .string
+    mov     rdi, k_sp_name
+    mov     rax, x_spname
+    call    .key
+    je      .string
+    mov     ecx, X_SPARSE
+    mov     rax, x_real
+    mov     rdi, k_sp_size
+    call    .key
+    je      .number
+    mov     rdi, k_sp_real
+    call    .key
+    je      .number
+    mov     rax, x_mapped
+    mov     rdi, k_sp_major
+    call    .key
+    je      .number
+    mov     rdi, k_sp_offset
+    call    .key
+    je      .region
+    mov     rdi, k_sp_bytes
+    call    .key
+    je      .region
+    mov     rdi, k_sp_map
+    call    .key
+    je      .region
 .out:
+    ret
+.region:                                ;one number, or more with commas
+    or      dword [x_have], X_SPARSE
+.region_number:
+    xor     eax, eax
+    cmp     byte [rdx], 0
+    je      .out
+.region_digit:
+    movzx   ecx, byte [rdx]
+    inc     rdx
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .region_end
+    imul    rax, rax, 10
+    jo      read_archive.bad
+    add     rax, rcx
+    jo      read_archive.bad
+    jmp     .region_digit
+.region_end:
+    push    rcx
+    push    rdx
+    call    sp_add
+    pop     rdx
+    pop     rcx
+    cmp     ecx, ',' - '0'
+    je      .region_number
     ret
 .key:                                   ;ZF set and rdx = value if it is rdi
     xor     edx, edx
@@ -1568,8 +3135,12 @@ load:
     mov     r13, r12
     cmp     r12, 1 << 24                ;no name is that long
     ja      read_archive.bad
-    add     r12, BLOCK - 1
-    and     r12, -BLOCK
+    call    in_mask
+    mov     rcx, r12
+    neg     rcx
+    and     rcx, rax
+    add     r12, rcx
+.padded:                                ;r13 bytes, r12 with what fills them up
     mov     rax, [meta_len]
     lea     rcx, [rax + r12 + 1]
     cmp     rcx, META_CAP
@@ -1589,10 +3160,28 @@ load:
 set_left:
     test    rax, rax
     js      read_archive.bad
-    add     rax, BLOCK - 1
+    mov     rdx, rax
+    call    in_mask
+    add     rdx, rax
     js      read_archive.bad
-    and     rax, -BLOCK
-    mov     [data_left], rax
+    not     rax
+    and     rdx, rax
+    mov     [data_left], rdx
+    ret
+
+; in_mask: rax = 1 less than what the size of data is a multiple of
+in_mask:
+    movzx   ecx, byte [kind]
+    mov     eax, BLOCK - 1
+    cmp     ecx, FORMAT_CPIO
+    jb      .out
+    mov     eax, 0
+    je      .out
+    mov     eax, 3
+    cmp     ecx, FORMAT_NEW
+    je      .out
+    mov     eax, 1
+.out:
     ret
 
 ; read_data: up to IN_CAP of that to in_mem, rax = their number
@@ -1616,17 +3205,259 @@ skip_data:
 .out:
     ret
 
-; read_header: the next one; CF set at the end
+; read_header: the next one, or of cpio the first 6 bytes; CF set at the end
 read_header:
     mov     rsi, header
-    mov     edx, BLOCK
+    mov     edx, 6
     call    read_full
-    jnc     .out
+    jnc     .kind
     test    rax, rax
     jnz     read_archive.short
     stc
-.out:
     ret
+.kind:
+    cmp     byte [kind], FORMAT_ANY
+    jne     .known
+    mov     al, FORMAT_BINARY
+    cmp     word [header], 0o070707
+    je      .set
+    mov     al, FORMAT_USTAR
+    cmp     dword [header], '0707'
+    jne     .set
+    mov     al, FORMAT_CPIO
+    cmp     word [header + 4], '07'
+    je      .set
+    mov     al, FORMAT_NEW
+    cmp     word [header + 4], '01'
+    je      .set
+    cmp     word [header + 4], '02'     ;with a checksum, that is not checked
+    je      .set
+    mov     al, FORMAT_USTAR
+.set:
+    mov     [kind], al
+.known:
+    cmp     byte [kind], FORMAT_CPIO
+    jae     .out
+    mov     rsi, header + 6
+    mov     edx, BLOCK - 6
+    call    read_full
+    jc      read_archive.short
+.out:
+    clc
+    ret
+
+; cpio_member: read the rest of a cpio header and the name, and put it in the header
+; for describe; CF set when it is the end. r12 = size of the data
+cpio_member:
+    cmp     byte [kind], FORMAT_NEW
+    je      .new
+    ja      .binary
+    cmp     dword [header], '0707'
+    jne     read_archive.bad
+    cmp     word [header + 4], '07'
+    jne     read_archive.bad
+    mov     edx, 70
+    call    .raw
+    mov     r13, cf_raw
+    xor     ebx, ebx
+.old:
+    movzx   ecx, byte [f_old + rbx]
+    test    ecx, ecx
+    jz      .old_done
+    mov     rsi, r13
+    add     r13, rcx
+    call    get_octal
+    mov     [cf + rbx*8], rax
+    inc     ebx
+    jmp     .old
+.old_done:
+    mov     rax, [cf]
+    shl     rax, 18
+    or      rax, [cf + 8]
+    call    .number
+    mov     rdi, [cf + 6 * 8]
+    jmp     .small_device
+.binary:
+    cmp     word [header], 0o070707
+    jne     read_archive.bad
+    mov     edx, 20
+    call    .raw
+    movzx   eax, word [header + 2]
+    mov     [cf], rax
+    movzx   eax, word [header + 4]
+    mov     [cf + 8], rax
+    xor     ebx, ebx
+.short:
+    movzx   eax, word [cf_raw + rbx*2]  ;mode, uid, gid, links, device
+    mov     [cf + rbx*8 + 16], rax
+    inc     ebx
+    cmp     ebx, 5
+    jb      .short
+    mov     eax, [cf_raw + 10]
+    rol     eax, 16
+    mov     [cf + 7 * 8], rax
+    movzx   eax, word [cf_raw + 14]
+    mov     [cf + 8 * 8], rax
+    mov     eax, [cf_raw + 16]
+    rol     eax, 16
+    mov     [cf + 9 * 8], rax
+    mov     rdi, [cf + 6 * 8]
+.small_device:
+    mov     rax, rdi
+    shr     rax, 8
+    mov     [cf + 10 * 8], rax
+    movzx   eax, dil
+    mov     [cf + 11 * 8], rax
+    mov     r12, [cf + 8 * 8]           ;the length of the name
+    mov     r13, r12
+    call    in_mask
+    and     rax, r12                    ;to an even number, or not at all
+    add     r12, rax
+    jmp     .name
+.new:
+    cmp     dword [header], '0707'
+    jne     read_archive.bad
+    cmp     byte [header + 4], '0'
+    jne     read_archive.bad
+    mov     edx, 104
+    call    .raw
+    mov     rsi, cf_raw
+    xor     ebx, ebx
+.each:
+    xor     eax, eax
+    mov     ecx, 8
+.hex:
+    movzx   edx, byte [rsi]
+    inc     rsi
+    sub     edx, '0'
+    cmp     edx, 9
+    jbe     .hexed
+    or      edx, 32
+    sub     edx, 'a' - '0'
+    cmp     edx, 5
+    ja      read_archive.bad
+    add     edx, 10
+.hexed:
+    shl     eax, 4
+    or      eax, edx
+    dec     ecx
+    jnz     .hex
+    movzx   edx, byte [.order + rbx]
+    mov     [cf + rdx*8], rax
+    inc     ebx
+    cmp     ebx, 13
+    jb      .each
+    mov     rax, [cf + 8]
+    call    .number
+    mov     rax, [cf + 12 * 8]          ;the device it was on
+    shl     rax, 32
+    or      rax, [cf + 13 * 8]
+    mov     [cf], rax
+    mov     r13, [cf + 8 * 8]
+    lea     rcx, [r13 + 110]
+    neg     rcx
+    and     ecx, 3
+    lea     r12, [r13 + rcx]
+
+.name:
+    test    r13, r13
+    jz      read_archive.bad
+    cmp     r13, 1 << 24
+    ja      read_archive.bad
+    call    load.padded
+    mov     rsi, rax
+    call    length
+    mov     [x_path], rsi
+    mov     [x_path + 8], rdx
+    mov     rdi, rsi
+    mov     rsi, s_trailer
+    call    streq
+    je      .end
+    call    clear_header
+    mov     eax, [cf + 2 * 8]
+    and     eax, 0o7777
+    mov     rdi, header + H_MODE
+    mov     ecx, 7
+    call    put_octal
+    mov     rax, [cf + 10 * 8]
+    mov     rdi, header + H_MAJOR
+    mov     ecx, 7
+    call    put_octal
+    mov     rax, [cf + 11 * 8]
+    mov     rdi, header + H_MINOR
+    mov     ecx, 7
+    call    put_octal
+    mov     rax, [cf + 3 * 8]
+    mov     [x_uid], rax
+    mov     rax, [cf + 4 * 8]
+    mov     [x_gid], rax
+    mov     rax, [cf + 7 * 8]
+    mov     [x_mtime], rax
+    mov     qword [x_mtime + 8], 0
+    mov     rax, [cf + 9 * 8]
+    mov     [x_size], rax
+    or      dword [x_have], X_SIZE | X_UID | X_GID | X_MTIME
+    mov     eax, [cf + 2 * 8]
+    shr     eax, 12
+    and     eax, 15
+    mov     al, [.types + rax]
+    mov     [header + H_TYPE], al
+    cmp     al, '2'
+    je      .symlink
+    cmp     al, '0'
+    jne     .out
+    cmp     qword [cf + 5 * 8], 1
+    jbe     .out
+    mov     rax, [cf]                   ;is it a link to one that was here?
+    mov     [link_key], rax
+    mov     rax, [cf + 8]
+    mov     [link_key + 8], rax
+    call    find_link
+    test    rax, rax
+    jz      .first
+    mov     byte [header + H_TYPE], '1'
+    mov     byte [link_body], 1
+    mov     rsi, [rax + N_VALUE]
+    call    length
+    mov     [x_link], rsi
+    mov     [x_link + 8], rdx
+    jmp     .out
+.first:
+    mov     byte [link_new], 1
+    jmp     .out
+.symlink:
+    mov     r12, [x_size]
+    mov     qword [x_size], 0
+    call    load
+    mov     rsi, rax
+    call    length
+    mov     [x_link], rsi
+    mov     [x_link + 8], rdx
+.out:
+    mov     r12, [x_size]
+    clc
+    ret
+.end:
+    stc
+    ret
+.raw:
+    mov     rsi, cf_raw
+    call    read_full
+    jc      read_archive.short
+    ret
+.number:                                ;new files get higher ones
+    cmp     rax, [id_next]
+    jb      .lower
+    inc     rax
+    mov     [id_next], rax
+.lower:
+    ret
+section .rodata
+.order:                                 ;where the numbers go in [cf]
+    db      1, 2, 3, 4, 5, 7, 9, 12, 13, 10, 11, 8, 14
+.types:
+    db      "0630504000200000"
+section .text
 
 ; describe: fill in the member from its header, whose size is r12, and those
 ; that were in front of it
@@ -1634,12 +3465,21 @@ describe:
     mov     al, [header + H_TYPE]
     test    al, al
     jz      .file
+    cmp     al, 'S'
+    jne     .not_sparse
+    call    old_sparse
+    jmp     .file
+.not_sparse:
     cmp     al, '7'
     jne     .typed
 .file:
     mov     al, '0'
 .typed:
     mov     [m_type], al
+    mov     rsi, [x_spname]
+    mov     rdx, [x_spname + 8]
+    test    rsi, rsi
+    jnz     .named
     mov     rsi, [x_path]
     mov     rdx, [x_path + 8]
     test    rsi, rsi
@@ -1695,9 +3535,22 @@ describe:
     sub     ecx, '1'                    ;data, whatever the size is
     cmp     ecx, 5
     ja      .sized
+    test    ecx, ecx
+    jnz     .no_data
+    cmp     byte [link_body], 0
+    jne     .sized
+.no_data:
     xor     eax, eax
 .sized:
     mov     [m_size], rax
+    mov     [m_stored], rax
+    test    dword [x_have], X_SPARSE
+    jz      .whole
+    mov     rax, [x_real]
+    test    rax, rax
+    js      read_archive.bad
+    mov     [m_size], rax
+.whole:
     mov     rsi, header + H_MODE
     mov     ecx, 8
     call    get_octal
@@ -1746,28 +3599,20 @@ describe:
     je      .out
     cmp     qword [child], 0
     jne     .out
-    mov     rsi, header + H_UNAME
-    call    .account
+    call    user_field
     jz      .group
     mov     rdi, account_mem
     call    name_uid
     jc      .group
     mov     [meta + M_UID], eax
 .group:
-    mov     rsi, header + H_GNAME
-    call    .account
+    call    group_field
     jz      .out
     mov     rdi, account_mem
     call    name_gid
     jc      .out
     mov     [meta + M_GID], eax
 .out:
-    ret
-.account:
-    mov     rdi, account_mem
-    mov     ecx, 32
-    call    .field
-    cmp     byte [account_mem], 0
     ret
 .field:                                 ;up to ecx bytes of a string to rdi
     mov     al, [rsi]
@@ -1780,6 +3625,128 @@ describe:
     jnz     .field
 .ended:
     mov     byte [rdi], 0
+    ret
+
+; user_field, group_field: account_mem = the name of the owner or the group, up to
+; rdi; ZF set when there is none
+user_field:
+    mov     rsi, [x_uname]
+    mov     rdx, header + H_UNAME
+    jmp     account_field
+group_field:
+    mov     rsi, [x_gname]
+    mov     rdx, header + H_GNAME
+account_field:
+    mov     ecx, 255
+    test    rsi, rsi
+    jnz     .copy
+    mov     rsi, rdx
+    mov     ecx, 32
+.copy:
+    mov     rdi, account_mem
+    call    describe.field
+    cmp     byte [account_mem], 0
+    ret
+
+; old_sparse: the map in the header of a sparse file, and in the blocks after it
+old_sparse:
+    push    rbx
+    push    r13
+    or      dword [x_have], X_SPARSE
+    mov     rsi, header + 483
+    mov     ecx, 12
+    call    get_octal
+    mov     [x_real], rax
+    mov     rbx, header + 386
+    mov     r13d, 4
+    call    .entries
+    cmp     byte [header + 482], 0
+    je      .out
+.block:
+    mov     rsi, sp_block
+    mov     edx, BLOCK
+    call    read_full
+    jc      read_archive.short
+    mov     rbx, sp_block
+    mov     r13d, 21
+    call    .entries
+    cmp     byte [sp_block + 504], 0
+    jne     .block
+.out:
+    pop     r13
+    pop     rbx
+    ret
+.entries:
+    cmp     byte [rbx + 12], 0
+    je      .ended
+    mov     rsi, rbx
+    mov     ecx, 12
+    call    get_octal
+    call    sp_add
+    lea     rsi, [rbx + 12]
+    mov     ecx, 12
+    call    get_octal
+    call    sp_add
+    add     rbx, 24
+    dec     r13d
+    jnz     .entries
+.ended:
+    ret
+
+; rename_member: do -s and -i to the member, and use the new name of the file that a
+; link is to; CF set when it is to be left out
+rename_member:
+    push    rbx
+    mov     rsi, [m_name]
+    mov     [m_source], rsi
+    mov     rax, [subs]
+    or      al, [opt_i]
+    test    rax, rax
+    jz      .yes
+    mov     rdx, [m_name + 8]
+    call    rename
+    test    rdx, rdx
+    jz      .no
+    cmp     rsi, [m_name]
+    je      .link
+    push    qword [m_name + 8]
+    mov     [m_name], rsi
+    mov     [m_name + 8], rdx
+    call    keep_string
+    mov     rbx, rax
+    mov     rsi, [m_source]             ;for links to this one
+    pop     rdx
+    mov     al, 'R'
+    call    find_name
+    test    rax, rax
+    jz      .new
+    mov     [rax + N_VALUE], rbx
+    jmp     .link
+.new:
+    cmp     rdx, NAME_CAP
+    ja      .link
+    mov     rdi, rbx
+    call    table_add
+.link:
+    cmp     byte [m_type], '1'
+    jne     .yes
+    mov     rsi, [m_link]
+    mov     rdx, [m_link + 8]
+    mov     al, 'R'
+    call    find_name
+    test    rax, rax
+    jz      .yes
+    mov     rsi, [rax + N_VALUE]
+    call    length
+    mov     [m_link], rsi
+    mov     [m_link + 8], rdx
+.yes:
+    pop     rbx
+    clc
+    ret
+.no:
+    pop     rbx
+    stc
     ret
 
 ; get_octal: the number in the rcx bytes at rsi -> rax; also as GNU tar stores
@@ -2030,67 +3997,21 @@ list_member:
     mov     al, 10
     jmp     out_byte
 .long:
+    cmp     qword [listopt], 0
+    jne     list_format
     push    rbx
     push    r12
     push    r13
-    movzx   eax, byte [m_type]
-    sub     eax, '0'
-    cmp     eax, 6
-    jbe     .known
-    xor     eax, eax
-.known:
-    mov     al, [s_types + rax]
-    cmp     al, 'h'
-    jne     .type
-    mov     al, '-'
-.type:
-    call    out_byte
-    xor     ebx, ebx
-.bit:
-    mov     eax, [meta + M_MODE]
-    mov     ecx, ebx
-    shl     eax, cl
-    bt      eax, 8
-    mov     al, '-'
-    jnc     .shown
-    mov     al, [s_rwx + rbx]
-.shown:
-    mov     ecx, ebx                    ;s, S, t and T are in the place of x
-    cmp     ecx, 2
-    mov     edx, 0o4000
-    je      .special
-    cmp     ecx, 5
-    mov     edx, 0o2000
-    je      .special
-    cmp     ecx, 8
-    mov     edx, 0o1000
-    jne     .put
-.special:
-    test    [meta + M_MODE], edx
-    jz      .put
-    cmp     al, 'x'
-    mov     al, 's'
-    mov     dl, 't'
-    je      .lower
-    mov     al, 'S'
-    mov     dl, 'T'
-.lower:
-    cmp     ecx, 8
-    jne     .put
-    mov     al, dl
-.put:
-    call    out_byte
-    inc     ebx
-    cmp     ebx, 9
-    jb      .bit
+    call    mode_text
+    call    out_buf
     mov     eax, 1                      ;links are not counted
     mov     r8d, 3
     mov     r9b, ' '
     call    out_uint_pad
-    mov     rsi, header + H_UNAME
+    call    user_field
     mov     r12d, [meta + M_UID]
     call    .account
-    mov     rsi, header + H_GNAME
+    call    group_field
     mov     r12d, [meta + M_GID]
     call    .account
     mov     al, ' '
@@ -2147,24 +4068,11 @@ list_member:
     pop     rbx
     ret
 
-.account:                               ;a blank and the name, or r12d
-    push    rsi
+.account:                               ;a blank and account_mem, or r12d
+    call    account_text
+    mov     r13, rdx
     mov     al, ' '
     call    out_byte
-    pop     rsi
-    mov     rdi, account_mem
-    mov     ecx, 32
-    call    describe.field
-    mov     r13, rdi
-    sub     r13, account_mem
-    jnz     .name
-    mov     eax, r12d
-    mov     rdi, account_mem
-    call    decimal
-    mov     byte [rdi], 0
-    mov     r13, rdi
-    sub     r13, account_mem
-.name:
     mov     rsi, account_mem
     call    out_str
 .pad:
@@ -2177,126 +4085,573 @@ list_member:
 .out:
     ret
 
-; out_date: the time of the member as ls does it, in UTC
-out_date:
+; account_text: rsi, rdx = account_mem, up to rdi, or the number r12d for none
+account_text:
+    cmp     byte [account_mem], 0
+    jne     .name
+    mov     eax, r12d
+    mov     rdi, account_mem
+    call    to_digits
+    mov     byte [rdi], 0
+.name:
+    mov     rsi, account_mem
+    mov     rdx, rdi
+    sub     rdx, rsi
+    ret
+
+; mode_text: rsi, rdx = type and mode as ls has them
+mode_text:
     push    rbx
-    push    r12
-    push    r13
-    mov     rax, [m_mtime]
-    cqo
-    mov     ecx, 86400
-    idiv    rcx
-    test    rdx, rdx
-    jns     .day
-    add     rdx, 86400
-    dec     rax
-.day:
-    mov     r13, rdx                    ;second of the day
-    add     rax, 719468                 ;days since March 1st of the year 0
-    cqo
-    mov     ecx, 146097
-    idiv    rcx
-    test    rdx, rdx
-    jns     .era
-    add     rdx, 146097
-    dec     rax
-.era:
-    imul    r12, rax, 400               ;year
-    mov     rsi, rdx                    ;day of the era
-    mov     rax, rdx
-    mov     ecx, 1460
-    xor     edx, edx
-    div     rcx
-    mov     rdi, rsi
-    sub     rdi, rax
-    mov     rax, rsi
-    mov     ecx, 36524
-    xor     edx, edx
-    div     rcx
-    add     rdi, rax
-    mov     rax, rsi
-    mov     ecx, 146096
-    xor     edx, edx
-    div     rcx
-    sub     rdi, rax
-    mov     rax, rdi
-    mov     ecx, 365
-    xor     edx, edx
-    div     rcx                         ;year of the era
-    add     r12, rax
-    imul    rdi, rax, 365
-    mov     rcx, rax
-    shr     rcx, 2
-    add     rdi, rcx
-    mov     ecx, 100
-    xor     edx, edx
-    div     rcx
-    sub     rdi, rax
-    sub     rsi, rdi                    ;day of the year
-    lea     rax, [rsi + rsi*4 + 2]
-    mov     ecx, 153
-    xor     edx, edx
-    div     rcx
-    mov     rbx, rax                    ;month from March
-    imul    rax, rax, 153
-    add     rax, 2
-    mov     ecx, 5
-    xor     edx, edx
-    div     rcx
-    sub     rsi, rax
-    inc     rsi                         ;day of the month
-    push    rsi
-    add     ebx, 2
-    cmp     ebx, 12
-    jb      .month
-    sub     ebx, 12
-    inc     r12
-.month:
-    lea     rsi, [rbx + rbx*2]
-    add     rsi, s_months
-    mov     edx, 3
-    call    out_buf
-    pop     rax
-    mov     r8d, 3
-    mov     r9b, ' '
-    call    out_uint_pad
-    mov     al, ' '
-    call    out_byte
+    mov     qword [mode_at], mode_mem
+    movzx   eax, byte [m_type]
+    sub     eax, '0'
+    cmp     eax, 6
+    jbe     .known
+    xor     eax, eax
+.known:
+    mov     al, [s_types + rax]
+    cmp     al, 'h'
+    jne     .type
+    mov     al, '-'
+.type:
+    call    .put_byte
+    xor     ebx, ebx
+.bit:
+    mov     eax, [meta + M_MODE]
+    mov     ecx, ebx
+    shl     eax, cl
+    bt      eax, 8
+    mov     al, '-'
+    jnc     .shown
+    mov     al, [s_rwx + rbx]
+.shown:
+    mov     ecx, ebx                    ;s, S, t and T are in the place of x
+    cmp     ecx, 2
+    mov     edx, 0o4000
+    je      .special
+    cmp     ecx, 5
+    mov     edx, 0o2000
+    je      .special
+    cmp     ecx, 8
+    mov     edx, 0o1000
+    jne     .put
+.special:
+    test    [meta + M_MODE], edx
+    jz      .put
+    cmp     al, 'x'
+    mov     al, 's'
+    mov     dl, 't'
+    je      .lower
+    mov     al, 'S'
+    mov     dl, 'T'
+.lower:
+    cmp     ecx, 8
+    jne     .put
+    mov     al, dl
+.put:
+    call    .put_byte
+    inc     ebx
+    cmp     ebx, 9
+    jb      .bit
+    mov     rsi, mode_mem
+    mov     edx, 10
+    pop     rbx
+    ret
+.put_byte:
+    mov     rdi, [mode_at]
+    mov     [rdi], al
+    inc     qword [mode_at]
+    ret
+
+; out_date: the time of the member as ls does it
+out_date:
+    mov     rdi, [m_mtime]
+    call    local_time
+    mov     rsi, s_recent
     mov     rax, [now]
     sub     rax, [m_mtime]
     cmp     rax, 15778476               ;half a year
-    ja      .year
-    mov     rax, r13
-    xor     edx, edx
-    mov     ecx, 3600
-    div     rcx
-    mov     rbx, rdx
-    mov     r8d, 2
-    mov     r9b, '0'
-    call    out_uint_pad
-    mov     al, ':'
+    jbe     .text
+    mov     rsi, s_ago
+.text:
+    call    date_text
+    mov     rsi, date_out
+    jmp     out_str
+
+; list_format: the member as -o listopt= says. rbx = place in that, r12 = keyword in
+; parentheses, or 0, r13 = its length
+list_format:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, [listopt]
+.next:
+    mov     al, [rbx]
+    inc     rbx
+    test    al, al
+    jz      .end
+    cmp     al, '%'
+    je      .percent
+    cmp     al, 92
+    je      .escape
+.char:
     call    out_byte
-    mov     rax, rbx
-    xor     edx, edx
-    mov     ecx, 60
-    div     rcx
-    mov     r8d, 2
-    mov     r9b, '0'
-    call    out_uint_pad
+    jmp     .next
+.escape:
+    movzx   eax, byte [rbx]
+    test    eax, eax
+    jz      .backslash
+    inc     rbx
+    xor     ecx, ecx
+.look:
+    mov     dl, [.escapes + rcx]
+    test    dl, dl
+    jz      .octal
+    cmp     dl, al
+    je      .found
+    add     ecx, 2
+    jmp     .look
+.found:
+    mov     al, [.escapes + rcx + 1]
+    jmp     .char
+.octal:
+    lea     edx, [rax - '0']
+    cmp     edx, 7
+    ja      .other
+    mov     eax, edx
+    mov     ecx, 2
+.octal_digit:
+    movzx   edx, byte [rbx]
+    sub     edx, '0'
+    cmp     edx, 7
+    ja      .char
+    lea     eax, [rdx + rax*8]
+    inc     rbx
+    dec     ecx
+    jnz     .octal_digit
+    jmp     .char
+.other:
+    push    rax
+    mov     al, 92
+    call    out_byte
+    pop     rax
+    jmp     .char
+.backslash:
+    mov     al, 92
+    jmp     .char
+.end:
+    mov     al, 10
+    call    out_byte
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+.percent:
+    cmp     byte [rbx], '%'
+    jne     .convert
+    inc     rbx
+    mov     al, '%'
+    jmp     .char
+.convert:
+    call    clear_field
+    mov     byte [stop], 0
+    xor     r12d, r12d
+    xor     r13d, r13d
+.flags:
+    mov     al, [rbx]
+    mov     rcx, f_left
+    cmp     al, '-'
+    je      .flag
+    mov     rcx, f_plus
+    cmp     al, '+'
+    je      .flag
+    mov     rcx, f_space
+    cmp     al, ' '
+    je      .flag
+    mov     rcx, f_alt
+    cmp     al, '#'
+    je      .flag
+    mov     rcx, f_zero
+    cmp     al, '0'
+    jne     .width
+.flag:
+    mov     byte [rcx], 1
+    inc     rbx
+    jmp     .flags
+.width:
+    call    .number
+    mov     [width], rax
+    cmp     byte [rbx], '.'
+    jne     .keyword
+    inc     rbx
+    call    .number
+    mov     [prec], rax
+.keyword:
+    cmp     byte [rbx], '('
+    jne     .conversion
+    inc     rbx
+    mov     r12, rbx
+.inside:
+    mov     al, [rbx]
+    test    al, al
+    jz      .bad
+    inc     rbx
+    cmp     al, ')'
+    jne     .inside
+    lea     r13, [rbx - 1]
+    sub     r13, r12
+.conversion:
+    movzx   eax, byte [rbx]
+    test    eax, eax
+    jz      .bad
+    inc     rbx
+    mov     [conversion], al
+    cmp     al, 'T'
+    je      .time
+    cmp     al, 'M'
+    je      .mode
+    cmp     al, 'D'
+    je      .device
+    cmp     al, 'F'
+    je      .names
+    cmp     al, 'L'
+    je      .link
+    test    r12, r12                    ;the others need a keyword
+    jz      .bad
+    cmp     al, 's'
+    je      .string
+    cmp     al, 'c'
+    je      .string
+    cmp     al, 'd'
+    je      .signed
+    cmp     al, 'i'
+    je      .signed
+    cmp     al, 'u'
+    je      .unsigned
+    cmp     al, 'o'
+    je      .unsigned
+    or      al, 32
+    cmp     al, 'x'
+    je      .unsigned
+.bad:
+    call    finish_queue
+    die     1, "wrong format for listopt"
+.number:
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .numbered
+    lea     rax, [rax + rax*4]
+    lea     rax, [rcx + rax*2]
+    inc     rbx
+    cmp     rax, 1 << 20
+    jbe     .digit
+    jmp     .bad
+.numbered:
+    ret
+
+.string:
+    mov     rsi, r12
+    mov     rdx, r13
+    call    keyword
+.text:                                  ;rsi, rdx in the field
+    mov     [text], rsi
+    cmp     rdx, [prec]
+    cmova   rdx, [prec]
+    mov     [text_len], rdx
+    call    text_field
+    jmp     .next
+.signed:
+    mov     rsi, r12
+    mov     rdx, r13
+    call    keyword
+    call    signed_field
+    jmp     .next
+.unsigned:
+    mov     rsi, r12
+    mov     rdx, r13
+    call    keyword
+    call    unsigned_field
+    jmp     .next
+.mode:
+    call    mode_text
+    jmp     .text
+.time:                                  ;(KEYWORD=FORMAT)
+    mov     qword [time_text], .default
+    test    r12, r12
+    jz      .mtime
+    xor     ecx, ecx
+.equal:
+    cmp     rcx, r13
+    jae     .no_format
+    cmp     byte [r12 + rcx], '='
+    je      .has_format
+    inc     rcx
+    jmp     .equal
+.has_format:
+    push    rcx
+    lea     rsi, [r12 + rcx + 1]
+    mov     rdx, r13
+    sub     rdx, rcx
+    dec     rdx
+    call    keep_string
+    mov     [time_text], rax
+    pop     r13
+.no_format:
+    mov     rsi, r12
+    mov     rdx, r13
+    call    keyword
+    jmp     .local
+.mtime:
+    mov     rax, [m_mtime]
+.local:
+    mov     [date_time], rax
+    mov     rdi, rax
+    call    local_time
+    mov     rsi, [time_text]
+    call    date_text
+    mov     rsi, date_out
+    call    length
+    jmp     .text
+.device:
+    movzx   eax, byte [m_type]
+    sub     eax, '3'
+    cmp     eax, 1
+    jbe     .numbers
+    mov     byte [conversion], 'u'
+    test    r12, r12
+    jnz     .unsigned
+    mov     rsi, .blank
+    mov     edx, 1
+    jmp     .text
+.numbers:
+    mov     rsi, k_devmajor
+    mov     edx, 8
+    call    keyword
+    mov     rdi, time_mem
+    call    to_digits
+    mov     byte [rdi], ','
+    inc     rdi
+    push    rdi
+    mov     rsi, k_devminor
+    mov     edx, 8
+    call    keyword
+    pop     rdi
+    call    to_digits
+    mov     rsi, time_mem
+    mov     rdx, rdi
+    sub     rdx, rsi
+    jmp     .text
+.link:
+    cmp     byte [m_type], '2'
+    jne     .names
+    mov     rsi, [m_name]
+    mov     rdx, [m_name + 8]
+    call    .collect
+    mov     rsi, s_arrow
+    mov     edx, 4
+    call    .more
+    mov     rsi, [m_link]
+    mov     rdx, [m_link + 8]
+    call    .more
+    jmp     .collected
+.names:                                 ;(KEYWORD,KEYWORD) with "/" between
+    mov     rsi, [m_name]
+    mov     rdx, [m_name + 8]
+    test    r12, r12
+    jz      .text
+    mov     qword [sub_at], out_name
+    add     r13, r12                    ;its end
+.part:
+    mov     rsi, r12
+.comma:
+    cmp     r12, r13
+    jae     .cut
+    cmp     byte [r12], ','
+    je      .cut
+    inc     r12
+    jmp     .comma
+.cut:
+    mov     rdx, r12
+    sub     rdx, rsi
+    call    keyword
+    test    rdx, rdx
+    jz      .joined
+    cmp     qword [sub_at], out_name
+    je      .no_slash
+    push    rsi
+    push    rdx
+    mov     rsi, .slash
+    mov     edx, 1
+    call    .more
+    pop     rdx
+    pop     rsi
+.no_slash:
+    call    .more
+.joined:
+    inc     r12
+    cmp     r12, r13
+    jb      .part
+.collected:
+    mov     rsi, out_name
+    mov     rdx, [sub_at]
+    sub     rdx, rsi
+    jmp     .text
+.collect:
+    mov     qword [sub_at], out_name
+.more:                                  ;as much as there is room for
+    mov     rdi, [sub_at]
+    mov     rcx, out_name + NAME_CAP
+    sub     rcx, rdi
+    cmp     rcx, rdx
+    cmova   rcx, rdx
+    rep     movsb
+    mov     [sub_at], rdi
+    ret
+section .rodata
+.escapes:
+    db      "a", 7, "b", 8, "f", 12, "n", 10, "r", 13, "t", 9, "v", 11, 92, 92, 0
+.default:
+    db      "%b %e %H:%M %Y", 0
+.blank:
+    db      " "
+.slash:
+    db      "/"
+section .text
+
+; keyword: what the rdx bytes at rsi stand for -> rsi, rdx as text and rax as a
+; number
+keyword:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     rbx, .table
+.entry:
+    mov     rdi, [rbx]
+    test    rdi, rdi
+    jz      .unknown
+    mov     rsi, rdi
+    call    length
+    cmp     rdx, r13
+    jne     .other
+    mov     rdi, r12
+    mov     rcx, rdx
+    repe    cmpsb
+    je      .found
+.other:
+    add     rbx, 16
+    jmp     .entry
+.found:
+    call    [rbx + 8]
     jmp     .out
-.year:
-    mov     rax, r12
-    test    rax, rax
-    jns     .positive
-    neg     rax
-.positive:
-    mov     r8d, 5
-    mov     r9b, ' '
-    call    out_uint_pad
+.unknown:
+    xor     eax, eax
+    xor     edx, edx
 .out:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+.path:
+    mov     rsi, [m_name]
+    mov     rdx, [m_name + 8]
+    xor     eax, eax
+    ret
+.linkpath:
+    mov     rsi, [m_link]
+    mov     rdx, [m_link + 8]
+    xor     eax, eax
+    ret
+.size:
+    mov     rax, [m_size]
+    jmp     .decimal
+.uid:
+    mov     eax, [meta + M_UID]
+    jmp     .decimal
+.gid:
+    mov     eax, [meta + M_GID]
+    jmp     .decimal
+.uname:
+    call    user_field
+    mov     r12d, [meta + M_UID]
+    call    account_text
+    mov     rax, r12
+    ret
+.gname:
+    call    group_field
+    mov     r12d, [meta + M_GID]
+    call    account_text
+    mov     rax, r12
+    ret
+.mtime:
+    mov     rax, [m_mtime]
+    jmp     .decimal
+.atime:
+    mov     rax, [m_mtime]              ;only pax has it
+    test    dword [x_have], X_ATIME
+    cmovnz  rax, [x_atime]
+    jmp     .decimal
+.mode:
+    mov     eax, [meta + M_MODE]
+    jmp     .decimal
+.typeflag:
+    mov     rsi, m_type
+    mov     edx, 1
+    movzx   eax, byte [m_type]
+    ret
+.devmajor:
+    mov     rsi, header + H_MAJOR
+    jmp     .octal
+.devminor:
+    mov     rsi, header + H_MINOR
+    jmp     .octal
+.chksum:
+    mov     rsi, header + H_SUM
+.octal:
+    mov     ecx, 8
+    call    get_octal
+.decimal:
+    push    rax
+    mov     rdi, key_mem
+    test    rax, rax
+    jns     .positive
+    mov     byte [rdi], '-'
+    inc     rdi
+    neg     rax
+.positive:
+    call    to_digits
+    pop     rax
+    mov     rsi, key_mem
+    mov     rdx, rdi
+    sub     rdx, rsi
+    ret
+section .rodata
+    align   8
+.table:
+    dq      k_path, .path, k_name, .path, k_link, .linkpath, k_linkname, .linkpath
+    dq      k_size, .size, k_uid, .uid, k_gid, .gid, k_uname, .uname, k_gname, .gname
+    dq      k_mtime, .mtime, k_atime, .atime, k_mode, .mode, k_typeflag, .typeflag
+    dq      k_devmajor, .devmajor, k_devminor, .devminor, k_chksum, .chksum, 0
+section .text
+
+; for include/numformat.inc, of which only the parts for whole numbers and text are
+; used here
+put_out:
+    jmp     out_byte
+integer:
+    xor     eax, eax
+bad_number:
+partly:
+too_large:
     ret
 
 ; ---------------------------------------------------------------------------
@@ -2307,7 +4662,7 @@ out_date:
 complain_of:
     push    rsi
     push    rdi
-    mov     rsi, prefix
+    mov     rsi, s_prog
     call    err_str
     pop     rsi
     call    err_str
@@ -2408,12 +4763,6 @@ extract:
     mov     word [dest], '.'
     inc     r12
 .named:
-    mov     rdi, dest
-    mov     rsi, r_sparse
-    cmp     byte [m_type], 'S'
-    je      .refuse
-    test    dword [x_have], X_SPARSE
-    jnz     .refuse
     movzx   eax, byte [m_type]          ;a volume, or for an older GNU tar
     cmp     al, 'V'
     je      .out
@@ -2449,7 +4798,7 @@ extract:
     je      .examined
     mov     eax, SYS_NEWFSTATAT
     mov     rdi, [source_dir]
-    mov     rsi, [m_name]
+    mov     rsi, [m_source]
     mov     rdx, st_other
     mov     r10d, AT_NOFOLLOW
     syscall
@@ -2494,27 +4843,16 @@ extract:
 
     call    .make_link
     jc      .out
+.plain:
     call    .remove
     jc      .fail
     mov     rdi, .open_file
     call    create
     js      .fail
     mov     rbx, rax
-    mov     r13, [m_size]
-.data:
-    test    r13, r13
-    jz      .written
-    call    read_data
-    mov     rdx, rax
-    cmp     rdx, r13
-    jbe     .write
-    mov     rdx, r13                    ;the rest fills the block
-.write:
-    sub     r13, rdx
-    mov     rdi, rbx
-    mov     rsi, in_mem
-    call    write_all
-    jnc     .data
+.fill:
+    call    store_data
+    jnc     .written
     push    rax
     mov     eax, SYS_CLOSE
     mov     rdi, rbx
@@ -2658,11 +4996,24 @@ extract:
 .link:
     mov     rdi, .link_file
     call    create
-    jns     .out
+    js      .fail_link
+    cmp     qword [m_stored], 0         ;the data can come with any of the links
+    je      .out
+    mov     eax, SYS_OPEN
+    mov     rdi, dest
+    mov     esi, O_WRONLY | O_TRUNC | OPEN_NOFOLLOW
+    syscall
+    test    rax, rax
+    js      .fail
+    mov     rbx, rax
+    jmp     .fill
 .fail_link:
     mov     rdi, dest_link
     cmp     rax, -ENOENT
-    je      .report
+    jne     .fail
+    cmp     qword [m_stored], 0         ;then this is the first of them
+    jne     .plain
+    jmp     .report
 .fail:
     mov     rdi, dest
 .report:
@@ -2704,7 +5055,7 @@ extract:
 .link_source:
     mov     eax, SYS_LINKAT
     mov     rdi, [source_dir]
-    mov     rsi, [m_name]
+    mov     rsi, [m_source]
     mov     edx, AT_CWD
     mov     r10, dest
     xor     r8d, r8d
@@ -2731,6 +5082,153 @@ extract:
     jns     .none
 .failed:
     stc
+    ret
+
+; store_data: the data of the member to the descriptor rbx; CF set and rax = -errno
+; when that fails. r13 = what is left of a part
+store_data:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    test    dword [x_have], X_SPARSE
+    jnz     .sparse
+    mov     r13, [m_size]
+.data:
+    test    r13, r13
+    jz      .good
+    call    read_data
+    mov     rdx, rax
+    cmp     rdx, r13
+    jbe     .write
+    mov     rdx, r13                    ;the rest fills the block
+.write:
+    sub     r13, rdx
+    mov     rdi, rbx
+    mov     rsi, in_mem
+    call    write_all
+    jnc     .data
+    jmp     .out
+
+.sparse:
+    cmp     qword [x_mapped], 1
+    jne     .mapped
+    call    read_map
+.mapped:
+    xor     r12d, r12d                  ;index of the part
+    xor     r15d, r15d                  ;bytes left of what was read, from r14 on
+.part:
+    lea     rax, [r12 + 1]
+    cmp     rax, [sp_n]
+    jae     .end
+    mov     rcx, [sp_vals]
+    mov     rsi, [rcx + r12*8]
+    mov     r13, [rcx + r12*8 + 8]
+    add     r12, 2
+    mov     rax, rsi                    ;all of it is inside of the file
+    add     rax, r13
+    jo      read_archive.bad
+    cmp     rax, [m_size]
+    ja      read_archive.bad
+    mov     eax, SYS_LSEEK
+    mov     rdi, rbx
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .fail
+.bytes:
+    test    r13, r13
+    jz      .part
+    test    r15, r15
+    jnz     .some
+    cmp     qword [data_left], 0
+    je      read_archive.bad
+    call    read_data
+    mov     r14, in_mem
+    mov     r15, rax
+.some:
+    mov     rdx, r15
+    cmp     rdx, r13
+    cmova   rdx, r13
+    sub     r13, rdx
+    sub     r15, rdx
+    mov     rsi, r14
+    add     r14, rdx
+    mov     rdi, rbx
+    call    write_all
+    jnc     .bytes
+    jmp     .out
+.end:
+    mov     eax, SYS_FTRUNCATE
+    mov     rdi, rbx
+    mov     rsi, [m_size]
+    syscall
+    test    rax, rax
+    js      .fail
+.good:
+    clc
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.fail:
+    stc
+    jmp     .out
+
+; read_map: the map at the start of the data, decimal numbers in lines: how many
+; parts there are, and then offset and length of each
+read_map:
+    push    r12
+    mov     qword [sp_n], 0
+    call    .number
+    mov     r12, rax
+    shr     rax, 26
+    jnz     read_archive.bad
+    add     r12, r12
+.next:
+    test    r12, r12
+    jz      .out
+    call    .number
+    call    sp_add
+    dec     r12
+    jmp     .next
+.out:
+    pop     r12
+    ret
+.number:
+    push    rbx
+    xor     ebx, ebx
+.digit:
+    cmp     qword [sp_left], 0
+    jne     .byte
+    cmp     qword [data_left], BLOCK
+    jb      read_archive.bad
+    mov     rsi, sp_block
+    mov     edx, BLOCK
+    call    read_full
+    jc      read_archive.short
+    sub     qword [data_left], BLOCK
+    mov     qword [sp_left], BLOCK
+.byte:
+    mov     rcx, sp_block + BLOCK
+    sub     rcx, [sp_left]
+    movzx   eax, byte [rcx]
+    dec     qword [sp_left]
+    cmp     al, 10
+    je      .ended
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      read_archive.bad
+    imul    rbx, rbx, 10
+    jo      read_archive.bad
+    add     rbx, rax
+    jo      read_archive.bad
+    jmp     .digit
+.ended:
+    mov     rax, rbx
+    pop     rbx
     ret
 
 ; same_file: ZF set when st_old and st_other are the same
@@ -2984,7 +5482,7 @@ read_full:
     cmp     rbx, r13
     jae     .full
     mov     eax, SYS_READ
-    xor     edi, edi
+    mov     rdi, [in_fd]
     lea     rsi, [r12 + rbx]
     mov     rdx, r13
     sub     rdx, rbx
@@ -3003,6 +5501,9 @@ read_full:
     clc
 .out:
     mov     rax, rbx
+    pushf
+    add     [in_total], rbx
+    popf
     pop     r13
     pop     r12
     pop     rbx
