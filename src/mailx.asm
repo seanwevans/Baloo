@@ -566,7 +566,11 @@ _start:
     mov     [me], r12
     mov     byte [is_system], 1
     jmp     .open
-.read_mine:
+.read_mine:                             ;these are only for a new letter
+    mov     rax, [c_subject]
+    or      rax, [c_cc]
+    or      rax, [c_bcc]
+    jnz     .no_recipients
     call    my_box
     mov     byte [is_system], 1
 .open:
@@ -586,6 +590,8 @@ _start:
     call    warn_errno
 .none:
     finish  1
+.no_recipients:
+    die     1, "no recipients for this letter"
 .no_mail:
     cmp     byte [only_check], 0
     jne     .none

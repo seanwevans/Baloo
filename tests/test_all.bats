@@ -385,11 +385,12 @@ EOF
 }
 
 @test "mailx - delivers a composed message to an mbox" {
-  run bash -c "printf 'line one\nline two\n' | '$BIN/mailx' -s 'Greetings' -f '$TMP/box' alice@example.com"
+  # a recipient with a slash is a file; -f names one to read
+  run bash -c "printf 'line one\nline two\n' | '$BIN/mailx' -n -s 'Greetings' '$TMP/box'"
   assert_success
   run cat "$TMP/box"
   assert_line --index 0 --regexp '^From '
-  assert_line "To: alice@example.com"
+  assert_line "To: $TMP/box"
   assert_line "Subject: Greetings"
   assert_line "line one"
   assert_line "line two"
@@ -397,8 +398,8 @@ EOF
 
 @test "mailx - appends a valid mbox Python can parse" {
   command -v python3 >/dev/null 2>&1 || skip "python3 needed to parse the mbox"
-  printf 'first body\n'  | "$BIN/mailx" -s "One" -f "$TMP/box" a@b
-  printf 'second body\n' | "$BIN/mailx" -s "Two" -f "$TMP/box" c@d
+  printf 'first body\n'  | "$BIN/mailx" -n -s "One" "$TMP/box"
+  printf 'second body\n' | "$BIN/mailx" -n -s "Two" "$TMP/box"
   run python3 -c '
 import sys, mailbox
 mb = mailbox.mbox(sys.argv[1])
