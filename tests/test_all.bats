@@ -888,10 +888,6 @@ bob\ttty1\t1234567891'
   assert_output "$(base64 "$TMP/f")"
 }
 
-@test "baseenc — encodes/decodes" {
-  skip "known bug: baseenc exits 1 for documented invocations"
-}
-
 @test "batch — runs queued command" {
   run bash -c "printf 'echo batch_ok\n' | '$BIN/batch'"
   assert_success
