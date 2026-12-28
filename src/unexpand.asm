@@ -1,175 +1,203 @@
-; src/unexpand.asm
+; src/unexpand.asm -- unexpand(1): convert blanks to tabs.
+; Usage: unexpand [-a] [-t N | -t N1,N2,...] [FILE...]
+;   -a  convert every run of two or more blanks before a tab stop, not only
+;       the ones at the start of a line
+;   -t  set the tab stops (default every 8 columns); implies -a
 
     %include "include/sysdefs.inc"
 
-section .bss
-    buffer      resb buffer_size        ;I/O buffer
-    output      resb buffer_size        ;Output buffer
+    %define PROG "unexpand"
 
-section .data
-    tab_size    equ 8                   ;Default tab size (8 spaces per tab)
-    buffer_size equ 4096                ;Size of the I/O buffer
+    %include "include/util.inc"
+    %include "include/tabstops.inc"
+
+    %define BUFFER_SIZE 65536
+
+section .bss
+    buffer      resb BUFFER_SIZE
+    opt_a       resb 1
+
+section .rodata
+    optstring   db "at:", 0
+    dash        db "-", 0
 
 section .text
-
 global _start
 
+; r12 = column, r13 = column where the pending blanks start (all of them have
+; been read but not written), r14 = bytes left in the buffer, r15 = cursor,
+; rbx = fd, bpl = still converting on this line
 _start:
-
-    pop     rcx                         ;Get argc
-    pop     rdi                         ;Skip argv[0] (program name)
-
-    mov     r8, STDIN_FILENO            ;Default input file descriptor
-    mov     r9, STDOUT_FILENO           ;Default output file descriptor
-
-    dec     rcx                         ;Check if we have any arguments
-    jz      process_input               ;If no arguments, use defaults
-
-    pop     rdi                         ;Get argv[1] (input filename)
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    mov     rdx, 0                      ;Not creating a file, so no mode needed
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    cmp     al, 'a'
+    je      .all
+    cmp     al, 't'
+    jne     .usage
+    mov     rdi, [opt_arg]
+    call    add_stops
+    jc      .badstop
+.all:
+    mov     byte [opt_a], 1
+    jmp     .options
+.parsed:
+    xor     r12d, r12d
+    xor     r13d, r13d
+    mov     ebp, 1
+    push    0                           ;exit status
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
+.file:
+    push    rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
+    mov     rbx, rax
+.read:
+    xor     eax, eax
+    mov     rdi, rbx
+    mov     rsi, buffer
+    mov     edx, BUFFER_SIZE
     syscall
-
-    cmp     rax, 0                      ;Check if open succeeded
-    jl      use_stdin                   ;If error, use stdin
-    mov     r8, rax                     ;Save input file descriptor
-
-    dec     rcx                         ;Check if we have output file argument
-    jz      process_input               ;If no output file, use stdout
-
-    pop     rdi                         ;Get argv[2] (output filename)
-    mov     rax, SYS_OPEN
-    mov     rsi, O_WRONLY | O_CREAT | O_TRUNC
-    mov     rdx, DEFAULT_MODE           ;File permissions if created
-    syscall
-
-    cmp     rax, 0                      ;Check if open succeeded
-    jl      use_stdout                  ;If error, use stdout
-    mov     r9, rax                     ;Save output file descriptor
-    jmp     process_input
-
-use_stdin:
-    mov     r8, STDIN_FILENO            ;Use standard input
-    jmp     process_input
-
-use_stdout:
-    mov     r9, STDOUT_FILENO           ;Use standard output
-
-process_input:
-    xor     r13, r13                    ;Current column
-    xor     r14, r14                    ;Pending space count
-
-
-read_loop:
-
-    mov     rax, SYS_READ
-    mov     rdi, r8                     ;Input file descriptor
-    mov     rsi, buffer                 ;Buffer to read into
-    mov     rdx, buffer_size            ;Amount to read
-    syscall
-
-    cmp     rax, 0                      ;Check for EOF or error
-    jle     cleanup                     ;If EOF or error, exit
-
-    mov     r10, rax                    ;Save number of bytes read
-    mov     r11, 0                      ;Input position
-    mov     r12, 0                      ;Output position
-
-process_char:
-    cmp     r11, r10                    ;Check if we've processed all input
-    jge     flush_pending_spaces        ;If yes, flush pending spaces then write
-
-    movzx   rax, byte [buffer + r11]    ;Get current character
-    inc     r11                         ;Move to next character
-
-    cmp     al, WHITESPACE_SPACE
-    je      handle_space
-
-    cmp     r14, 0
-    je      handle_non_space
-    call    emit_pending_spaces
-
-handle_non_space:
-    cmp     al, WHITESPACE_TAB
-    je      handle_tab
-
-    cmp     al, WHITESPACE_NL
-    je      handle_newline
-
-    mov     byte [output + r12], al
+    test    rax, rax
+    jz      .eof
+    js      .unreadable
+    mov     r14, rax
+    mov     r15, buffer
+.byte:
+    movzx   eax, byte [r15]
+    inc     r15
+    cmp     al, 10
+    je      .newline
+    test    ebp, ebp
+    jz      .raw
+    cmp     al, ' '
+    je      .space
+    cmp     al, 9
+    je      .tab
+    push    rax
+    call    flush_blanks
+    pop     rax
+    cmp     al, 8
+    je      .backspace
+    call    out_byte
     inc     r12
-    inc     r13
-    jmp     process_char
-
-handle_space:
-    inc     r14                         ;Keep pending until tab stop reached
-    inc     r13
-    test    r13, tab_size - 1
-    jne     process_char
-    mov     byte [output + r12], WHITESPACE_TAB
+.moved:
+    mov     r13, r12
+    movzx   ebp, byte [opt_a]           ;without -a, only leading blanks
+    jmp     .next
+.backspace:
+    call    out_byte
+    test    r12, r12
+    jz      .moved
+    dec     r12
+    jmp     .moved
+.space:
     inc     r12
-    xor     r14, r14
-    jmp     process_char
-
-handle_tab:
-    mov     byte [output + r12], WHITESPACE_TAB
-    inc     r12
-    add     r13, tab_size
-    and     r13, -tab_size              ;Next tab stop
-    jmp     process_char
-
-handle_newline:
-    mov     byte [output + r12], WHITESPACE_NL
-    inc     r12
-    xor     r13, r13
-    xor     r14, r14
-    jmp     process_char                ;Continue processing
-
-flush_pending_spaces:
-    cmp     r14, 0
-    je      write_output
-    call    emit_pending_spaces
-
-write_output:
-
-    mov     rax, SYS_WRITE
-    mov     rdi, r9                     ;Output file descriptor
-    mov     rsi, output                 ;Output buffer
-    mov     rdx, r12                    ;Number of bytes to write
-    syscall
-
-    jmp     read_loop
-
-emit_pending_spaces:
-    cmp     r14, 0
-    je      .done
-.loop:
-    mov     byte [output + r12], WHITESPACE_SPACE
-    inc     r12
+    jmp     .next
+.tab:
+    mov     rax, r12
+    call    next_stop
+    jc      .past_stops
+    mov     r12, rax
+    mov     byte [tab_seen], 1
+    jmp     .next
+.past_stops:                            ;no stop left: from here on, as is
+    call    flush_blanks
+    mov     r13, r12
+    xor     ebp, ebp
+    mov     al, 9
+.raw:
+    call    out_byte
+    jmp     .next
+.newline:
+    call    flush_blanks
+    mov     al, 10
+    call    out_byte
+    xor     r12d, r12d
+    xor     r13d, r13d
+    mov     ebp, 1
+.next:
     dec     r14
-    jne     .loop
-.done:
+    jnz     .byte
+    jmp     .read
+.unreadable:
+    mov     rdi, [rsp]
+    call    warn_errno
+    mov     qword [rsp + 8], 1
+.eof:
+    mov     rdi, rbx
+    call    close_in
+    pop     rax
+    jmp     .following
+.failed:
+    pop     rax
+    mov     qword [rsp], 1
+.following:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    call    flush_blanks
+    pop     rdi
+    jmp     finish_rdi
+.badstop:
+    die     1, "invalid tab stops"
+.usage:
+    usage   1, "unexpand [-a] [-t STOPS] [FILE...]"
+
+; flush_blanks: write the blanks between columns r13 and r12, as tabs where
+; they reach a stop. A lone space stays a space.
+flush_blanks:
+    push    r14
+    push    r15
+    mov     r14, r13
+    cmp     r14, r12
+    jae     .out
+.stop:
+    mov     rax, r14
+    call    next_stop
+    jc      .spaces
+    cmp     rax, r12
+    ja      .spaces
+    mov     r15, rax
+    sub     rax, r14
+    cmp     rax, 1
+    jne     .tab
+    cmp     byte [tab_seen], 0
+    jne     .tab
+    cmp     r15, r12
+    jne     .tab
+    cmp     r14, r13
+    jne     .tab
+    mov     al, ' '
+    jmp     .put
+.tab:
+    mov     al, 9
+.put:
+    call    out_byte
+    mov     r14, r15
+    cmp     r14, r12
+    jb      .stop
+    jmp     .out
+.spaces:
+    cmp     r14, r12
+    jae     .out
+    mov     al, ' '
+    call    out_byte
+    inc     r14
+    jmp     .spaces
+.out:
+    mov     byte [tab_seen], 0
+    mov     r13, r12
+    pop     r15
+    pop     r14
     ret
 
-cleanup:
-
-    cmp     r8, STDIN_FILENO
-    je      check_output
-
-    mov     rax, SYS_CLOSE
-    mov     rdi, r8                     ;Input file descriptor
-    syscall
-
-check_output:
-
-    cmp     r9, STDOUT_FILENO
-    je      exit_program
-
-    mov     rax, SYS_CLOSE
-    mov     rdi, r9                     ;Output file descriptor
-    syscall
-
-exit_program:
-
-    exit 0
+section .bss
+    tab_seen    resb 1                  ;the pending blanks include a tab

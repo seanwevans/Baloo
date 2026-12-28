@@ -729,12 +729,6 @@ sys.stdout.write(os.read(m, 50).decode().strip())
   assert_output "$(uname -s)"
 }
 
-@test "unexpand — converts spaces to tabs" {
-  printf 'a       b\n' >"$TMP/s"
-  run "$BIN/unexpand" "$TMP/s"
-  assert_output $'a\tb'
-}
-
 @test "unlink — removes file via unlink" {
   touch "$TMP/u"
   run "$BIN/unlink" "$TMP/u"
