@@ -1,550 +1,528 @@
-; src/msgfmt.asm
+; src/msgfmt.asm -- msgfmt(1): compile a .po file into a binary .mo catalog.
+; Usage: msgfmt [-cf] [-o OUTPUT] [INPUT.po]
 ;
-; msgfmt - compile a GNU gettext .po file into a binary .mo catalog.
+;   -c  accepted, but nothing more is checked
+;   -f  use fuzzy translations too
+;   -o  the catalog, messages.mo if it is not given; "-" is standard output
 ;
-; Supported usage
-;   msgfmt [-o OUTPUT] [INPUT.po]
+; INPUT is read from the named file, or standard input. The catalog is little
+; endian, with the original strings sorted, so that a gettext runtime can
+; search it. No hash table is written; it is optional.
 ;
-; INPUT is read from the named file, or standard input. OUTPUT defaults to
-; "messages.mo". The translations are written in the little-endian .mo
-; format with the original strings sorted, so the catalog is usable by a
-; gettext runtime (no hash table is emitted; readers fall back to a binary
-; search over the sorted table).
-;
-; Simple msgid/msgstr entries with the common C escape sequences are
-; handled, including multi-line continuation strings and the empty-msgid
-; header. Untranslated entries (empty msgstr) are omitted, as GNU msgfmt
-; does. Plural forms, msgctxt, fuzzy handling, and #-comments beyond being
-; skipped are out of scope.
+; Handles strings in several parts, escape sequences, contexts and plural
+; forms. Entries without a translation are left out, and so are fuzzy ones
+; except for the header, as GNU msgfmt does.
 
     %include "include/sysdefs.inc"
 
-    %define PO_CAP   1048576
-    %define POOL_CAP 4194304
-    %define MO_CAP   5242880
-    %define MAXENT   65536
+    %define PROG "msgfmt"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/slurp.inc"
+    %include "include/msort.inc"
+
+    %define EN_ID 0                     ;the original: address and length
+    %define EN_ID_LEN 8
+    %define EN_STR 16
+    %define EN_STR_LEN 24
+    %define EN_SIZE 32
+
+; what the strings that are being read belong to
+    %define IN_NOTHING 0
+    %define IN_CONTEXT 1
+    %define IN_ID 2
+    %define IN_STR 3
 
 section .bss
-    pobuf       resb PO_CAP
-    strpool     resb POOL_CAP
-    mobuf       resb MO_CAP
+    in_name     resq 1
+    out_name    resq 1
+    entries     resq 1
+    ncount      resq 1
+    sorted      resq 1
+    offset      resq 1
+    state       resb 1
+    fuzzy       resb 1                  ;1 when a comment said so
+    opt_f       resb 1
 
-    id_ptr_arr  resq MAXENT
-    id_len_arr  resq MAXENT
-    str_ptr_arr resq MAXENT
-    str_len_arr resq MAXENT
-    idx         resq MAXENT
-    o_off       resd MAXENT
-    t_off       resd MAXENT
-
-    cur_id_start resq 1
-    cur_id_len   resq 1
-    cur_str_start resq 1
-    pending      resb 1
-    ncount       resq 1
-    out_name     resq 1
-    in_name      resq 1
-
-section .data
+section .rodata
+    optstring   db "cfo:", 0
     default_out db "messages.mo", 0
+    dash        db "-", 0
+    w_msgctxt   db "msgctxt", 0
+    w_msgid     db "msgid", 0
+    w_plural    db "msgid_plural", 0
+    w_msgstr    db "msgstr", 0
+    escapes     db "n", 10, "t", 9, "r", 13, "f", 12, "b", 8, "a", 7, "v", 11
+    escapes_n   equ ($ - escapes) / 2
 
 section .text
 global _start
 
 _start:
-    pop     rbx                         ;argc
-    mov     r12, rsp                    ;argv pointer
-
+    args_init
     mov     qword [out_name], default_out
-    mov     qword [in_name], 0
-
-    mov     rcx, 1
-.parse_args:
-    cmp     rcx, rbx
-    jae     .args_done
-    mov     rsi, [r12 + rcx*8]
-    cmp     byte [rsi], '-'
-    jne     .arg_in
-    cmp     byte [rsi + 1], 'o'
-    jne     .arg_skip
-    cmp     byte [rsi + 2], 0
-    je      .o_sep
-    lea     rax, [rsi + 2]
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    test    al, al
+    jz      .parsed
+    cmp     al, 'c'
+    je      .options
+    cmp     al, 'f'
+    je      .f
+    cmp     al, 'o'
+    jne     .usage
+    mov     rax, [opt_arg]
     mov     [out_name], rax
-    inc     rcx
-    jmp     .parse_args
-.o_sep:
-    inc     rcx
-    cmp     rcx, rbx
-    jae     .args_done
-    mov     rax, [r12 + rcx*8]
-    mov     [out_name], rax
-    inc     rcx
-    jmp     .parse_args
-.arg_skip:
-    inc     rcx
-    jmp     .parse_args
-.arg_in:
-    mov     [in_name], rsi
-    inc     rcx
-    jmp     .parse_args
-
-.args_done:
-    cmp     qword [in_name], 0
-    jne     .open_in
-    xor     rdi, rdi
-    jmp     .read_in
-.open_in:
-    mov     rax, SYS_OPEN
-    mov     rdi, [in_name]
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
+    jmp     .options
+.f:
+    mov     byte [opt_f], 1
+    jmp     .options
+.parsed:
+    call    next_arg
     test    rax, rax
-    js      .fatal
+    jnz     .named
+    mov     rax, dash
+.named:
+    mov     [in_name], rax
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    mov     rdi, [in_name]
+    call    open_in
+    jc      .failed
     mov     rdi, rax
-.read_in:
-    mov     rsi, pobuf
-    mov     rdx, PO_CAP
     call    slurp
-    mov     r15, pobuf
-    add     r15, rax                    ;po end
-    mov     r12, pobuf                  ;po cursor
-    mov     r13, strpool                ;string pool cursor
+    mov     r12, rax                    ;cursor
+    lea     r15, [rax + rdx]            ;end
+    mov     byte [r15], 0
+    mov     rax, [slurp_err]
+    test    rax, rax
+    jz      .read
+    mov     rdi, [in_name]
+    call    warn_errno
+.failed:
+    finish  1
+.read:
+    mov     rbx, rdx
+; a string takes at least the room here that it does there: it has quotes, and
+; a word in front
+    lea     rdi, [rbx + 16]
+    call    xalloc
+    mov     r13, rax                    ;where strings go
+    lea     rdi, [rbx * 4 + EN_SIZE]    ;an entry has more than 8 bytes
+    call    xalloc
+    mov     [entries], rax
+    mov     r14, rax                    ;current entry
 
-    mov     qword [ncount], 0
-    mov     byte [pending], 0
-
-;------------------------------------------------------------------
-; parse the .po, one line at a time
-;------------------------------------------------------------------
-.lineloop:
+.line:
     cmp     r12, r15
     jae     .eof
-    mov     rsi, r12                    ;line start
-    mov     rax, r12                    ;find end of line
-.findnl:
-    cmp     rax, r15
-    jae     .nl0
-    cmp     byte [rax], 10
-    je      .nl1
-    inc     rax
-    jmp     .findnl
-.nl1:
-    inc     rax
-.nl0:
-    mov     r12, rax                    ;next line
-
-.skipws:
-    mov     al, [rsi]
-    cmp     al, ' '
-    je      .ws
-    cmp     al, 9
-    je      .ws
-    jmp     .check
-.ws:
-    inc     rsi
-    jmp     .skipws
-
-.check:
+    mov     rsi, r12
+    call    skip_blank
     mov     al, [rsi]
     cmp     al, '#'
-    je      .lineloop
-    cmp     al, 10
-    je      .lineloop
-    test    al, al
-    je      .lineloop
+    je      .comment
     cmp     al, '"'
-    je      .cont
+    je      .string
+    cmp     al, 10
+    je      .nextline
+    cmp     al, 13
+    je      .nextline
+    cmp     rsi, r15
+    jae     .nextline
+    mov     rdi, w_msgctxt
+    call    word_is
+    je      .context
+    mov     rdi, w_plural
+    call    word_is
+    je      .plural
+    mov     rdi, w_msgid
+    call    word_is
+    je      .id
+    mov     rdi, w_msgstr
+    call    word_is
+    je      .str
+    jmp     .syntax
 
-    cmp     dword [rsi], 0x6967736d     ;"msgi"
-    jne     .chk_str
-    cmp     byte [rsi + 4], 'd'
-    jne     .chk_str
-    cmp     byte [rsi + 5], '_'
-    je      .chk_str                    ;msgid_plural, not handled
+.comment:
+    cmp     byte [rsi + 1], ','
+    jne     .nextline
+.flag:
+    inc     rsi
+    mov     al, [rsi]
+    cmp     al, 10
+    je      .nextline
+    cmp     rsi, r15
+    jae     .nextline
+    cmp     dword [rsi], 'fuzz'
+    jne     .flag
+    cmp     byte [rsi + 4], 'y'
+    jne     .flag
+    call    end_entry                   ;the flag is for the next one
+    mov     byte [fuzzy], 1
+    jmp     .nextline
 
-    cmp     byte [pending], 0           ;a new msgid flushes the prior entry
-    je      .new_id
-    call    flush_entry
-.new_id:
-    mov     [cur_id_start], r13
-    mov     byte [pending], 1
-    lea     rsi, [rsi + 5]
-    call    parse_quoted
-    jmp     .lineloop
-
-.chk_str:
-    cmp     dword [rsi], 0x7367736d     ;"msgs"
-    jne     .lineloop
-    cmp     byte [rsi + 4], 't'
-    jne     .lineloop
-    cmp     byte [rsi + 5], 'r'
-    jne     .lineloop
-    cmp     byte [rsi + 6], '['
-    je      .lineloop                   ;msgstr[N], plural, not handled
-
-    mov     byte [r13], 0               ;terminate the msgid
-    mov     rax, r13
-    sub     rax, [cur_id_start]
-    mov     [cur_id_len], rax
+.context:
+    call    end_entry
+    mov     [r14 + EN_ID], r13
+    mov     byte [state], IN_CONTEXT
+    jmp     .strings
+.id:
+    cmp     byte [state], IN_CONTEXT
+    je      .after_context
+    call    end_entry
+    mov     [r14 + EN_ID], r13
+    jmp     .in_id
+.after_context:
+    mov     byte [r13], 4
     inc     r13
-    mov     [cur_str_start], r13
-    lea     rsi, [rsi + 6]
-    call    parse_quoted
-    jmp     .lineloop
-
-.cont:
-    call    parse_quoted                ;continuation string
-    jmp     .lineloop
+.in_id:
+    mov     byte [state], IN_ID
+    jmp     .strings
+.plural:
+    cmp     byte [state], IN_ID
+    jne     .syntax
+    mov     byte [r13], 0
+    inc     r13
+    jmp     .strings
+.str:
+    mov     byte [r13], 0               ;ends the original or the form before
+    inc     r13
+    cmp     byte [state], IN_STR
+    je      .index
+    cmp     byte [state], IN_ID
+    jne     .syntax
+    mov     rax, r13
+    dec     rax
+    sub     rax, [r14 + EN_ID]
+    mov     [r14 + EN_ID_LEN], rax
+    mov     [r14 + EN_STR], r13
+    mov     byte [state], IN_STR
+.index:                                 ;[N]; they come in order
+    call    skip_blank
+    cmp     byte [rsi], '['
+    jne     .strings
+.bracket:
+    inc     rsi
+    mov     al, [rsi]
+    cmp     al, 10
+    je      .syntax
+    cmp     rsi, r15
+    jae     .syntax
+    cmp     al, ']'
+    jne     .bracket
+    inc     rsi
+.strings:                               ;the rest of the line
+    call    skip_blank
+    cmp     byte [rsi], '"'
+    jne     .nextline
+.string:
+    cmp     byte [state], IN_NOTHING
+    je      .syntax
+    call    unquote
+    jc      .syntax
+    jmp     .strings
+.nextline:
+    mov     r12, rsi
+.newline:
+    cmp     r12, r15
+    jae     .line
+    inc     r12
+    cmp     byte [r12 - 1], 10
+    jne     .newline
+    jmp     .line
+.syntax:
+    die     1, "syntax error in the input"
+.usage:
+    usage   1, "msgfmt [-cf] [-o OUTPUT] [INPUT.po]"
 
 .eof:
-    cmp     byte [pending], 0
-    je      .build
-    call    flush_entry
-.build:
-    call    sort
-    call    emit
-    exit    0
-
-.fatal:
-    exit    1
-
-;------------------------------------------------------------------
-; flush_entry - terminate the current msgstr and record the entry, unless
-; the translation is empty (which GNU msgfmt omits).
-;------------------------------------------------------------------
-flush_entry:
-    mov     byte [r13], 0
-    mov     rax, r13
-    sub     rax, [cur_str_start]        ;str length
-    inc     r13
-    mov     byte [pending], 0
-    test    rax, rax
-    jz      .skip                       ;empty translation, drop it
-    mov     rcx, [ncount]
-    cmp     rcx, MAXENT
-    jae     .skip
-    mov     rdx, [cur_id_start]
-    mov     [id_ptr_arr + rcx*8], rdx
-    mov     rdx, [cur_id_len]
-    mov     [id_len_arr + rcx*8], rdx
-    mov     rdx, [cur_str_start]
-    mov     [str_ptr_arr + rcx*8], rdx
-    mov     [str_len_arr + rcx*8], rax
+    call    end_entry
+    mov     rbx, [ncount]
+    lea     rdi, [rbx * 8]
+    call    xalloc
+    mov     rdi, rax
+    mov     rdx, [entries]
+    xor     ecx, ecx
+.index_entries:
+    cmp     rcx, rbx
+    jae     .sort
+    mov     [rdi + rcx*8], rdx
+    add     rdx, EN_SIZE
     inc     rcx
-    mov     [ncount], rcx
-.skip:
-    ret
+    jmp     .index_entries
+.sort:
+    mov     rsi, rbx
+    mov     rdx, compare
+    call    msort
+    mov     [sorted], rax
+    mov     ebp, 1
+.unique:
+    cmp     rbp, rbx
+    jae     .write
+    mov     rax, [sorted]
+    mov     rdi, [rax + rbp*8 - 8]
+    mov     rsi, [rax + rbp*8]
+    call    compare
+    je      .duplicate
+    inc     rbp
+    jmp     .unique
+.duplicate:
+    die     1, "a message is defined twice"
 
-;------------------------------------------------------------------
-; parse_quoted - from rsi, find the opening quote and append the decoded
-; string contents to [r13], advancing r13. Preserves r12, r15.
-;------------------------------------------------------------------
-parse_quoted:
-.findq:
-    mov     al, [rsi]
-    test    al, al
-    je      .ret
-    cmp     al, 10
-    je      .ret
-    cmp     al, '"'
-    je      .open
-    inc     rsi
-    jmp     .findq
-.open:
-    inc     rsi
-.body:
-    mov     al, [rsi]
-    cmp     al, '"'
-    je      .ret
-    test    al, al
-    je      .ret
-    cmp     al, 10
-    je      .ret
-    cmp     al, 92
-    je      .esc
-    mov     [r13], al
-    inc     r13
-    inc     rsi
-    jmp     .body
-.esc:
-    inc     rsi
-    mov     al, [rsi]
-    cmp     al, 'n'
-    je      .e10
-    cmp     al, 't'
-    je      .e9
-    cmp     al, 'r'
-    je      .e13
-    cmp     al, 'f'
-    je      .e12
-    cmp     al, 'b'
-    je      .e8
-    cmp     al, 'a'
-    je      .e7
-    cmp     al, 'v'
-    je      .e11
-    jmp     .eput                       ;\" \\ and anything else, literal
-.e10:
-    mov     al, 10
-    jmp     .eput
-.e9:
-    mov     al, 9
-    jmp     .eput
-.e13:
-    mov     al, 13
-    jmp     .eput
-.e12:
-    mov     al, 12
-    jmp     .eput
-.e8:
-    mov     al, 8
-    jmp     .eput
-.e7:
-    mov     al, 7
-    jmp     .eput
-.e11:
-    mov     al, 11
-.eput:
-    mov     [r13], al
-    inc     r13
-    inc     rsi
-    jmp     .body
-.ret:
-    ret
-
-;------------------------------------------------------------------
-; sort - insertion-sort idx[] so the msgids compare in ascending C order.
-;------------------------------------------------------------------
-sort:
-    xor     rcx, rcx
-.init:
-    cmp     rcx, [ncount]
-    jae     .go
-    mov     [idx + rcx*8], rcx
-    inc     rcx
-    jmp     .init
-.go:
-    mov     rcx, 1
-.outer:
-    cmp     rcx, [ncount]
-    jae     .done
-    mov     r9, [idx + rcx*8]           ;key index
-    mov     rdx, rcx                    ;j
-.inner:
-    test    rdx, rdx
-    jz      .place
-    mov     r8, [idx + rdx*8 - 8]       ;idx[j-1]
-    mov     rsi, [id_ptr_arr + r8*8]
-    mov     rdi, [id_ptr_arr + r9*8]
-    call    strcmp_id
-    test    rax, rax
-    jle     .place
-    mov     r8, [idx + rdx*8 - 8]
-    mov     [idx + rdx*8], r8
-    dec     rdx
-    jmp     .inner
-.place:
-    mov     [idx + rdx*8], r9
-    inc     rcx
-    jmp     .outer
-.done:
-    ret
-
-;------------------------------------------------------------------
-; strcmp_id - C strcmp of NUL-terminated strings rsi, rdi. rax >0/0/<0.
-; Preserves rcx, rdx, r8, r9.
-;------------------------------------------------------------------
-strcmp_id:
-.l:
-    movzx   rax, byte [rsi]
-    movzx   r10, byte [rdi]
-    cmp     rax, r10
-    jne     .diff
-    test    rax, rax
-    jz      .eq
-    inc     rsi
-    inc     rdi
-    jmp     .l
-.diff:
-    sub     rax, r10
-    ret
-.eq:
-    xor     rax, rax
-    ret
-
-;------------------------------------------------------------------
-; emit - assemble the .mo image in mobuf and write it to the output file.
-;------------------------------------------------------------------
-emit:
-    mov     r8, [ncount]                ;N
-
-; precompute the original/translation string offsets
-    mov     eax, r8d
-    shl     eax, 4
-    add     eax, 28                     ;data_start = 28 + 16N
-    mov     r9d, eax                    ;running offset
-    xor     rcx, rcx
-.ooff:
-    cmp     rcx, r8
-    jae     .toff
-    mov     [o_off + rcx*4], r9d
-    mov     rdx, [idx + rcx*8]
-    mov     eax, [id_len_arr + rdx*8]
-    add     r9d, eax
-    add     r9d, 1
-    inc     rcx
-    jmp     .ooff
-.toff:
-    xor     rcx, rcx
-.tl:
-    cmp     rcx, r8
-    jae     .header
-    mov     [t_off + rcx*4], r9d
-    mov     rdx, [idx + rcx*8]
-    mov     eax, [str_len_arr + rdx*8]
-    add     r9d, eax
-    add     r9d, 1
-    inc     rcx
-    jmp     .tl
-
-.header:
-    mov     rbx, mobuf
-    mov     eax, 0x950412de
-    call    put32                       ;magic
-    xor     eax, eax
-    call    put32                       ;revision
-    mov     eax, r8d
-    call    put32                       ;N
-    mov     eax, 28
-    call    put32                       ;O offset
-    mov     eax, r8d
-    shl     eax, 3
-    add     eax, 28
-    call    put32                       ;T offset
-    xor     eax, eax
-    call    put32                       ;hash size
-    xor     eax, eax
-    call    put32                       ;hash offset
-
-    xor     rcx, rcx                    ;original string table
-.wo:
-    cmp     rcx, r8
-    jae     .wt
-    mov     rdx, [idx + rcx*8]
-    mov     eax, [id_len_arr + rdx*8]
-    call    put32
-    mov     eax, [o_off + rcx*4]
-    call    put32
-    inc     rcx
-    jmp     .wo
-.wt:
-    xor     rcx, rcx                    ;translation string table
-.wtl:
-    cmp     rcx, r8
-    jae     .wod
-    mov     rdx, [idx + rcx*8]
-    mov     eax, [str_len_arr + rdx*8]
-    call    put32
-    mov     eax, [t_off + rcx*4]
-    call    put32
-    inc     rcx
-    jmp     .wtl
-
-.wod:
-    xor     rcx, rcx                    ;original string data
-.wod2:
-    cmp     rcx, r8
-    jae     .wtd
-    mov     rdx, [idx + rcx*8]
-    mov     rsi, [id_ptr_arr + rdx*8]
-    mov     r10, [id_len_arr + rdx*8]
-    call    copy_to_mobuf
-    mov     byte [rbx], 0
-    inc     rbx
-    inc     rcx
-    jmp     .wod2
-.wtd:
-    xor     rcx, rcx                    ;translation string data
-.wtd2:
-    cmp     rcx, r8
-    jae     .write_out
-    mov     rdx, [idx + rcx*8]
-    mov     rsi, [str_ptr_arr + rdx*8]
-    mov     r10, [str_len_arr + rdx*8]
-    call    copy_to_mobuf
-    mov     byte [rbx], 0
-    inc     rbx
-    inc     rcx
-    jmp     .wtd2
-
-.write_out:
-    mov     rax, SYS_OPEN
+.write:
     mov     rdi, [out_name]
-    mov     rsi, O_WRONLY | O_CREAT | O_TRUNC
-    mov     rdx, DEFAULT_MODE
+    mov     rsi, dash
+    call    streq
+    je      .opened
+    mov     eax, SYS_OPEN
+    mov     rdi, [out_name]
+    mov     esi, O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 0o666
     syscall
     test    rax, rax
-    js      .efatal
-    mov     r9, rax
-    mov     rax, SYS_WRITE
-    mov     rdi, r9
-    mov     rsi, mobuf
-    mov     rdx, rbx
-    sub     rdx, mobuf
+    js      .badout
+    mov     rdi, rax
+    mov     eax, SYS_DUP2
+    mov     esi, STDOUT_FILENO
     syscall
-    mov     rax, SYS_CLOSE
-    mov     rdi, r9
-    syscall
-    ret
-.efatal:
-    exit    1
+.opened:
+    mov     eax, 0x950412de
+    call    put32
+    xor     eax, eax                    ;revision
+    call    put32
+    mov     eax, ebx
+    call    put32
+    mov     eax, 28                     ;the table of the originals
+    call    put32
+    lea     eax, [28 + rbx*8]           ;and that of the translations
+    call    put32
+    xor     eax, eax                    ;a hash table of no entries
+    call    put32
+    mov     eax, ebx
+    shl     eax, 4
+    add     eax, 28
+    mov     [offset], rax
+    call    put32
+    mov     r12d, EN_ID
+    call    put_table
+    mov     r12d, EN_STR
+    call    put_table
+    mov     r12d, EN_ID
+    call    put_strings
+    mov     r12d, EN_STR
+    call    put_strings
+    finish  0
+.badout:
+    mov     rdi, [out_name]
+    call    warn_errno
+    finish  1
 
-;------------------------------------------------------------------
-; put32 - store eax little-endian at [rbx], advancing rbx by 4.
-;------------------------------------------------------------------
-put32:
-    mov     [rbx], eax
-    add     rbx, 4
-    ret
-
-;------------------------------------------------------------------
-; copy_to_mobuf - copy r10 bytes from rsi to [rbx], advancing rbx.
-; Preserves rcx, r8.
-;------------------------------------------------------------------
-copy_to_mobuf:
-    test    r10, r10
-    jz      .done
-.l:
-    mov     al, [rsi]
-    mov     [rbx], al
+; skip_blank: rsi = after spaces and tabs
+skip_blank:
+    cmp     byte [rsi], ' '
+    je      .next
+    cmp     byte [rsi], 9
+    jne     .out
+.next:
     inc     rsi
-    inc     rbx
-    dec     r10
-    jnz     .l
-.done:
+    jmp     skip_blank
+.out:
     ret
 
-;------------------------------------------------------------------
-; slurp - read fd rdi into [rsi] up to rdx bytes; rax = byte count.
-;------------------------------------------------------------------
-slurp:
-    mov     r10, rsi
-    mov     r11, rdx
-    xor     r9, r9
-.rd:
-    mov     rdx, r11
-    sub     rdx, r9
-    jz      .done
-    mov     rax, SYS_READ
-    mov     rsi, r10
-    add     rsi, r9
-    syscall
-    test    rax, rax
-    jle     .done
-    add     r9, rax
-    jmp     .rd
-.done:
-    mov     rax, r9
+; word_is: ZF set, and rsi after it, when the word rdi is at rsi
+word_is:
+    mov     rcx, rsi
+.byte:
+    mov     al, [rdi]
+    test    al, al
+    jz      .ended
+    cmp     al, [rcx]
+    jne     .out
+    inc     rdi
+    inc     rcx
+    jmp     .byte
+.ended:                                 ;msgid is also how msgid_plural begins
+    mov     al, [rcx]
+    cmp     al, '_'
+    je      .no
+    mov     rsi, rcx
+    cmp     al, al
+.out:
+    ret
+.no:
+    cmp     al, 0
+    ret
+
+; end_entry: the current entry is complete; keep it if it is to be used
+end_entry:
+    cmp     byte [state], IN_NOTHING
+    je      .out
+    cmp     byte [state], IN_STR
+    jne     _start.syntax
+    mov     byte [state], IN_NOTHING
+    mov     rax, r13
+    sub     rax, [r14 + EN_STR]
+    mov     [r14 + EN_STR_LEN], rax
+    mov     byte [r13], 0
+    inc     r13
+    mov     rcx, [r14 + EN_STR]
+    cmp     byte [rcx], 0               ;not translated
+    je      .drop
+    cmp     byte [fuzzy], 0
+    je      .keep
+    cmp     byte [opt_f], 0
+    jne     .keep
+    cmp     qword [r14 + EN_ID_LEN], 0
+    jne     .drop
+.keep:
+    add     r14, EN_SIZE
+    inc     qword [ncount]
+.drop:
+    mov     byte [fuzzy], 0
+.out:
+    ret
+
+; unquote: add the string that begins at rsi to r13; rsi = after it. CF set
+; when it does not end on the line.
+unquote:
+    inc     rsi
+.byte:
+    cmp     rsi, r15
+    jae     .bad
+    mov     al, [rsi]
+    inc     rsi
+    cmp     al, '"'
+    je      .out
+    cmp     al, 10
+    je      .bad
+    cmp     al, '\'
+    je      .escape
+.store:
+    mov     [r13], al
+    inc     r13
+    jmp     .byte
+.escape:
+    cmp     rsi, r15
+    jae     .bad
+    mov     al, [rsi]
+    inc     rsi
+    cmp     al, 10
+    je      .bad
+    xor     ecx, ecx
+.known:
+    cmp     al, [escapes + rcx*2]
+    je      .found
+    inc     ecx
+    cmp     ecx, escapes_n
+    jb      .known
+    cmp     al, 'x'
+    je      .hex
+    lea     ecx, [rax - '0']
+    cmp     cl, 7
+    ja      .store                      ;a quote, a backslash
+    movzx   edx, cl
+    mov     edi, 2                      ;up to two more octal digits
+.octal:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 7
+    ja      .octal_end
+    inc     rsi
+    lea     edx, [rcx + rdx*8]
+    dec     edi
+    jnz     .octal
+.octal_end:
+    mov     al, dl
+    jmp     .store
+.found:
+    mov     al, [escapes + rcx*2 + 1]
+    jmp     .store
+.hex:
+    xor     edx, edx
+.hexdigit:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    jbe     .hexadd
+    or      ecx, 0x20
+    sub     ecx, 'a' - '0' - 10
+    cmp     ecx, 10
+    jb      .octal_end
+    cmp     ecx, 15
+    ja      .octal_end
+.hexadd:
+    inc     rsi
+    shl     edx, 4
+    add     edx, ecx
+    jmp     .hexdigit
+.bad:
+    stc
+    ret
+.out:
+    clc
+    ret
+
+; compare: the originals of entries rdi and rsi, as strcmp does
+compare:
+    mov     rdi, [rdi + EN_ID]
+    mov     rsi, [rsi + EN_ID]
+.byte:
+    mov     al, [rdi]
+    cmp     al, [rsi]
+    jne     .out
+    inc     rdi
+    inc     rsi
+    test    al, al
+    jnz     .byte
+.out:
+    ret
+
+; put_table: for each entry the length and the offset of the string at r12
+put_table:
+    xor     ebp, ebp
+.entry:
+    cmp     rbp, rbx
+    jae     .out
+    mov     rax, [sorted]
+    mov     rdx, [rax + rbp*8]
+    mov     rax, [rdx + r12 + 8]
+    push    rax
+    call    put32
+    mov     rax, [offset]
+    call    put32
+    pop     rax
+    inc     rax
+    add     [offset], rax
+    inc     rbp
+    jmp     .entry
+.out:
+    ret
+
+; put_strings: the string at r12 of each entry, with a NUL
+put_strings:
+    xor     ebp, ebp
+.entry:
+    cmp     rbp, rbx
+    jae     .out
+    mov     rax, [sorted]
+    mov     rax, [rax + rbp*8]
+    mov     rsi, [rax + r12]
+    mov     rdx, [rax + r12 + 8]
+    inc     rdx
+    call    out_buf
+    inc     rbp
+    jmp     .entry
+.out:
+    ret
+
+; put32: write eax, little endian
+put32:
+    push    rax
+    mov     rsi, rsp
+    mov     edx, 4
+    call    out_buf
+    pop     rax
     ret
