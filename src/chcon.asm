@@ -1,44 +1,60 @@
-; src/chcon.asm
+; src/chcon.asm -- chcon(1): change the SELinux security context of files.
+; Usage: chcon CONTEXT FILE...
 
     %include "include/sysdefs.inc"
 
-section .data
-    usage_msg   db "Usage: chcon CONTEXT FILE", 10
-    usage_len   equ $ - usage_msg
-    fail_msg    db "chcon: setxattr failed", 10
-    fail_len    equ $ - fail_msg
-    attr_name   db "security.selinux", 0
+    %define PROG "chcon"
+
+    %include "include/util.inc"
+
+section .bss
+    status      resb 1
+
+section .rodata
+    optstring   db 0
+    attribute   db "security.selinux", 0
 
 section .text
 global _start
 
+; r12 = context, r13 = its size with the NUL, rbx = file
 _start:
-    pop     rcx                         ;argc
-    cmp     rcx, 3
-    jne     .usage
-
-    pop     rax                         ;discard argv[0]
-    pop     rsi                         ;context string
-    pop     rdi                         ;file path
-
-    call    strlen                      ;length -> rbx
-    inc     rbx                         ;include NUL terminator in xattr value size
-
-    mov     rax, SYS_SETXATTR
-    mov     rdx, rsi                    ;value
-    mov     rsi, attr_name              ;name
-    mov     r10, rbx                    ;size
-    xor     r8, r8                      ;flags
-    syscall
-
+    args_init
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jnz     .usage
+    call    next_arg
     test    rax, rax
-    js      .fail
-    exit    0
-
+    jz      .usage
+    mov     r12, rax
+    xor     r13d, r13d
+.length:
+    inc     r13
+    cmp     byte [r12 + r13 - 1], 0
+    jne     .length
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+.file:
+    mov     rbx, rax
+    mov     eax, SYS_SETXATTR
+    mov     rdi, rbx
+    mov     rsi, attribute
+    mov     rdx, r12
+    mov     r10, r13
+    xor     r8d, r8d
+    syscall
+    test    rax, rax
+    jns     .next
+    mov     rdi, rbx
+    call    warn_errno
+    mov     byte [status], 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    movzx   edi, byte [status]
+    jmp     finish_rdi
 .usage:
-    write   STDOUT_FILENO, usage_msg, usage_len
-    exit    1
-
-.fail:
-    write   STDERR_FILENO, fail_msg, fail_len
-    exit    1
+    usage   1, "chcon CONTEXT FILE..."
