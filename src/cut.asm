@@ -1,456 +1,374 @@
-; src/cut.asm
+; src/cut.asm -- cut(1): print parts of lines.
+; Usage: cut -b LIST [-nz] [FILE...]
+;        cut -c LIST [-z] [FILE...]
+;        cut -f LIST [-d DELIM] [-sz] [FILE...]
+;   -b, -c  the bytes to print (-c does not know multibyte characters, and so
+;           -n has no effect)
+;   -f      the fields to print, separated by tabs or by DELIM
+;   -s      leave out lines without a delimiter instead of printing them whole
+;   -z      lines end in NUL instead of newline
+;
+; LIST is numbers and ranges like N, N-M, N- or -M, separated by commas.
+; Whatever order they are in, parts are printed once, as they are in the line.
 
     %include "include/sysdefs.inc"
 
-    %define MAX_RANGES 128
-    %define OPEN_END 0x7fffffffffffffff
-    %define LINE_CAP 8192
+    %define PROG "cut"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/lines.inc"
 
 section .bss
-    buffer       resb 1
-    line_buffer  resb LINE_CAP
-    line_len     resq 1
-    fd           resq 1
-    ranges_start resq MAX_RANGES
-    ranges_end   resq MAX_RANGES
-    range_count  resq 1
-    mode         resq 1                 ;1 = byte/char, 2 = fields
-    delimiter    resb 1
-    suppress     resb 1
+    reader      resb LR_SIZE
+    list        resq 1
+    ranges      resq 1                  ;pairs of first and last, sorted
+    range_end   resq 1
+    kind        resb 1                  ;'b' or 'f'
+    has_delim   resb 1
+    opt_s       resb 1
+    status      resb 1
 
 section .data
-    usage_msg   db "Usage: cut -b LIST | -c LIST | -f LIST [-d DELIM] [-s] [FILE]", 10
-    usage_len   equ $ - usage_msg
+    delim       db 9
+    line_end    db 10
+
+section .rodata
+    optstring   db "b:c:d:f:nsz", 0
+    dash        db "-", 0
 
 section .text
 global _start
 
 _start:
-    mov qword [fd], STDIN_FILENO
-    mov qword [range_count], 0
-    mov qword [mode], 0
-    mov byte [delimiter], WHITESPACE_TAB
-    mov byte [suppress], 0
-    mov qword [line_len], 0
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    test    al, al
+    jz      .parsed
+    mov     rdi, [opt_arg]
+    cmp     al, 'b'
+    je      .bytes
+    cmp     al, 'c'
+    je      .bytes
+    cmp     al, 'f'
+    je      .list
+    cmp     al, 'd'
+    je      .delim
+    cmp     al, 'n'
+    je      .options
+    cmp     al, 's'
+    je      .only
+    cmp     al, 'z'
+    jne     .usage
+    mov     byte [lr_delim], 0
+    mov     byte [line_end], 0
+    jmp     .options
+.bytes:
+    mov     al, 'b'
+.list:
+    cmp     byte [kind], 0              ;only one of -b, -c and -f
+    jne     .usage
+    mov     [kind], al
+    mov     [list], rdi
+    jmp     .options
+.delim:
+    mov     al, [rdi]
+    mov     [delim], al
+    mov     byte [has_delim], 1
+    test    al, al
+    jz      .options
+    cmp     byte [rdi + 1], 0
+    je      .options
+    die     1, "the delimiter has to be a single byte"
+.only:
+    mov     byte [opt_s], 1
+    jmp     .options
 
-    pop r12                             ;argc
-    pop rax                             ;argv[0]
-    dec r12
-    jle usage
-
-parse_args:
-    test r12, r12
-    jz process
-
-    pop rdi
-    dec r12
-
-    cmp byte [rdi], '-'
-    jne open_input
-
-    mov al, [rdi + 1]
-    cmp al, 'b'
-    je range_option
-    cmp al, 'c'
-    je range_option
-    cmp al, 'f'
-    je field_option
-    cmp al, 'd'
-    je delim_option
-    cmp al, 's'
-    je suppress_option
-    cmp al, 'n'
-    je ignore_option
-    jmp usage
-
-range_option:
-    mov qword [mode], 1
-    cmp byte [rdi + 2], 0
-    jne inline_range
-    test r12, r12
-    jz usage
-    pop rdi
-    dec r12
-    jmp parse_range_arg
-
-field_option:
-    mov qword [mode], 2
-    cmp byte [rdi + 2], 0
-    jne inline_range
-    test r12, r12
-    jz usage
-    pop rdi
-    dec r12
-    jmp parse_range_arg
-
-inline_range:
-    lea rdi, [rdi + 2]
-
-parse_range_arg:
-    call parse_ranges
-    jmp parse_args
-
-delim_option:
-    cmp byte [rdi + 2], 0
-    jne inline_delim
-    test r12, r12
-    jz usage
-    pop rdi
-    dec r12
-    mov al, [rdi]
-    test al, al
-    jz usage
-    mov [delimiter], al
-    jmp parse_args
-
-inline_delim:
-    mov al, [rdi + 2]
-    mov [delimiter], al
-    jmp parse_args
-
-suppress_option:
-    mov byte [suppress], 1
-    jmp parse_args
-
-ignore_option:
-    jmp parse_args
-
-open_input:
-    mov rsi, rdi
-    mov rdi, STDIN_FILENO
-    call open_file
-    mov [fd], rax
-    jmp parse_args
-
-process:
-    cmp qword [range_count], 0
-    je usage
-    cmp qword [mode], 2
-    je process_fields
-
-    xor r12, r12                        ;1-based byte/character position in line
-read_loop:
-    mov rax, SYS_READ
-    mov rdi, [fd]
-    mov rsi, buffer
-    mov rdx, 1
-    syscall
-    cmp rax, 0
-    jle done
-
-    cmp byte [buffer], WHITESPACE_NL
-    je print_newline
-
-    inc r12
-    mov rdi, r12
-    call is_selected
-    test rax, rax
-    jz read_loop
-    call write_buffer
-    jmp read_loop
-
-print_newline:
-    call write_buffer
-    xor r12, r12
-    jmp read_loop
-
-process_fields:
-    cmp byte [delimiter], WHITESPACE_NL
-    je process_newline_fields
-    jmp field_read_loop
-
-process_newline_fields:
-    mov r12, 1                          ;current newline-delimited field number
-    xor r13, r13                        ;printed anything yet
-    mov rdi, r12
-    call is_selected
-    mov r14, rax                        ;current field selected?
-
-newline_field_loop:
-    mov rax, SYS_READ
-    mov rdi, [fd]
-    mov rsi, buffer
-    mov rdx, 1
-    syscall
-    cmp rax, 0
-    jle done
-
-    cmp byte [buffer], WHITESPACE_NL
-    je newline_field_delim
-
-    test r14, r14
-    jz newline_field_loop
-    call write_buffer
-    mov r13, 1
-    jmp newline_field_loop
-
-newline_field_delim:
-    test r14, r14
-    jz .select_next
-    mov byte [buffer], WHITESPACE_NL
-    call write_buffer
-.select_next:
-    inc r12
-    mov rdi, r12
-    call is_selected
-    mov r14, rax
-    jmp newline_field_loop
-
-field_read_loop:
-    mov rax, SYS_READ
-    mov rdi, [fd]
-    mov rsi, buffer
-    mov rdx, 1
-    syscall
-    cmp rax, 0
-    jl done
-    je fields_eof
-
-    cmp byte [buffer], WHITESPACE_NL
-    je fields_newline
-
-    mov rax, [line_len]
-    cmp rax, LINE_CAP
-    jae field_read_loop                 ;truncate overlong input lines safely
-    mov bl, [buffer]
-    mov [line_buffer + rax], bl
-    inc rax
-    mov [line_len], rax
-    jmp field_read_loop
-
-fields_newline:
-    mov rdi, 1                          ;append newline after this line
-    call process_field_line
-    mov qword [line_len], 0
-    jmp field_read_loop
-
-fields_eof:
-    cmp qword [line_len], 0
-    je done
-    xor rdi, rdi                        ;no synthetic newline at EOF
-    call process_field_line
-    mov qword [line_len], 0
-    jmp done
-
-done:
-    cmp qword [fd], STDIN_FILENO
-    je exit_success
-    mov rax, SYS_CLOSE
-    mov rdi, [fd]
-    syscall
-
-exit_success:
-    exit 0
-
-usage:
-    write STDERR_FILENO, usage_msg, usage_len
-    exit 1
-
-write_buffer:
-    mov rax, SYS_WRITE
-    mov rdi, STDOUT_FILENO
-    mov rsi, buffer
-    mov rdx, 1
-    syscall
-    ret
-
-write_one:
-    mov [buffer], al
-    call write_buffer
-    ret
-
-; rdi = 1 when a newline should be appended, 0 otherwise.
-process_field_line:
-    push rdi                            ;save newline flag
-
-    xor r12, r12                        ;scan index
-    mov r13, [line_len]
-    xor r14, r14                        ;line has delimiter
-.find_delim:
-    cmp r12, r13
-    jae .delim_scan_done
-    mov al, [line_buffer + r12]
-    cmp al, [delimiter]
-    je .found_delim
-    inc r12
-    jmp .find_delim
-.found_delim:
-    mov r14, 1
-.delim_scan_done:
-    test r14, r14
-    jnz .cut_fields
-
-    cmp byte [suppress], 0
-    jne .skip_line
-    mov rax, SYS_WRITE
-    mov rdi, STDOUT_FILENO
-    mov rsi, line_buffer
-    mov rdx, [line_len]
-    syscall
-    jmp .append_newline
-
-.skip_line:
-    pop rdi
-    ret
-
-.cut_fields:
-    xor r12, r12                        ;scan index
-    mov r13, [line_len]
-    mov r14, 1                          ;current field number
-    xor r15, r15                        ;printed anything yet
-    mov rdi, r14
-    call is_selected
-    mov r11, rax                        ;current field selected?
-
-.field_loop:
-    cmp r12, r13
-    jae .append_newline
-    mov al, [line_buffer + r12]
-    cmp al, [delimiter]
-    je .at_delim
-
-    test r11, r11
-    jz .next_char
-    call write_one
-    mov r15, 1
-.next_char:
-    inc r12
-    jmp .field_loop
-
-.at_delim:
-    inc r14
-    mov rdi, r14
-    call is_selected
-    mov r11, rax
-    test r15, r15
-    jz .skip_delim
-    test r11, r11
-    jz .skip_delim
-    mov al, [delimiter]
-    call write_one
-.skip_delim:
-    inc r12
-    jmp .field_loop
-
-.append_newline:
-    pop rdi
-    test rdi, rdi
-    jz .done
-    mov al, WHITESPACE_NL
-    call write_one
-.done:
-    ret
-
-; rdi = 1-based position. returns rax=1 when any range contains it.
-is_selected:
-    xor rcx, rcx
-    mov r8, [range_count]
-.check_loop:
-    cmp rcx, r8
-    jae .no
-    mov rax, [ranges_start + rcx * 8]
-    cmp rdi, rax
-    jb .next
-    mov rax, [ranges_end + rcx * 8]
-    cmp rdi, rax
-    jbe .yes
+.parsed:
+    cmp     byte [kind], 0
+    je      .usage
+    cmp     byte [kind], 'f'
+    je      .ranges
+    mov     al, [opt_s]
+    or      al, [has_delim]
+    jnz     .usage
+.ranges:
+    call    parse_list
+    jc      .badlist
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
+.file:
+    mov     r12, rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
+    mov     [reader + LR_FD], rax
+    mov     qword [reader + LR_POS], 0
+    mov     qword [reader + LR_END], 0
+    mov     qword [reader + LR_EOF], 0
+    mov     qword [reader + LR_ERR], 0
+.line:
+    mov     rdi, reader
+    call    lr_next
+    jc      .eof
+    cmp     byte [kind], 'f'
+    je      .fields
+    call    cut_bytes
+    jmp     .line
+.fields:
+    call    cut_fields
+    jmp     .line
+.eof:
+    mov     rdi, [reader + LR_FD]
+    call    close_in
+    mov     rax, [reader + LR_ERR]
+    test    rax, rax
+    jns     .next
+    mov     rdi, r12
+    call    warn_errno
+.failed:
+    mov     byte [status], 1
 .next:
-    inc rcx
-    jmp .check_loop
-.yes:
-    mov rax, 1
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.badlist:
+    die     1, "invalid list of positions"
+.usage:
+    usage   1, "cut {-b LIST | -c LIST | -f LIST [-d DELIM] [-s]} [-nz] [FILE...]"
+
+; parse_list: read [list] into [ranges]. CF set when it is malformed.
+parse_list:
+    push    rbx
+    mov     rbx, [list]
+    mov     rdi, rbx                    ;a range takes at least two characters
+    or      rcx, -1                     ;with its comma
+    xor     eax, eax
+    repne   scasb
+    not     rcx
+    lea     rdi, [rcx*8 + 16]
+    call    xalloc
+    mov     [ranges], rax
+    mov     r9, rax                     ;end
+.range:
+    mov     r10d, 1                     ;first
+    or      r11, -1                     ;last
+    shr     r11, 1
+    cmp     byte [rbx], '-'
+    je      .last
+    call    .number
+    jc      .bad
+    mov     r10, rax
+    cmp     byte [rbx], '-'
+    je      .last
+    mov     r11, rax
+    jmp     .add
+.last:
+    inc     rbx
+    movzx   eax, byte [rbx]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .open
+    call    .number
+    jc      .bad
+    mov     r11, rax
+    cmp     r11, r10
+    jb      .bad
+    jmp     .add
+.open:
+    lea     rax, [rbx - 1]              ;"N-", but not "-" alone
+    cmp     rax, [list]
+    je      .bad
+    movzx   eax, byte [rbx - 2]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .bad
+.add:
+    mov     rdi, r9                     ;insert it by its first position
+.shift:
+    cmp     rdi, [ranges]
+    je      .store
+    cmp     [rdi - 16], r10
+    jbe     .store
+    mov     rax, [rdi - 16]
+    mov     [rdi], rax
+    mov     rax, [rdi - 8]
+    mov     [rdi + 8], rax
+    sub     rdi, 16
+    jmp     .shift
+.store:
+    mov     [rdi], r10
+    mov     [rdi + 8], r11
+    add     r9, 16
+    mov     al, [rbx]
+    inc     rbx
+    cmp     al, ','
+    je      .range
+    cmp     al, ' '
+    je      .range
+    cmp     al, 9
+    je      .range
+    test    al, al
+    jnz     .bad
+
+    mov     rsi, [ranges]               ;merge those that meet
+    mov     rdi, rsi
+.merge:
+    add     rsi, 16
+    cmp     rsi, r9
+    jae     .merged
+    mov     rax, [rsi]
+    mov     rdx, [rsi + 8]
+    dec     rax
+    cmp     rax, [rdi + 8]
+    ja      .apart
+    cmp     rdx, [rdi + 8]
+    jbe     .merge
+    mov     [rdi + 8], rdx
+    jmp     .merge
+.apart:
+    inc     rax
+    add     rdi, 16
+    mov     [rdi], rax
+    mov     [rdi + 8], rdx
+    jmp     .merge
+.merged:
+    add     rdi, 16
+    mov     [range_end], rdi
+    pop     rbx
+    clc
     ret
-.no:
-    xor rax, rax
+.bad:
+    pop     rbx
+    stc
+    ret
+.number:                                ;at rbx -> rax, at least 1
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .end
+    imul    rax, 10
+    jo      .invalid
+    add     rax, rcx
+    js      .invalid
+    inc     rbx
+    jmp     .digit
+.end:
+    cmp     rax, 1                      ;CF set for 0 or nothing
+    ret
+.invalid:
+    stc
     ret
 
-; rdi = comma-separated list of N, N-M, N-, or -M ranges.
-parse_ranges:
-    mov rsi, rdi
-.next_range:
-    mov rax, [range_count]
-    cmp rax, MAX_RANGES
-    jae usage
-
-    xor r8, r8                          ;start
-    xor r9, r9                          ;end
-
-    cmp byte [rsi], '-'
-    je .leading_dash
-
-    call parse_number                   ;rax=number, rsi=next char
-    test rax, rax
-    jz usage
-    mov r8, rax
-    mov r9, rax
-
-    cmp byte [rsi], '-'
-    jne .finish_range
-    inc rsi
-    cmp byte [rsi], 0
-    je .open_ended
-    cmp byte [rsi], ','
-    je .open_ended
-
-    call parse_number
-    test rax, rax
-    jz usage
-    mov r9, rax
-    jmp .validate
-
-.leading_dash:
-    mov r8, 1
-    inc rsi
-    call parse_number
-    test rax, rax
-    jz usage
-    mov r9, rax
-    jmp .validate
-
-.open_ended:
-    mov r9, OPEN_END
-
-.validate:
-    cmp r9, r8
-    jb usage
-
-.finish_range:
-    mov rcx, [range_count]
-    mov [ranges_start + rcx * 8], r8
-    mov [ranges_end + rcx * 8], r9
-    inc rcx
-    mov [range_count], rcx
-
-    cmp byte [rsi], ','
-    jne .done
-    inc rsi
-    cmp byte [rsi], 0
-    je usage
-    jmp .next_range
-.done:
-    cmp byte [rsi], 0
-    jne usage
+; cut_bytes: print the parts of the line rsi, rdx
+cut_bytes:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     rbx, [ranges]
+.range:
+    mov     rax, [rbx]
+    cmp     rax, r13
+    ja      .end
+    mov     rdx, [rbx + 8]
+    cmp     rdx, r13
+    cmova   rdx, r13
+    sub     rdx, rax
+    inc     rdx
+    lea     rsi, [r12 + rax - 1]
+    call    out_buf
+    add     rbx, 16
+    cmp     rbx, [range_end]
+    jb      .range
+.end:
+    mov     al, [line_end]
+    call    out_byte
+    pop     r13
+    pop     r12
+    pop     rbx
     ret
 
-; rsi points at decimal digits. returns rax=number and advances rsi.
-parse_number:
-    xor rax, rax
-    xor rcx, rcx
-.loop:
-    movzx rdx, byte [rsi]
-    cmp rdx, '0'
-    jb .done
-    cmp rdx, '9'
-    ja .done
-    imul rax, 10
-    sub rdx, '0'
-    add rax, rdx
-    inc rsi
-    inc rcx
-    jmp .loop
-.done:
-    test rcx, rcx
-    jnz .have_digits
-    xor rax, rax
-.have_digits:
+; cut_fields: the same for fields. Within, r12 = position, r13 = end,
+; r14 = field number, r15 = 1 once something is printed
+cut_fields:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rsi
+    lea     r13, [rsi + rdx]
+    mov     rdi, rsi
+    mov     rcx, rdx
+    mov     al, [delim]
+    test    rcx, rcx
+    jz      .whole
+    repne   scasb
+    jne     .whole
+    mov     rbx, [ranges]
+    mov     r14d, 1
+    xor     r15d, r15d
+.field:
+    mov     rdi, r12
+    mov     rcx, r13
+    sub     rcx, r12
+    lea     rdx, [rdi + rcx + 1]        ;as if one more delimiter followed
+    jz      .found
+    mov     al, [delim]
+    repne   scasb
+    jne     .found
+    mov     rdx, rdi
+.found:                                 ;rdx = start of the next field
+    cmp     r14, [rbx]
+    jb      .next
+    push    rdx
+    test    r15d, r15d
+    jz      .first
+    mov     al, [delim]
+    call    out_byte
+.first:
+    mov     r15d, 1
+    mov     rdx, [rsp]
+    mov     rsi, r12
+    sub     rdx, rsi
+    dec     rdx
+    call    out_buf
+    pop     rdx
+    cmp     r14, [rbx + 8]
+    jb      .next
+    add     rbx, 16
+    cmp     rbx, [range_end]
+    jae     .end
+.next:
+    inc     r14
+    mov     r12, rdx
+    cmp     r12, r13
+    jbe     .field
+.end:
+    mov     al, [line_end]
+    call    out_byte
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
     ret
+.whole:
+    cmp     byte [opt_s], 0
+    jne     .out
+    mov     rsi, r12
+    mov     rdx, r13
+    sub     rdx, r12
+    call    out_buf
+    jmp     .end
