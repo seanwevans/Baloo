@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
-"""Update README.md progress and catalog from Baloo.json."""
+"""Update README.md progress and catalog from Baloo.json.
+
+An entry can have a "missing" text, which says what the program lacks. It is
+then shown as partial, and listed after the catalog.
+"""
 import json
 import re
 from pathlib import Path
+
+
+def status_of(entry: dict[str, object]) -> str:
+    if not entry["isDone"]:
+        return "⛔️ Pending"
+    return "🟡 Partial" if entry.get("missing") else "✅ Done"
 
 
 def catalog_entry_line(entry: dict[str, object], src_dir: Path) -> str:
     name = str(entry["name"])
     asm_path = src_dir / f"{name}.asm"
     emoji = str(entry["glyph"])
-    status = "✅ Done" if entry["isDone"] else "⛔️ Pending"
+    status = status_of(entry)
     description = str(entry["description"])
 
     if asm_path.exists():
@@ -30,21 +40,23 @@ def main() -> None:
 
     data = json.loads(json_path.read_text())
     total = len(data)
-    done = sum(1 for entry in data if entry.get("isDone"))
+    done = sum(1 for entry in data if entry.get("isDone") and not entry.get("missing"))
+    partial = sum(1 for entry in data if entry.get("isDone") and entry.get("missing"))
 
     progress_badge = (
-        f"![Progress](https://img.shields.io/badge/progress-{done}%2F{total}%20done-brightgreen)"
+        "![Progress](https://img.shields.io/badge/progress-"
+        f"{done}%20done%2C%20{partial}%20partial%20of%20{total}-brightgreen)"
     )
 
     lines = readme_path.read_text().splitlines()
 
     # Update progress badge line
     for idx, line in enumerate(lines):
-        m = re.match(r"^!\[Progress\]\([^)]+\)(.*)$", line)
-        if m:
-            suffix = m.group(1).lstrip()
-            lines[idx] = f"{progress_badge}{(' ' + suffix) if suffix else ''}"
+        if "![Progress](" in line:
+            lines[idx] = re.sub(r"!\[Progress\]\([^)]*\)", lambda _: progress_badge, line)
             break
+    else:
+        raise RuntimeError("Failed to locate progress badge in README")
 
     # Locate catalog section
     start = end = None
@@ -63,6 +75,14 @@ def main() -> None:
         "| Emoji | Name | Description | Status | Source |",
         "| :---: | --- | --- | :---: | --- |",
         *[catalog_entry_line(entry, src_dir) for entry in data],
+        "",
+        "### What is missing",
+        "",
+        "These programs are partial: something is missing that POSIX asks for or, for",
+        "programs that are not in POSIX, that GNU has. The others can still lack less common",
+        "options. The comment at the top of each source file says what is there.",
+        "",
+        *[f"- `{entry['name']}`: {entry['missing']}" for entry in data if entry.get("missing")],
         "",
     ]
 
