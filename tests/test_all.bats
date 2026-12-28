@@ -993,10 +993,12 @@ PO
   assert_output "salut"
 }
 
-@test "hash — prints a hex digest" {
-  run bash -c "printf '' | '$BIN/hash'"
+@test "hash — remembers where a program is" {
+  run env HOME="$TMP" "$BIN/hash" sh
   assert_success
-  [[ "$output" =~ ^[0-9a-f]+$ ]]
+  run env HOME="$TMP" "$BIN/hash"
+  assert_success
+  assert_output "$(type -P sh)"
 }
 
 @test "iconv — converts encodings" {
