@@ -1286,10 +1286,6 @@ sys.exit(r.returncode)
   assert_line --index 0 "begin 644 out.dat"
 }
 
-@test "wait — awaits process completion" {
-  skip "no child to await in this harness; exit status is environment-specific"
-}
-
 @test "write — writes to another terminal" {
   skip "needs a logged-in target tty; exits non-zero in CI"
 }

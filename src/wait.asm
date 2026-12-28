@@ -1,77 +1,74 @@
-; src/wait.asm
+; src/wait.asm -- wait(1): await process completion.
+; Usage: wait [PID...]
+;
+; Only a child can be waited for. With no operand every child is; with some,
+; the exit status is the last one's (128 + N when signal N ended it), or 127
+; when that is not a child of this process.
 
     %include "include/sysdefs.inc"
 
-    %define SYS_WAIT4 61
+    %define PROG "wait"
+
+    %include "include/util.inc"
 
 section .bss
-    status  resd 1
-
-section .data
-    usage_msg db "Usage: wait [pid]", 10
-    usage_len equ $ - usage_msg
+    status      resd 1
 
 section .text
 global _start
 
 _start:
-    pop rcx                             ;argc
-    mov rbp, rsp
-    cmp rcx, 1
-    je .no_args
-    cmp rcx, 2
-    je .one_arg
-    jmp .usage
+    args_init
+    call    next_arg
+    test    rax, rax
+    jnz     .operand
+.all:
+    mov     rdi, -1
+    call    wait_pid
+    cmp     rax, -EINTR
+    je      .all
+    test    rax, rax
+    jns     .all
+    finish  0
+.operand:
+    mov     r12, rax
+    mov     rdi, rax
+    call    parse_uint
+    jc      .bad
+    test    rax, rax
+    jz      .bad
+    mov     ebx, eax
+.again:
+    mov     edi, ebx
+    call    wait_pid
+    cmp     rax, -EINTR
+    je      .again
+    test    rax, rax
+    js      .notchild
+    mov     r13d, [status]
+    mov     eax, r13d
+    shr     r13d, 8
+    and     r13d, 0xff
+    and     eax, 0x7f
+    jz      .next
+    lea     r13d, [rax + 128]
+    jmp     .next
+.notchild:
+    mov     rdi, r12
+    call    warn_errno
+    mov     r13d, 127
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .operand
+    finish  r13
+.bad:
+    usage   2, "wait [PID...]"
 
-.no_args:
-    mov rdi, -1                         ;wait for any child
-    jmp .do_wait
-
-.one_arg:
-    mov rdi, [rbp]                      ;skip prog name already at rbp?
-; Actually rbp currently points to argv[0]; so [rbp] -> argv0, we want argv1
-; Wait: after pop rcx, rbp points to argv0. So we need [rbp+8]
-    mov rdi, [rbp+8]
-    call str_to_int                     ;pid in rax
-    mov rdi, rax
-    jmp .do_wait
-
-.usage:
-    write STDERR_FILENO, usage_msg, usage_len
-    exit 1
-
-.do_wait:
-    mov rax, SYS_WAIT4
-    mov rsi, status
-    xor rdx, rdx                        ;options = 0
-    xor r10, r10                        ;rusage = NULL
+wait_pid:
+    mov     eax, SYS_WAIT4
+    mov     rsi, status
+    xor     edx, edx
+    xor     r10d, r10d
     syscall
-    test rax, rax
-    js .error
-    mov eax, [status]
-    shr eax, 8
-    and eax, 0xff
-    movzx rax, al
-    exit rax
-
-.error:
-    neg rax
-    exit rax
-
-; Convert string in RDI to integer in RAX (decimal, positive only)
-str_to_int:
-    xor rax, rax
-    xor rcx, rcx
-.str_loop:
-    movzx rcx, byte [rdi]
-    test rcx, rcx
-    jz .done
-    sub rcx, '0'
-    cmp rcx, 9
-    ja .done
-    imul rax, rax, 10
-    add rax, rcx
-    inc rdi
-    jmp .str_loop
-.done:
     ret
