@@ -6,6 +6,8 @@
 ;   tput cols     number of columns
 ;   tput lines    number of rows
 ;
+; With -T TYPE that is used instead of $TERM, and COLUMNS and LINES are not.
+;
 ; The value is resolved the way ncurses does, in this precedence order
 ; (after validating $TERM):
 ;   1. the COLUMNS / LINES environment variable, when set to a positive
@@ -34,6 +36,7 @@ section .bss
     term_ptr    resq 1                  ;value of $TERM
     envp_ptr    resq 1                  ;environment pointer
     ti_cols     resq 1                  ;terminfo columns, or -1 when absent
+    opt_T       resb 1                  ;1 when the type comes from -T
     ti_lines    resq 1                  ;terminfo lines, or -1 when absent
 
 section .data
@@ -46,7 +49,7 @@ section .data
     dir_etc         db "/etc/terminfo", 0
     dir_usr         db "/usr/share/terminfo", 0
     dir_lib         db "/lib/terminfo", 0
-    usage_msg       db "Usage: tput [options] [command]", 10
+    usage_msg       db "Usage: tput [-T TYPE] cols | lines", 10
     usage_len       equ $ - usage_msg
     noterm_msg      db "tput: No value for $TERM and no -T specified", 10
     noterm_len      equ $ - noterm_msg
@@ -68,11 +71,39 @@ _start:
     lea     r13, [r12 + rbx*8 + 8]      ;envp pointer
     mov     [envp_ptr], r13
 
-    cmp     rbx, 2
-    jl      no_args                     ;tput with no capability
-
-    mov     rax, [r12 + 8]
-    mov     [cap_ptr], rax              ;argv[1] is the capability name
+    add     r12, 8
+.argument:
+    mov     rax, [r12]
+    test    rax, rax
+    jz      no_args                     ;tput with no capability
+    add     r12, 8
+    mov     [cap_ptr], rax
+    cmp     byte [rax], '-'
+    jne     .capability
+    cmp     word [rax + 1], '-'         ;and the end: "--"
+    jne     .option
+    mov     rax, [r12]
+    test    rax, rax
+    jz      no_args
+    mov     [cap_ptr], rax
+    jmp     .capability
+.option:
+    cmp     byte [rax + 1], 'T'
+    jne     no_args
+    add     rax, 2
+    cmp     byte [rax], 0
+    jne     .type
+    mov     rax, [r12]
+    test    rax, rax
+    jz      no_args
+    add     r12, 8
+.type:
+    mov     [term_ptr], rax
+    mov     byte [opt_T], 1
+    jmp     .argument
+.capability:
+    cmp     byte [opt_T], 0
+    jne     .known
 
 ; validate $TERM before anything else, matching setupterm
     mov     rdi, term_prefix
@@ -81,6 +112,7 @@ _start:
     test    rax, rax
     jz      no_term
     mov     [term_ptr], rax
+.known:
 
     call    open_terminfo               ;exits via unknown_terminal on failure
     call    parse_terminfo              ;fills ti_cols and ti_lines
@@ -101,6 +133,8 @@ _start:
 
 ;------------------------------------------------------------------
 do_cols:
+    cmp     byte [opt_T], 0             ;but not for some other terminal
+    jne     .ioctl
     mov     rdi, columns_prefix         ;COLUMNS overrides everything
     mov     rsi, [envp_ptr]
     call    __find_env
@@ -126,6 +160,8 @@ do_cols:
 
 ;------------------------------------------------------------------
 do_lines:
+    cmp     byte [opt_T], 0             ;but not for some other terminal
+    jne     .ioctl
     mov     rdi, lines_prefix           ;LINES overrides everything
     mov     rsi, [envp_ptr]
     call    __find_env
@@ -221,6 +257,28 @@ open_terminfo:
 ;   rsi = directory string. Returns rax = fd or negative errno.
 ;------------------------------------------------------------------
 build_open:
+    mov     r8, [term_ptr]              ;a plain name that fits, as should
+    xor     ecx, ecx                    ;the directory
+.check:
+    mov     al, [r8 + rcx]
+    test    al, al
+    jz      .checked
+    cmp     al, '/'
+    je      .bad
+    inc     ecx
+    cmp     ecx, 1024
+    jb      .check
+    jmp     .bad
+.checked:
+    test    ecx, ecx
+    jz      .bad
+    xor     ecx, ecx
+.directory:
+    inc     ecx
+    cmp     ecx, 3000
+    ja      .bad
+    cmp     byte [rsi + rcx - 1], 0
+    jne     .directory
     mov     rdi, pathbuf
     call    appendz                     ;directory
     mov     byte [rdi], '/'
@@ -240,6 +298,9 @@ build_open:
     mov     rsi, O_RDONLY
     xor     rdx, rdx
     syscall
+    ret
+.bad:
+    mov     rax, -ENOENT
     ret
 
 ;------------------------------------------------------------------
@@ -278,6 +339,8 @@ parse_terminfo:
     jz      .a16
     inc     r9                          ;align to an even offset
 .a16:
+    cmp     r9, 8192 - 12               ;beyond what was read
+    ja      unknown_terminal
     cmp     r8, 1
     jb      .no_cols16
     movzx   rax, word [ti_buf + r9]
@@ -308,6 +371,8 @@ parse_terminfo:
     jz      .a32
     inc     r9
 .a32:
+    cmp     r9, 8192 - 12
+    ja      unknown_terminal
     cmp     r8, 1
     jb      .no_cols32
     mov     eax, dword [ti_buf + r9]
