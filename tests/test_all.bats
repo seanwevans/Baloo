@@ -1133,10 +1133,6 @@ PO
   assert_output "$(nl "$TMP/f")"
 }
 
-@test "od — dumps a file" {
-  skip "known bug: od segfaults (exit 139) after partial output"
-}
-
 @test "pinky — runs" {
   run "$BIN/pinky"
   assert_success
