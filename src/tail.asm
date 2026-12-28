@@ -15,7 +15,12 @@
 ; polls every -s seconds (50ms by default) comparing the size and inode.
 
     %include "include/sysdefs.inc"
-    %include "include/slurp.inc"
+
+    %define PROG "tail"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/size.inc"
 
     %define SYS_FSTAT 5
     %define SYS_NANOSLEEP 35
@@ -31,15 +36,13 @@
     %define IN_MOVE_SELF 0x00000800
 
     %define BUFCAP 65536                ;chunk size when following
-    %define MAXFILES 64
+    %define MAXFILES (1 << 20)          ;the kernel does not pass this many
     %define EVBUFCAP 4096
-    %define NAMECAP 4096
     %define DEFAULT_NS 50000000
 
 section .bss
     buf         resb BUFCAP
     evbuf       resb EVBUFCAP
-    namebuf     resb NAMECAP
     statbuf     resb 160
     fnames      resq MAXFILES
     fds         resq MAXFILES
@@ -63,14 +66,11 @@ section .bss
     anyout      resb 1
     status      resb 1
 
-section .data
-    hdr_open    db "==> "
-    hdr_close   db " <==", 10
+section .rodata
+    optstring   db "Fc:fn:qs:v", 0
+    hdr_open    db "==> ", 0
+    hdr_close   db " <==", 10, 0
     stdin_name  db "standard input", 0
-    err_pre     db "tail: cannot open '"
-    err_pre_len equ $ - err_pre
-    err_post    db "'", 10
-    err_post_len equ $ - err_post
 
 section .text
 global _start
@@ -83,42 +83,20 @@ _start:
     mov     qword [ts], 0
     mov     qword [ts + 8], DEFAULT_NS
 
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
+    args_init
 
 parse:
-    cmp     r12, 0
-    jle     run
-    mov     rdi, [r13]
-    test    rdi, rdi
-    jz      run
-    cmp     byte [rdi], '-'
-    jne     .file
-    cmp     byte [rdi + 1], 0
-    je      .file                       ;lone "-" -> stdin
-    movzx   eax, byte [rdi + 1]
-    cmp     al, '0'
-    jb      .opts
-    cmp     al, '9'
-    ja      .opts
-;"-N" shorthand: last N lines
-    mov     byte [mode], 'l'
-    mov     byte [fromstart], 0
-    lea     rdi, [rdi + 1]
-    call    atou
-    mov     [kcount], rax
-    jmp     .nextarg
-.opts:
-    lea     rsi, [rdi + 1]
-.oc:
-    movzx   eax, byte [rsi]
+    call    obsolete                    ;"-5" means "-n 5"
+    jc      parse
+    mov     rdi, optstring
+    call    getopt_any
+    mov     rdi, [opt_arg]
     test    al, al
-    jz      .nextarg
+    jz      .files
     cmp     al, 'n'
-    je      .nc
+    je      .count
     cmp     al, 'c'
-    je      .nc
+    je      .count
     cmp     al, 's'
     je      .sleepopt
     cmp     al, 'f'
@@ -128,81 +106,88 @@ parse:
     cmp     al, 'q'
     je      .quietopt
     cmp     al, 'v'
-    je      .verboseopt
-    inc     rsi                         ;ignore anything else
-    jmp     .oc
-.followopt:
-    mov     byte [follow], 1
-    inc     rsi
-    jmp     .oc
-.retryopt:
-    mov     byte [follow], 2
-    inc     rsi
-    jmp     .oc
+    jne     .usage
+    mov     byte [hdrmode], 1
+    jmp     parse
 .quietopt:
     mov     byte [hdrmode], 2
-    inc     rsi
-    jmp     .oc
-.verboseopt:
-    mov     byte [hdrmode], 1
-    inc     rsi
-    jmp     .oc
+    jmp     parse
+.followopt:
+    mov     byte [follow], 1
+    jmp     parse
+.retryopt:
+    mov     byte [follow], 2
+    jmp     parse
 .sleepopt:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .havesleep
-    add     r13, 8                      ;value in the next argv
-    dec     r12
-    mov     rsi, [r13]
-    test    rsi, rsi
-    jz      .nextarg
-.havesleep:
-    mov     rdi, rsi
     call    parse_interval
-    jmp     .nextarg
-.nc:
-    cmp     al, 'c'
-    jne     .isline
-    mov     byte [mode], 'c'
-    jmp     .value
-.isline:
+    jc      .badnumber
+    jmp     parse
+.count:
     mov     byte [mode], 'l'
-.value:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .haveval
-    add     r13, 8                      ;value in the next argv
-    dec     r12
-    mov     rsi, [r13]
-    test    rsi, rsi
-    jz      .nextarg
-.haveval:
-    mov     byte [fromstart], 0
-    cmp     byte [rsi], '+'
-    jne     .notplus
-    mov     byte [fromstart], 1
-    inc     rsi
-    jmp     .doatou
-.notplus:
-    cmp     byte [rsi], '-'
-    jne     .doatou
-    inc     rsi
-.doatou:
-    mov     rdi, rsi
-    call    atou
-    mov     [kcount], rax
-    jmp     .nextarg
-.file:
+    cmp     al, 'n'
+    je      .number
+    mov     byte [mode], 'c'
+.number:
+    call    parse_count
+    jnc     parse
+.badnumber:
+    die     1, "invalid number"
+.usage:
+    usage   1, "tail [-fFqv] [-n [+]LINES | -c [+]BYTES] [-s SECONDS] [FILE...]"
+
+.files:
+    call    next_arg
+    test    rax, rax
+    jz      run
     mov     rcx, [nfiles]
     cmp     rcx, MAXFILES
-    jae     .nextarg
-    mov     [fnames + rcx * 8], rdi
-    inc     rcx
-    mov     [nfiles], rcx
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
+    jae     .many
+    mov     [fnames + rcx * 8], rax
+    inc     qword [nfiles]
+    jmp     .files
+.many:
+    die     1, "too many files"
+
+; parse_count: rdi = "[+-]NUMBER[SUFFIX]"; CF set when it is not that
+parse_count:
+    mov     byte [fromstart], 0
+    cmp     byte [rdi], '-'
+    je      .sign
+    cmp     byte [rdi], '+'
+    jne     .number
+    mov     byte [fromstart], 1
+.sign:
+    inc     rdi
+.number:
+    call    parse_size
+    mov     [kcount], rax
+    ret
+
+; obsolete: take "-NUMBER" at the current argument as a count of lines; CF set
+; when it was there
+obsolete:
+    cmp     qword [opt_pos], 0
+    jne     .no
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .no
+    mov     rax, [opt_argv]
+    mov     rdi, [rax + rcx*8]
+    cmp     byte [rdi], '-'
+    jne     .no
+    movzx   eax, byte [rdi + 1]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .no
+    mov     byte [mode], 'l'
+    call    parse_count
+    jc      parse.badnumber
+    inc     qword [opt_idx]
+    stc
+    ret
+.no:
+    clc
+    ret
 
 run:
     cmp     qword [nfiles], 0
@@ -249,6 +234,10 @@ run:
     mov     qword [fds + rbx * 8], STDIN_FILENO
 .opened:
     call    dump_initial
+    cmp     byte [follow], 0
+    jne     .inext
+    mov     rdi, [fds + rbx * 8]
+    call    close_in
     jmp     .inext
 .openfail:
     mov     byte [status], 1
@@ -271,6 +260,12 @@ dump_initial:
     mov     [inlen], rdx
     call    compute_slice               ;-> r14 = slice start
     call    print_header
+    mov     rax, [slurp_err]
+    test    rax, rax
+    jz      .read
+    mov     byte [status], 1
+    call    warn_open
+.read:
     mov     rdx, [inlen]
     sub     rdx, r14
     jle     .noout
@@ -297,8 +292,11 @@ compute_slice:
 
 ; last K lines
 lines_from_end:
-    mov     r14, 0                      ;default: the whole buffer
     mov     rcx, [inlen]
+    mov     r14, rcx
+    cmp     qword [kcount], 0
+    je      .out
+    mov     r14, 0                      ;default: the whole buffer
     test    rcx, rcx
     jz      .out
     mov     rsi, rcx
@@ -579,89 +577,51 @@ print_header:
     mov     [lastidx], rbx
     cmp     byte [showhdr], 0
     je      .out
-    mov     rdi, namebuf
     cmp     byte [anyout], 0
     je      .banner
-    mov     byte [rdi], WHITESPACE_NL
-    inc     rdi
+    mov     al, WHITESPACE_NL
+    call    out_byte
 .banner:
+    mov     byte [anyout], 1
     mov     rsi, hdr_open
-    mov     rcx, 4
-    rep     movsb
-    mov     rsi, [fnames + rbx * 8]
-    test    rsi, rsi
-    jnz     .name
-    mov     rsi, stdin_name
-.name:
-    mov     al, [rsi]
-    test    al, al
-    jz      .close
-    mov     [rdi], al
-    inc     rdi
-    inc     rsi
-    jmp     .name
-.close:
+    call    out_str
+    call    file_name
+    mov     rsi, rdi
+    call    out_str
     mov     rsi, hdr_close
-    mov     rcx, 5
-    rep     movsb
-    mov     rsi, namebuf
-    mov     rdx, rdi
-    sub     rdx, rsi
-    call    out
+    call    out_str
+    call    out_flush
 .out:
     pop     rbx
     ret
 
-; warn_open: report an operand that could not be opened, on stderr.
-warn_open:
-    push    rbx
-    mov     rdi, namebuf
-    mov     rsi, err_pre
-    mov     rcx, err_pre_len
-    rep     movsb
-    mov     rsi, [fnames + rbx * 8]
-    test    rsi, rsi
-    jnz     .name
-    mov     rsi, stdin_name
-.name:
-    mov     al, [rsi]
-    test    al, al
-    jz      .close
-    mov     [rdi], al
-    inc     rdi
-    inc     rsi
-    jmp     .name
-.close:
-    mov     rsi, err_post
-    mov     rcx, err_post_len
-    rep     movsb
-    mov     rdx, rdi
-    mov     rsi, namebuf
-    sub     rdx, rsi
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    syscall
-    pop     rbx
+; file_name: rdi = what to call operand rbx
+file_name:
+    mov     rdi, [fnames + rbx * 8]
+    test    rdi, rdi
+    jnz     .out
+    mov     rdi, stdin_name
+.out:
     ret
 
-; out: write rdx bytes at rsi to stdout, resuming after short writes.
+; warn_open: report why (rax) an operand could not be opened or read.
+warn_open:
+    call    file_name
+    jmp     warn_errno
+
+; out: write rdx bytes at rsi to stdout.
 out:
     test    rdx, rdx
     jle     .out
     mov     byte [anyout], 1
-.write:
-    mov     rax, SYS_WRITE
     mov     rdi, STDOUT_FILENO
-    syscall
-    test    rax, rax
-    jle     .out
-    add     rsi, rax
-    sub     rdx, rax
-    jnz     .write
+    call    write_all
+    jc      out_failed
 .out:
     ret
 
-; parse_interval: rdi -> "SEC[.FRACTION]", stored in ts as a timespec.
+; parse_interval: rdi -> "SEC[.FRACTION]", stored in ts as a timespec. CF set
+; when it is something else.
 parse_interval:
     xor     rax, rax
 .whole:
@@ -700,27 +660,18 @@ parse_interval:
     inc     r8
     jmp     .scale
 .store:
+    cmp     byte [rdi], 0
+    jne     .bad
     mov     [ts + 8], rax
     mov     rcx, [ts]
     or      rcx, rax
     jnz     .out
     mov     qword [ts + 8], DEFAULT_NS  ;a zero interval would just spin
 .out:
+    clc
     ret
-
-; atou: rdi -> unsigned decimal in rax.
-atou:
-    xor     rax, rax
-.l:
-    movzx   rcx, byte [rdi]
-    sub     cl, '0'
-    cmp     cl, 9
-    ja      .done
-    imul    rax, rax, 10
-    add     rax, rcx
-    inc     rdi
-    jmp     .l
-.done:
+.bad:
+    stc
     ret
 
 done:
