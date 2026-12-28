@@ -22,6 +22,7 @@
 ; daylight saving change are each shown correctly.
 
     %include "include/sysdefs.inc"
+    %include "include/timezone.inc"
 
     %define SYS_LSTAT 6
     %define SYS_FSTATAT 262
@@ -37,7 +38,6 @@
     %define OUTHIGH (OUTCAP - 4096)
     %define PATHCAP 4096
     %define PWCAP 65536
-    %define TZCAP 65536
     %define MAXOPERANDS 4096
     %define MAXCOLS 1024
 
@@ -126,7 +126,6 @@ section .bss
     modebuf     resb 16
     pwbuf       resb PWCAP
     grbuf       resb PWCAP
-    tzbuf       resb TZCAP
     stbuf       resb 160
     tsbuf       resq 2
     operands    resq MAXOPERANDS
@@ -138,15 +137,6 @@ section .bss
     nents       resq 1
     screen_w    resq 1
     now         resq 1
-    tz_offset   resq 1
-    tz_len      resq 1
-    tz_v2off    resq 1
-    tz_timecnt  resq 1
-    tz_typecnt  resq 1
-    tz_transoff resq 1
-    tz_idxoff   resq 1
-    tz_ttoff    resq 1
-    tz_wide     resq 1
     pwlen       resq 1
     grlen       resq 1
     envp        resq 1
@@ -158,14 +148,6 @@ section .bss
     ncols       resq 1
     datelen     resq 1
     sizelen     resq 1
-    tz_len_of_block resq 1
-    cv_year     resq 1
-    cv_mon      resq 1
-    cv_day      resq 1
-    cv_hour     resq 1
-    cv_min      resq 1
-    cv_sec      resq 1
-    tzpath      resb PATHCAP
     idbuf       resb 32
     ubuf        resb 256
     gbuf        resb 256
@@ -230,12 +212,8 @@ section .data
     l_color     db "--color", 0
 
     dot_name    db ".", 0
-    zoneinfo    db "/usr/share/zoneinfo/", 0
-    localtime_p db "/etc/localtime", 0
-    tz_env      db "TZ", 0
     passwd_path db "/etc/passwd", 0
     group_path  db "/etc/group", 0
-    tzif_magic  db "TZif"
 
     months      db "JanFebMarAprMayJunJulAugSepOctNovDec"
     size_units  db "KMGTPE"
@@ -2708,428 +2686,18 @@ put_offset:
     div     rcx
     jmp     put_2zero
 
-; ---------------------------------------------------------------------------
-; civil_from_epoch: split the local wall clock in rdi into cv_year, cv_mon,
-; cv_day, cv_hour, cv_min and cv_sec.
-; ---------------------------------------------------------------------------
-civil_from_epoch:
-    push    rbx
-    mov     rax, rdi
-    mov     rcx, 86400
-    cqo
-    idiv    rcx
-    mov     rbx, rax                    ;days
-    test    rdx, rdx
-    jns     .time
-    dec     rbx                         ;floor, not truncate
-    add     rdx, rcx
-.time:
-    mov     rax, rdx
-    xor     rdx, rdx
-    mov     rcx, 60
-    div     rcx
-    mov     [cv_sec], rdx
-    xor     rdx, rdx
-    div     rcx
-    mov     [cv_min], rdx
-    mov     [cv_hour], rax
-
-; the civil calendar, counted from a March-based era so leap days land last
-    mov     rax, rbx
-    add     rax, 719468
-    mov     rcx, 146097
-    cqo
-    idiv    rcx
-    mov     r8, rax                     ;era
-    test    rdx, rdx
-    jns     .doe
-    dec     r8
-    add     rdx, rcx
-.doe:
-    mov     r9, rdx                     ;day of era
-    mov     rax, r9
-    xor     rdx, rdx
-    mov     rcx, 1460
-    div     rcx
-    mov     r10, rax
-    mov     rax, r9
-    xor     rdx, rdx
-    mov     rcx, 36524
-    div     rcx
-    mov     r11, rax
-    mov     rax, r9
-    xor     rdx, rdx
-    mov     rcx, 146096
-    div     rcx
-    mov     rcx, rax
-    mov     rax, r9
-    sub     rax, r10
-    add     rax, r11
-    sub     rax, rcx
-    xor     rdx, rdx
-    mov     rcx, 365
-    div     rcx
-    mov     r10, rax                    ;year of era
-    mov     rax, r10
-    imul    rax, rax, 365
-    mov     r11, rax
-    mov     rax, r10
-    shr     rax, 2
-    add     r11, rax
-    mov     rax, r10
-    xor     rdx, rdx
-    mov     rcx, 100
-    div     rcx
-    sub     r11, rax
-    mov     rax, r9
-    sub     rax, r11                    ;day of year, March based
-    mov     r11, rax
-    imul    rax, rax, 5
-    add     rax, 2
-    xor     rdx, rdx
-    mov     rcx, 153
-    div     rcx
-    mov     rcx, rax                    ;month position
-    imul    rax, rax, 153
-    add     rax, 2
-    xor     rdx, rdx
-    push    rcx
-    mov     rcx, 5
-    div     rcx
-    pop     rcx
-    mov     rdx, r11
-    sub     rdx, rax
-    inc     rdx
-    mov     [cv_day], rdx
-    mov     rax, rcx
-    cmp     rax, 10
-    jb      .early
-    sub     rax, 9
-    jmp     .month
-.early:
-    add     rax, 3
-.month:
-    mov     [cv_mon], rax
-    mov     rdx, r8
-    imul    rdx, rdx, 400
-    add     rdx, r10
-    cmp     rax, 2
-    ja      .year
-    inc     rdx                         ;January and February belong to the next
-.year:
-    mov     [cv_year], rdx
-    pop     rbx
-    ret
-
-; ---------------------------------------------------------------------------
-; tz_offset_for: the UTC offset in effect at the instant in rdi.
-;
-; The zoneinfo file lists the moments the offset changes and a table of the
-; offsets themselves. Looking the timestamp up in that list, rather than
-; taking one fixed offset, is what makes entries either side of a daylight
-; saving change come out right.
-; ---------------------------------------------------------------------------
+; tz_offset_for: rax = the offset from UTC at the time rdi
 tz_offset_for:
-    push    rbx
-    push    r12
-    push    r13
-    mov     r12, rdi
-    call    load_timezone
-    cmp     qword [tz_timecnt], 0
-    je      .fallback
-    xor     rbx, rbx
-    mov     r13, -1                     ;last transition already passed
-.scan:
-    cmp     rbx, [tz_timecnt]
-    jge     .found
-    mov     rdi, rbx
-    call    tz_transition               ;-> rax = when it takes effect
-    cmp     rax, r12
-    jg      .found
-    mov     r13, rbx
-    inc     rbx
-    jmp     .scan
-.found:
-    cmp     r13, 0
-    jl      .fallback                   ;before the first recorded change
-    mov     rax, [tz_idxoff]
-    add     rax, r13
-    movzx   edi, byte [rax]
-    call    tz_type_offset
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-.fallback:
-    cmp     qword [tz_typecnt], 0
-    je      .zero
-    xor     rdi, rdi
-    call    tz_type_offset
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-.zero:
-    xor     rax, rax
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
-; tz_transition: the rdi'th transition time, four or eight bytes wide.
-tz_transition:
-    cmp     qword [tz_wide], 0
-    jne     .wide
-    mov     rax, [tz_transoff]
-    lea     rcx, [rax + rdi * 4]
-    mov     rdi, rcx
-    call    read_be32
-    movsxd  rax, eax
-    ret
-
-.wide:
-    mov     rax, [tz_transoff]
-    lea     rcx, [rax + rdi * 8]
-    mov     rdi, rcx
-    jmp     read_be64
-
-; tz_type_offset: the offset belonging to type rdi.
-tz_type_offset:
-    mov     rax, [tz_ttoff]
-    imul    rcx, rdi, 6
-    add     rax, rcx
-    mov     rdi, rax
-    call    read_be32
-    movsxd  rax, eax
-    ret
-
-; ---------------------------------------------------------------------------
-; load_timezone: read the zone file once and note where its tables start.
-; A version 2 file repeats everything with 64-bit times after the 32-bit
-; block, and that second copy is the one worth reading.
-; ---------------------------------------------------------------------------
-load_timezone:
+    push    rdi
     cmp     byte [tz_loaded], 0
-    jne     .out
+    jne     .loaded
     mov     byte [tz_loaded], 1
-    mov     qword [tz_timecnt], 0
-    mov     qword [tz_typecnt], 0
-    call    tz_path                     ;-> rdi = file to open
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
-    test    rax, rax
-    js      .out
-    mov     r8, rax
-    xor     r9, r9
-.read:
-    mov     rax, SYS_READ
-    mov     rdi, r8
-    lea     rsi, [tzbuf + r9]
-    mov     rdx, TZCAP
-    sub     rdx, r9
-    jle     .close
-    syscall
-    test    rax, rax
-    jle     .close
-    add     r9, rax
-    jmp     .read
-.close:
-    push    r9
-    mov     rax, SYS_CLOSE
-    mov     rdi, r8
-    syscall
-    pop     r9
-    mov     [tz_len], r9
-    cmp     r9, 44
-    jb      .out
-    cmp     dword [tzbuf], 0x66695A54   ;"TZif" little endian in memory
-    jne     .out
-    mov     qword [tz_wide], 0
-    xor     rdi, rdi
-    call    tz_parse_block
-    cmp     byte [tzbuf + 4], '2'
-    jb      .out                        ;version 1: that block is all there is
-    mov     rdi, [tz_len_of_block]      ;the 64-bit copy follows the 32-bit one
-    cmp     rdi, [tz_len]
-    jae     .out
-    mov     qword [tz_wide], 1
-    call    tz_parse_block
-.out:
-    ret
-
-; tz_parse_block: read the header at rdi and record where the transition
-; times, type indices and offset table live. The six counts sit at offset 20
-; and the data follows the 44-byte header. Also records the block's total
-; length, which is how the 64-bit copy is found.
-tz_parse_block:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    lea     rbx, [tzbuf + rdi]          ;rdi is an offset into the file
-    lea     rdi, [rbx + 20]
-    call    read_be32
-    mov     r12, rax                    ;isutcnt
-    lea     rdi, [rbx + 24]
-    call    read_be32
-    mov     r13, rax                    ;isstdcnt
-    lea     rdi, [rbx + 28]
-    call    read_be32
-    mov     r14, rax                    ;leapcnt
-    lea     rdi, [rbx + 32]
-    call    read_be32
-    mov     [tz_timecnt], rax
-    mov     r15, rax                    ;timecnt
-    lea     rdi, [rbx + 36]
-    call    read_be32
-    mov     [tz_typecnt], rax
-    mov     r8, rax                     ;typecnt
-    lea     rdi, [rbx + 40]
-    call    read_be32
-    mov     r9, rax                     ;charcnt
-
-    lea     rdi, [rbx + 44]
-    mov     [tz_transoff], rdi
-    mov     rax, r15
-    cmp     qword [tz_wide], 0
-    je      .narrow
-    shl     rax, 3
-    jmp     .indices
-.narrow:
-    shl     rax, 2
-.indices:
-    add     rdi, rax
-    mov     [tz_idxoff], rdi
-    add     rdi, r15
-    mov     [tz_ttoff], rdi
-    imul    rax, r8, 6
-    add     rdi, rax
-    add     rdi, r9
-    mov     rax, r14
-    cmp     qword [tz_wide], 0
-    je      .leapnarrow
-    imul    rax, rax, 12
-    jmp     .leapdone
-.leapnarrow:
-    shl     rax, 3
-.leapdone:
-    add     rdi, rax
-    add     rdi, r13
-    add     rdi, r12
-    mov     rax, rdi
-    sub     rax, rbx
-    mov     [tz_len_of_block], rax
-    mov     rax, rbx
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
-; tz_path: the zone file to read, from TZ when it names one.
-tz_path:
-    mov     rdi, tz_env
-    call    getenv_value                ;-> rax = value, or 0
-    test    rax, rax
-    jz      .local
-    cmp     byte [rax], 0
-    je      .local
-    mov     rsi, rax
-    cmp     byte [rsi], ':'
-    jne     .build
-    inc     rsi
-.build:
-    cmp     byte [rsi], '/'
-    je      .absolute
-    mov     rdi, tzpath
-    mov     rcx, 0
-.prefix:
-    mov     al, [zoneinfo + rcx]
-    test    al, al
-    jz      .name
-    mov     [rdi + rcx], al
-    inc     rcx
-    jmp     .prefix
-.name:
-    mov     al, [rsi]
-    test    al, al
-    jz      .term
-    cmp     rcx, PATHCAP - 2
-    jae     .term
-    mov     [rdi + rcx], al
-    inc     rcx
-    inc     rsi
-    jmp     .name
-.term:
-    mov     byte [rdi + rcx], 0
-    mov     rdi, tzpath
-    ret
-.absolute:
-    mov     rdi, rsi
-    ret
-.local:
-    mov     rdi, localtime_p
-    ret
-
-; getenv_value: look rdi up in the environment. rax = the value, or 0.
-getenv_value:
-    mov     r8, [envp]
-.entry:
-    mov     rsi, [r8]
-    test    rsi, rsi
-    jz      .none
-    xor     rcx, rcx
-.match:
-    mov     al, [rdi + rcx]
-    test    al, al
-    jz      .sep
-    cmp     al, [rsi + rcx]
-    jne     .next
-    inc     rcx
-    jmp     .match
-.sep:
-    cmp     byte [rsi + rcx], '='
-    jne     .next
-    lea     rax, [rsi + rcx + 1]
-    ret
-.next:
-    add     r8, 8
-    jmp     .entry
-.none:
-    xor     rax, rax
-    ret
-
-read_be32:
-    xor     rax, rax
-    movzx   edx, byte [rdi]
-    shl     rdx, 24
-    or      rax, rdx
-    movzx   edx, byte [rdi + 1]
-    shl     rdx, 16
-    or      rax, rdx
-    movzx   edx, byte [rdi + 2]
-    shl     rdx, 8
-    or      rax, rdx
-    movzx   edx, byte [rdi + 3]
-    or      rax, rdx
-    ret
-
-read_be64:
-    xor     rax, rax
-    xor     rcx, rcx
-.byte:
-    cmp     rcx, 8
-    jae     .out
-    shl     rax, 8
-    movzx   edx, byte [rdi + rcx]
-    or      rax, rdx
-    inc     rcx
-    jmp     .byte
-.out:
+    mov     rdi, [envp]
+    call    tz_init
+.loaded:
+    pop     rdi
+    call    zone_at
+    mov     rax, [cur_off]
     ret
 
 ; read_now: the current time, for deciding which entries count as recent.

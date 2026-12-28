@@ -22,3 +22,11 @@ load common
 $kb big
 $(printf "%${width}d" 0) none"
 }
+
+@test "ls — daylight saving time follows the rule of the zone" {
+  touch -d @4085000000 "$TMP/summer"     # after the table in a zone file
+  touch -d @4100000000 "$TMP/winter"
+  TZ='EST5EDT,M3.2.0,M11.1.0' run "$BIN/ls" --full-time "$TMP"
+  assert_line --partial "2099-06-12 22:13:20.000000000 -0400 summer"
+  assert_line --partial "2099-12-03 11:53:20.000000000 -0500 winter"
+}
