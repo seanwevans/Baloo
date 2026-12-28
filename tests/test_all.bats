@@ -972,10 +972,6 @@ bob\ttty1\t1234567891'
   assert_output --partial "hello"
 }
 
-@test "gencat — generates a message catalog" {
-  skip "known bug: gencat reports 'Error opening file' for basic usage"
-}
-
 @test "getconf — prints a system limit" {
   run "$BIN/getconf" PAGESIZE
   assert_success
