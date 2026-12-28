@@ -1,497 +1,478 @@
-; src/install.asm -- install(1): copy files and set their modes.
-; Usage: install [-Dpsv] [-m MODE] SOURCE... DEST   (or -t DIR)
-;        install -d [-m MODE] DIR...
+; src/install.asm -- install(1): copy files and set their attributes.
+; Usage: install [-cDpsTv] [-m MODE] [-o USER] [-g GROUP] SOURCE... DEST
+;        install [...] -t DIR SOURCE...
+;        install -d [-v] [-m MODE] [-o USER] [-g GROUP] DIR...
 ;
-; -d creates directories, -D creates the destination's leading directories,
-; -t names a target directory, -m sets an octal or symbolic mode (default 755).
+;   -c  ignored, for old makefiles
+;   -d  create the directories DIR, along with those that lead to them
+;   -D  create the directories that lead to DEST, or DIR with -t
+;   -m  octal or symbolic mode, 755 by default
+;   -p  keep the times of the file
+;   -s  run strip(1) on the copy
+;   -T  take DEST for the name of the copy, whatever it is
+;   -v  say what is done
+;
+; What is at the destination is removed first rather than overwritten, so that
+; a program that is running, or another link to the file, keeps the old text.
 
     %include "include/sysdefs.inc"
 
-    %define S_IFMT  0xF000
+    %define PROG "install"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/paths.inc"
+    %include "include/mode.inc"
+    %include "include/accounts.inc"
+
+    %define SYS_FSTAT 5
+    %define SYS_LSTAT 6
+    %define AT_FDCWD -100
+    %define S_IFMT 0xF000
     %define S_IFDIR 0x4000
+    %define ENOTDIR 20
+    %define EISDIR 21
+    %define COPY_CAP 131072
 
 section .bss
-    stat_buf    resb 160
-    target      resb 4096
-    copybuf     resb 65536
-    operands    resq 256
-    nops        resq 1
-    d_flag      resb 1
-    bigd_flag   resb 1
-    tdir        resq 1
-    mode        resq 1
-    had_err     resb 1
+    st_source   resb 144
+    st_dest     resb 144
+    dir         resq 1
+    mode        resd 1
+    owner       resd 1
+    group       resd 1
+    opt_d       resb 1
+    opt_D       resb 1
+    opt_p       resb 1
+    opt_s       resb 1
+    opt_T       resb 1
+    opt_v       resb 1
+    status      resb 1
+    strip_args  resq 3
+    strip_status resd 1
+    copy_mem    resb COPY_CAP
 
-section .data
-    usage_msg   db "install: missing operand", WHITESPACE_NL
-    usage_len   equ $ - usage_msg
+section .rodata
+    optstring   db "cdDg:m:o:pst:Tv", 0
+    flags       db "dDpsTv"
+    flag_count  equ $ - flags
+    flag_at     dq opt_d, opt_D, opt_p, opt_s, opt_T, opt_v
+    m_default    db "755", 0
+    strip       db "strip", 0
+    prefix      db "install: ", 0
+    m_dir       db ": omitting directory", 10, 0
+    m_same      db ": source and destination are the same file", 10, 0
+    m_strip     db ": strip failed", 10, 0
+    v_dir       db "install: creating directory '", 0
+    v_mid       db "' -> '", 0
+    v_end       db "'", 10, 0
 
 section .text
 global _start
 
 _start:
-    mov     qword [nops], 0
-    mov     byte [d_flag], 0
-    mov     byte [bigd_flag], 0
-    mov     qword [tdir], 0
-    mov     qword [mode], 0o755
-    mov     byte [had_err], 0
-
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-parse:
-    cmp     r12, 0
-    je      after_parse
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .op
-    cmp     byte [rdi + 1], 0
-    je      .op
-    lea     rsi, [rdi + 1]
-.oc:
-    movzx   eax, byte [rsi]
+    args_init
+    mov     qword [mode_text], m_default
+    mov     dword [owner], -1
+    mov     dword [group], -1
+.options:
+    mov     rdi, optstring
+    call    getopt_any
     test    al, al
-    jz      .nextarg
-    cmp     al, 'd'
-    je      .sd
-    cmp     al, 'D'
-    je      .sD
+    jz      .parsed
+    cmp     al, '?'
+    je      .usage
+    mov     rdi, [opt_arg]
     cmp     al, 'm'
-    je      .sm
-    cmp     al, 't'
-    je      .st
-    inc     rsi                         ;ignore -p/-s/-v/-o/-g
-    jmp     .oc
-.sd:
-    mov     byte [d_flag], 1
-    inc     rsi
-    jmp     .oc
-.sD:
-    mov     byte [bigd_flag], 1
-    inc     rsi
-    jmp     .oc
-.sm:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .m_here
-    add     r13, 8
-    dec     r12
-    mov     rsi, [r13]
-.m_here:
-    mov     rdi, rsi
-    call    parse_mode
-    mov     [mode], rax
-    jmp     .nextarg
-.st:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .t_here
-    add     r13, 8
-    dec     r12
-    mov     rsi, [r13]
-.t_here:
-    mov     [tdir], rsi
-    jmp     .nextarg
-.op:
-    mov     rcx, [nops]
-    mov     [operands + rcx*8], rdi
-    inc     qword [nops]
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
-
-after_parse:
-    cmp     byte [d_flag], 1
-    je      do_dirs
-;copy mode
-    cmp     qword [tdir], 0
-    jne     .have_t
-    cmp     qword [nops], 2
-    jge     .copy
-    write   STDERR_FILENO, usage_msg, usage_len
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
-    syscall
-.have_t:
-    mov     r15, [tdir]
-    mov     r13, [nops]                 ;all operands are sources
-    mov     r14, 1                      ;target is a directory
-;-D: create the target directory
-    cmp     byte [bigd_flag], 1
-    jne     .cloop
-    mov     rdi, r15
-    call    mkdir_full
-    jmp     .cloop
-.copy:
-    mov     rax, [nops]
-    dec     rax
-    mov     r15, [operands + rax*8]     ;dest
-    mov     r13, rax                    ;source count
-    xor     r14, r14
-    mov     rdi, r15
-    mov     rsi, stat_buf
-    mov     rax, SYS_STAT
-    syscall
-    test    rax, rax
-    js      .destchk
-    mov     ax, [stat_buf + 24]
-    and     ax, S_IFMT
-    cmp     ax, S_IFDIR
-    jne     .destchk
-    mov     r14, 1
-.destchk:
-    cmp     byte [bigd_flag], 1
-    jne     .cloop
-    test    r14, r14
-    jnz     .cloop
-    mov     rdi, r15
-    call    mkdir_dirname               ;create leading dirs of a file dest
-.cloop:
-    xor     r12, r12
-.each:
-    cmp     r12, r13
-    jge     .done
-    mov     rbx, [operands + r12*8]     ;source
-    test    r14, r14
-    jz      .plain
-    call    build_dir_target
-    jmp     .go
-.plain:
-    mov     rsi, r15
-    mov     rdi, target
-    call    strcpy_c
-.go:
-    call    copy_file
-    mov     rax, SYS_CHMOD
-    mov     rdi, target
-    mov     rsi, [mode]
-    syscall
-    inc     r12
-    jmp     .each
-.done:
-    movzx   edi, byte [had_err]
-    mov     rax, SYS_EXIT
-    syscall
-
-do_dirs:
-    xor     r12, r12
-.l:
-    cmp     r12, [nops]
-    jge     .done
-    mov     rdi, [operands + r12*8]
-    call    mkdir_full
-    mov     rax, SYS_CHMOD
-    mov     rdi, [operands + r12*8]
-    mov     rsi, [mode]
-    syscall
-    inc     r12
-    jmp     .l
-.done:
-    movzx   edi, byte [had_err]
-    mov     rax, SYS_EXIT
-    syscall
-
-; copy_file: copy [rbx source] to [target].
-copy_file:
-    mov     rax, SYS_OPEN
-    mov     rdi, rbx
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
-    test    rax, rax
-    js      .err
-    mov     r8, rax
-    mov     rax, SYS_OPEN
-    mov     rdi, target
-    mov     rsi, O_WRONLY | O_CREAT | O_TRUNC
-    mov     rdx, 0o755
-    syscall
-    test    rax, rax
-    js      .closesrc
-    mov     r9, rax
-.cl:
-    mov     rax, SYS_READ
-    mov     rdi, r8
-    mov     rsi, copybuf
-    mov     rdx, 65536
-    syscall
-    test    rax, rax
-    jle     .cdone
-    mov     r10, rax
-    mov     rax, SYS_WRITE
-    mov     rdi, r9
-    mov     rsi, copybuf
-    mov     rdx, r10
-    syscall
-    jmp     .cl
-.cdone:
-    mov     rax, SYS_CLOSE
-    mov     rdi, r9
-    syscall
-.closesrc:
-    mov     rax, SYS_CLOSE
-    mov     rdi, r8
-    syscall
-    ret
-.err:
-    mov     byte [had_err], 1
-    ret
-
-; build_dir_target: target = dest(r15) + "/" + basename(rbx).
-build_dir_target:
-    mov     rsi, r15
-    mov     rdi, target
-    call    strcpy_c
-    test    rax, rax
-    jz      .slash
-    cmp     byte [target + rax - 1], '/'
-    je      .base
-.slash:
-    mov     byte [target + rax], '/'
-    inc     rax
-.base:
-    mov     r10, rax
-    mov     rdi, rbx
-    call    strlen_c
-    mov     rcx, rax
-.strip:
-    cmp     rcx, 1
-    jle     .find
-    cmp     byte [rbx + rcx - 1], '/'
-    jne     .find
-    dec     rcx
-    jmp     .strip
-.find:
-    xor     r8, r8
-    mov     r9, rcx
-    dec     r9
-.scan:
-    cmp     r9, 0
-    jl      .cp
-    cmp     byte [rbx + r9], '/'
-    jne     .dec
-    lea     r8, [r9 + 1]
-    jmp     .cp
-.dec:
-    dec     r9
-    jmp     .scan
-.cp:
-    mov     rdx, r10
-.cl:
-    cmp     r8, rcx
-    jge     .cdone
-    mov     al, [rbx + r8]
-    mov     [target + rdx], al
-    inc     r8
-    inc     rdx
-    jmp     .cl
-.cdone:
-    mov     byte [target + rdx], 0
-    ret
-
-; mkdir_full: create every directory component of the path in rdi.
-mkdir_full:
-    mov     rsi, rdi
-    call    strlen_c
-    mov     r9, rax
-    mov     r11, rsi                    ;path
-    mov     r8, 1
-.l:
-    cmp     r8, r9
-    jg      .final
-    cmp     r8, r9
-    je      .mk
-    cmp     byte [r11 + r8], '/'
-    jne     .next
-.mk:
-    mov     al, [r11 + r8]
-    mov     byte [r11 + r8], 0
-    push    rax
-    push    r8
-    push    r9
-    push    r11
-    mov     rax, SYS_MKDIR
-    mov     rdi, r11
-    mov     rsi, 0o755
-    syscall
-    pop     r11
-    pop     r9
-    pop     r8
-    pop     rax
-    mov     [r11 + r8], al
-.next:
-    inc     r8
-    jmp     .l
-.final:
-    ret
-
-; mkdir_dirname: create the leading directories of the path in rdi.
-mkdir_dirname:
-    mov     r11, rdi
-    call    strlen_c
-    mov     r9, rax
-    mov     r8, 1
-.l:
-    cmp     r8, r9
-    jge     .done
-    cmp     byte [r11 + r8], '/'
-    jne     .next
-    mov     byte [r11 + r8], 0
-    push    r8
-    push    r9
-    push    r11
-    mov     rax, SYS_MKDIR
-    mov     rdi, r11
-    mov     rsi, 0o755
-    syscall
-    pop     r11
-    pop     r9
-    pop     r8
-    mov     byte [r11 + r8], '/'
-.next:
-    inc     r8
-    jmp     .l
-.done:
-    ret
-
-; parse_mode: rdi = mode string -> rax = mode (octal, or symbolic from 0).
-parse_mode:
-    movzx   eax, byte [rdi]
-    cmp     al, '0'
-    jb      .sym
-    cmp     al, '9'
-    ja      .sym
-    xor     rax, rax
-.oc:
-    movzx   ecx, byte [rdi]
-    sub     cl, '0'
-    cmp     cl, 7
-    ja      .odone
-    shl     rax, 3
-    movzx   rcx, cl
-    add     rax, rcx
-    inc     rdi
-    jmp     .oc
-.odone:
-    ret
-.sym:
-    xor     r8, r8                      ;accumulated mode
-.clause:
-    cmp     byte [rdi], ','
-    jne     .c2
-    inc     rdi
-.c2:
-    cmp     byte [rdi], 0
-    je      .symdone
-    xor     r9, r9                      ;who mask
-.who:
-    movzx   eax, byte [rdi]
-    cmp     al, 'u'
-    je      .wu
-    cmp     al, 'g'
-    je      .wg
+    je      .m
     cmp     al, 'o'
-    je      .wo
-    cmp     al, 'a'
-    je      .wa
-    jmp     .op
-.wu:
-    or      r9, 0o700
-    inc     rdi
-    jmp     .who
-.wg:
-    or      r9, 0o070
-    inc     rdi
-    jmp     .who
-.wo:
-    or      r9, 0o007
-    inc     rdi
-    jmp     .who
-.wa:
-    or      r9, 0o777
-    inc     rdi
-    jmp     .who
-.op:
-    test    r9, r9
-    jnz     .haveop
-    mov     r9, 0o777
-.haveop:
-    movzx   r10d, byte [rdi]
-    inc     rdi
-    xor     r11, r11                    ;perm bits
-.perm:
-    movzx   eax, byte [rdi]
-    cmp     al, 'r'
-    je      .pr
-    cmp     al, 'w'
-    je      .pw
-    cmp     al, 'x'
-    je      .px
-    jmp     .apply
-.pr:
-    or      r11, 4
-    inc     rdi
-    jmp     .perm
-.pw:
-    or      r11, 2
-    inc     rdi
-    jmp     .perm
-.px:
-    or      r11, 1
-    inc     rdi
-    jmp     .perm
-.apply:
-    mov     rcx, r11
-    mov     rax, rcx
-    shl     rax, 6
-    mov     rdx, rcx
-    shl     rdx, 3
-    or      rax, rdx
-    or      rax, rcx
-    and     rax, r9                     ;bits masked by who
-    cmp     r10b, '-'
-    je      .sub
-    cmp     r10b, '='
-    je      .eq
-    or      r8, rax
-    jmp     .clause
-.sub:
-    mov     rcx, rax
-    not     rcx
-    and     r8, rcx
-    jmp     .clause
-.eq:
-    mov     rcx, r9
-    not     rcx
-    and     r8, rcx
-    or      r8, rax
-    jmp     .clause
-.symdone:
-    mov     rax, r8
+    je      .o
+    cmp     al, 'g'
+    je      .g
+    cmp     al, 't'
+    je      .t
+    xor     ecx, ecx
+.flag:
+    cmp     al, [flags + rcx]
+    je      .set
+    inc     ecx
+    cmp     ecx, flag_count
+    jne     .flag
+    jmp     .options
+.set:
+    mov     rcx, [flag_at + rcx*8]
+    mov     byte [rcx], 1
+    jmp     .options
+.m:
+    mov     [mode_text], rdi
+    jmp     .options
+.t:
+    mov     [dir], rdi
+    jmp     .options
+.o:
+    call    user_id
+    jc      .baduser
+    mov     [owner], eax
+    jmp     .options
+.g:
+    call    group_id
+    jc      .badgroup
+    mov     [group], eax
+    jmp     .options
+
+.parsed:
+    xor     edi, edi
+    cmp     byte [opt_d], 0
+    je      .mode
+    mov     edi, S_IFDIR
+.mode:
+    call    new_mode
+    jc      .badmode
+    mov     [mode], eax
+    mov     qword [above_mode], 0o755
+    mov     rbx, [opt_argv]
+    mov     rcx, [opt_idx]
+    lea     r12, [rbx + rcx*8]          ;the next source
+    mov     rdx, [opt_argc]
+    lea     r13, [rbx + rdx*8]          ;the end of the sources
+    cmp     r12, r13
+    jae     .usage
+    cmp     byte [opt_d], 0
+    jne     .directories
+    mov     rdi, [dir]
+    test    rdi, rdi
+    jz      .last
+    cmp     byte [opt_D], 0
+    je      .each
+    call    make_dir
+    jmp     .each
+.last:
+    sub     r13, 8
+    cmp     r12, r13
+    jae     .usage
+    mov     r14, [r13]                  ;the destination
+    cmp     byte [opt_T], 0
+    jne     .single
+    mov     eax, SYS_STAT
+    mov     rdi, r14
+    mov     rsi, st_dest
+    syscall
+    test    rax, rax
+    js      .single
+    mov     eax, [st_dest + 24]
+    and     eax, S_IFMT
+    cmp     eax, S_IFDIR
+    jne     .single
+    mov     [dir], r14
+    jmp     .each
+.single:                                ;then there can be one source only
+    lea     rax, [r12 + 8]
+    cmp     rax, r13
+    jne     .many
+    cmp     byte [opt_D], 0
+    je      .each
+    mov     rdi, r14
+    call    make_above
+
+.each:
+    mov     rbx, [r12]
+    mov     rdi, [dir]
+    test    rdi, rdi
+    jz      .copy
+    mov     rsi, rbx
+    call    path_join
+    mov     r14, rax
+.copy:
+    call    install_file
+    add     r12, 8
+    cmp     r12, r13
+    jb      .each
+.done:
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+
+.directories:
+    mov     r14, [r12]
+    mov     rdi, r14
+    call    make_dir
+    test    rax, rax
+    js      .dirfail
+    call    attributes
+    jnc     .nextdir
+.dirfail:
+    mov     rdi, r14
+    call    warn_errno
+    mov     byte [status], 1
+.nextdir:
+    add     r12, 8
+    cmp     r12, r13
+    jb      .directories
+    jmp     .done
+
+.many:
+    mov     rdi, r14
+    mov     rax, -ENOTDIR
+    call    warn_errno
+    finish  1
+.badmode:
+    die     1, "invalid mode"
+.baduser:
+    die     1, "invalid user"
+.badgroup:
+    die     1, "invalid group"
+.usage:
+    usage   1, "install [-cdDpsTv] [-m MODE] [-o USER] [-g GROUP] [-t DIR] SOURCE... [DEST]"
+
+; make_dir: create the directory rdi and those above; rax < 0 when there is none
+make_dir:
+    push    rbx
+    push    r12
+    mov     rbx, rdi
+    call    make_above
+    mov     eax, SYS_MKDIR
+    mov     rdi, rbx
+    mov     esi, 0o755
+    syscall
+    mov     r12, rax
+    test    rax, rax
+    js      .there
+    cmp     byte [opt_v], 0
+    je      .out
+    mov     rsi, v_dir
+    call    out_str
+    mov     rsi, rbx
+    call    out_str
+    mov     rsi, v_end
+    call    out_str
+    jmp     .out
+.there:
+    mov     eax, SYS_STAT
+    mov     rdi, rbx
+    mov     rsi, st_dest
+    syscall
+    test    rax, rax
+    js      .out
+    mov     eax, [st_dest + 24]
+    and     eax, S_IFMT
+    cmp     eax, S_IFDIR
+    jne     .out
+    xor     r12d, r12d
+.out:
+    mov     rax, r12
+    pop     r12
+    pop     rbx
     ret
 
-; strcpy_c: rsi -> rdi, NUL-terminated; rax = length.
-strcpy_c:
-    xor     rax, rax
-.l:
-    mov     cl, [rsi + rax]
-    mov     [rdi + rax], cl
-    test    cl, cl
-    jz      .done
-    inc     rax
-    jmp     .l
-.done:
+; install_file: copy rbx to r14
+install_file:
+    push    r12
+    push    r13
+    push    r15
+    mov     eax, SYS_OPEN
+    mov     rdi, rbx
+    xor     esi, esi
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .source
+    mov     r12, rax
+    mov     eax, SYS_FSTAT
+    mov     rdi, r12
+    mov     rsi, st_source
+    syscall
+    mov     eax, [st_source + 24]
+    and     eax, S_IFMT
+    cmp     eax, S_IFDIR
+    mov     rsi, m_dir
+    mov     rdi, rbx
+    je      .say
+
+    mov     eax, SYS_LSTAT
+    mov     rdi, r14
+    mov     rsi, st_dest
+    syscall
+    test    rax, rax
+    js      .create
+    mov     rax, [st_source]
+    cmp     rax, [st_dest]
+    jne     .remove
+    mov     rax, [st_source + 8]
+    cmp     rax, [st_dest + 8]
+    mov     rsi, m_same
+    mov     rdi, r14
+    je      .say
+.remove:
+    mov     eax, [st_dest + 24]
+    and     eax, S_IFMT
+    cmp     eax, S_IFDIR
+    mov     rax, -EISDIR
+    je      .dest
+    mov     eax, SYS_UNLINK
+    mov     rdi, r14
+    syscall
+.create:
+    mov     eax, SYS_OPEN
+    mov     rdi, r14
+    mov     esi, O_WRONLY | O_CREAT | O_EXCL
+    mov     edx, 0o600
+    syscall
+    test    rax, rax
+    js      .dest
+    mov     r13, rax
+.block:
+    mov     eax, SYS_READ
+    mov     rdi, r12
+    mov     rsi, copy_mem
+    mov     edx, COPY_CAP
+    syscall
+    test    rax, rax
+    jz      .copied
+    mov     r15, rbx
+    js      .partial
+    mov     rdi, r13
+    mov     rsi, copy_mem
+    mov     rdx, rax
+    call    write_all
+    jnc     .block
+    mov     r15, r14
+.partial:                               ;do not leave a part of it there
+    push    rax
+    mov     eax, SYS_CLOSE
+    mov     rdi, r13
+    syscall
+    mov     eax, SYS_UNLINK
+    mov     rdi, r14
+    syscall
+    pop     rax
+    mov     rdi, r15
+    jmp     .fail
+.copied:
+    mov     eax, SYS_CLOSE
+    mov     rdi, r13
+    syscall
+    test    rax, rax
+    js      .dest
+    cmp     byte [opt_s], 0
+    je      .attributes
+    call    run_strip
+    jne     .strip
+.attributes:
+    call    attributes
+    jc      .dest
+    cmp     byte [opt_p], 0
+    je      .show
+    mov     eax, SYS_UTIMENSAT
+    mov     rdi, AT_FDCWD
+    mov     rsi, r14
+    lea     rdx, [st_source + 72]       ;access and modification time
+    xor     r10d, r10d
+    syscall
+    test    rax, rax
+    js      .dest
+.show:
+    cmp     byte [opt_v], 0
+    je      .close
+    mov     al, "'"
+    call    out_byte
+    mov     rsi, rbx
+    call    out_str
+    mov     rsi, v_mid
+    call    out_str
+    mov     rsi, r14
+    call    out_str
+    mov     rsi, v_end
+    call    out_str
+.close:
+    mov     eax, SYS_CLOSE
+    mov     rdi, r12
+    syscall
+.out:
+    pop     r15
+    pop     r13
+    pop     r12
+    ret
+.strip:
+    mov     eax, SYS_UNLINK
+    mov     rdi, r14
+    syscall
+    mov     rsi, m_strip
+    mov     rdi, r14
+.say:                                   ;"install: rdi" and the rest rsi
+    push    rsi
+    push    rdi
+    mov     rsi, prefix
+    call    err_str
+    pop     rsi
+    call    err_str
+    pop     rsi
+    call    err_str
+    mov     byte [status], 1
+    jmp     .close
+.dest:
+    mov     rdi, r14
+.fail:
+    call    warn_errno
+    mov     byte [status], 1
+    jmp     .close
+.source:
+    mov     rdi, rbx
+    call    warn_errno
+    mov     byte [status], 1
+    jmp     .out
+
+; attributes: give r14 its owner and its mode; CF set and rax < 0 on failure
+attributes:
+    mov     esi, [owner]
+    mov     edx, [group]
+    mov     eax, esi
+    and     eax, edx
+    cmp     eax, -1
+    je      .mode
+    mov     eax, SYS_CHOWN
+    mov     rdi, r14
+    syscall
+    test    rax, rax
+    js      .bad
+.mode:                                  ;after the owner, which clears set-id
+    mov     eax, SYS_CHMOD
+    mov     rdi, r14
+    mov     esi, [mode]
+    syscall
+    test    rax, rax
+    js      .bad
+    clc
+    ret
+.bad:
+    stc
     ret
 
-; strlen_c: rdi -> rax length.
-strlen_c:
-    xor     rax, rax
-.l:
-    cmp     byte [rdi + rax], 0
-    je      .done
-    inc     rax
-    jmp     .l
-.done:
+; run_strip: strip r14 -> ZF set when that worked
+run_strip:
+    push    r12
+    call    out_flush
+    mov     qword [strip_args], strip
+    mov     [strip_args + 8], r14
+    mov     eax, SYS_FORK
+    syscall
+    test    rax, rax
+    js      .bad
+    jnz     .wait
+    mov     rdi, strip_args
+    call    exec_or_die
+.wait:
+    mov     r12, rax
+.again:
+    mov     eax, SYS_WAIT4
+    mov     rdi, r12
+    mov     rsi, strip_status
+    xor     edx, edx
+    xor     r10d, r10d
+    syscall
+    cmp     rax, -EINTR
+    je      .again
+    cmp     dword [strip_status], 0
+    pop     r12
+    ret
+.bad:
+    pop     r12
     ret
