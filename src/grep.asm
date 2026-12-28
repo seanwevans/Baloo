@@ -18,6 +18,7 @@
 ; and what -c must not count twice.
 
     %include "include/sysdefs.inc"
+    %include "include/slurp.inc"
 
     %define SYS_LSEEK_ID 8
     %define SYS_GETDENTS_ID 217
@@ -34,14 +35,18 @@
     %define S_IFDIR 0x4000
     %define S_IFLNK 0xA000
 
-    %define MAXPATS 200000
-    %define PATTEXT 8388608
-    %define MAXFILES 4096
-    %define LINECAP 1048576
+    %define MAXPATS (1 << 22)
+    %define PATTEXT (1 << 28)
+    %define MAXFILES (1 << 20)          ;the kernel does not pass this many
+    %define LINECAP 65536               ;to begin with; it grows
     %define OUTCAP 262144
-    %define MAXNODES 65536
+    %define MAXNODES (1 << 20)
+    %define MAXSTATES (1 << 20)
     %define MAXCONTS 262144
-    %define MAXCLASS 256
+    %define MAXCLASS 65536
+    %define MAXALTS 65536
+    %define MAXBRANCH 1024
+    %define BIGSTACK (1 << 28)
     %define MAXGROUPS 10
     %define MAXDEPTH 128
     %define WALKMAX 64
@@ -61,6 +66,8 @@
     %define N_BACKREF 7
     %define N_ALT 8
     %define N_REP 9
+    %define N_SPLIT 10                  ;these two only in states
+    %define N_MATCH 11
 
     %define ND_TYPE 0
     %define ND_A 8
@@ -68,6 +75,13 @@
     %define ND_C 24
     %define ND_NEXT 32
     %define ND_SIZE 40
+
+; a state of the machine made from the nodes
+    %define SF_TYPE 0
+    %define SF_A 8
+    %define SF_NEXT 16
+    %define SF_OTHER 24                 ;for N_SPLIT
+    %define SF_SIZE 32
 
 ; a continuation: what is left to do once the piece being matched is done
     %define CT_KIND 0
@@ -86,19 +100,33 @@ section .bss
     pattextlen  resq 1
     bucket      resq 256
 
-    regexes     resq 256                ;the compiled patterns
+    regexes     resq MAXPATS            ;the compiled patterns
     regexcount  resq 1
-    rx_rc       resq 256                ;whether each still has a live match
-    rx_so       resq 256
-    rx_eo       resq 256
+    rx_entry    resd MAXPATS            ;the first state, or 0 when there are none
+    rx_first    resq MAXPATS            ;256 bytes: can a match begin with it?
+    rx_rc       resq MAXPATS            ;whether each still has a live match
+    rx_so       resq MAXPATS
+    rx_eo       resq MAXPATS
 
     nodes       resb MAXNODES * ND_SIZE
     nodecount   resq 1
     classes     resb MAXCLASS * 32      ;a bitmap for each bracket expression
     classcount  resq 1
     conts       resb MAXCONTS * CT_SIZE
+    small_ptr   resq 1
+    small_left  resq 1
+    bigstack    resq 1                  ;for patterns with back references
+
+    states      resb MAXSTATES * SF_SIZE
+    statecount  resq 1
+    states_full resb 1                  ;1 when a pattern cannot be done so
+    st_gen      resq MAXSTATES          ;the step in which a state was reached
+    st_slot     resd MAXSTATES          ;and where in the list it stands
+    step        resq 1
+    lists       resq MAXSTATES * 4      ;two: a state and where the match began
+    fold        resb 256                ;the byte that each one is compared as
     conttop     resq 1
-    altlist     resq 4096
+    altlist     resq MAXALTS
     altcount    resq 1
 
     cap_s       resq MAXGROUPS
@@ -115,14 +143,15 @@ section .bss
 
     files       resq MAXFILES
     filecount   resq 1
-    excl_dir    resq 256
+    excl_dir    resq MAXFILES
     excl_dircnt resq 1
-    excl_pat    resq 256
+    excl_pat    resq MAXFILES
     excl_patcnt resq 1
-    incl_pat    resq 256
+    incl_pat    resq MAXFILES
     incl_patcnt resq 1
 
-    linebuf     resb LINECAP
+    linebuf     resq 1                  ;the line and the size of its mapping
+    linecap     resq 1
     linelen     resq 1
     outbuf      resb OUTCAP
     outlen      resq 1
@@ -133,12 +162,11 @@ section .bss
     readeof     resq 1
     readerr     resq 1
 
-    ctxbuf      resb LINECAP            ;lines held back for -B
-    ctxlen      resq 1
-    ctx_off     resq MAXDEPTH
-    ctx_len     resq MAXDEPTH
-    ctx_boff    resq MAXDEPTH
-    ctx_count   resq 1
+; lines held back for -B, each after its length and where it starts in the file
+    ctxbuf      resq 1
+    ctxcap      resq 1
+    ctx_head    resq 1                  ;offset of the first
+    ctx_tail    resq 1                  ;and of the end
 
     pathbuf     resb PATHCAP
     pathlen     resq 1
@@ -205,8 +233,6 @@ section .bss
     g_before    resq 1
     g_new       resq 1
     g_rawlen    resq 1
-    ctxw        resq 1
-    ctx_head    resq 1
     dirbufs     resb WALKMAX * DIRCAP
     walkdepth   resq 1
     rx_mso      resq 1
@@ -265,6 +291,10 @@ section .data
     e_prefix_l  equ $ - e_prefix
     e_noregex   db "grep: no REGEX", 10
     e_noregex_l equ $ - e_noregex
+    e_write     db "grep: write error", 10
+    e_write_l   equ $ - e_write
+    e_toolarge  db "grep: the pattern is too large, or the line too long for it", 10
+    e_toolarge_l equ $ - e_toolarge
     e_badregex  db "grep: bad regular expression", 10
     e_badregex_l equ $ - e_badregex
     e_nofile    db ": No such file or directory", 10
@@ -735,6 +765,8 @@ add_pattern_file:
     add     rbx, [pattextlen]
     mov     r12, rbx
 .chunk:
+    cmp     r12, pattext + PATTEXT - 65536
+    ja      too_large
     mov     rax, SYS_READ
     mov     rdi, r13
     mov     rsi, r12
@@ -788,6 +820,8 @@ store_pattern:
     inc     rbx
     mov     [pattextlen], rbx
     mov     rcx, [patcount]
+    cmp     rcx, MAXPATS
+    jae     too_large
     mov     [pat_ptr + rcx * 8], rax
     mov     [pat_len + rcx * 8], r13
     mov     qword [pat_next + rcx * 8], -1
@@ -876,6 +910,8 @@ sort_patterns:
     call    regex_compile
     mov     rcx, [regexcount]
     mov     [regexes + rcx * 8], rax
+    mov     rdi, rax
+    call    states_build
     inc     qword [regexcount]
     inc     r12
     jmp     .pattern
@@ -963,6 +999,8 @@ is_plain_pattern:
     je      .needsregex
     cmp     byte [rbx], '^'
     jne     .scan
+    cmp     byte [rbx + 1], '.'         ;the byte after it is the key
+    je      .needsregex
     cmp     byte [rbx + 1], '$'
     jne     .scan
     cmp     byte [rbx + 2], 0
@@ -985,10 +1023,20 @@ is_plain_pattern:
     call    is_special_char
     test    al, al
     jz      .needsregex
-    movzx   eax, byte [rbx + 1]
-    cmp     al, '('
-    jne     .escapeok
     cmp     byte [opt_E], 0
+    jne     .escapeok
+    movzx   eax, byte [rbx + 1]
+    cmp     al, '('                     ;these are what is special here
+    je      .needsregex
+    cmp     al, ')'
+    je      .needsregex
+    cmp     al, '{'
+    je      .needsregex
+    cmp     al, '|'
+    je      .needsregex
+    cmp     al, '?'
+    je      .needsregex
+    cmp     al, '+'
     je      .needsregex
 .escapeok:
     add     rbx, 2
@@ -1109,6 +1157,11 @@ regex_compile:
     pop     rbx
     ret
 
+too_large:
+    call    out_flush
+    write   STDERR_FILENO, e_toolarge, e_toolarge_l
+    exit    2
+
 bad_regex:
     call    out_flush
     write   STDERR_FILENO, e_badregex, e_badregex_l
@@ -1119,7 +1172,7 @@ rx_alt:
     push    rbx
     push    r12
     push    r13
-    sub     rsp, 8 * 64
+    sub     rsp, 8 * MAXBRANCH
     xor     r12, r12                    ;branches so far
 .branch:
     call    rx_concat
@@ -1129,8 +1182,8 @@ rx_alt:
     test    al, al
     jz      .done
     call    rx_skip_bar
-    cmp     r12, 64
-    jae     bad_regex
+    cmp     r12, MAXBRANCH
+    jae     too_large
     jmp     .branch
 .done:
     cmp     r12, 1
@@ -1139,6 +1192,9 @@ rx_alt:
     jmp     .out
 .alternation:
     mov     r13, [altcount]
+    lea     rax, [r13 + r12]
+    cmp     rax, MAXALTS
+    ja      too_large
     xor     rcx, rcx
 .copy:
     cmp     rcx, r12
@@ -1161,7 +1217,7 @@ rx_alt:
     mov     [rax + ND_B], r12
     mov     rax, rbx
 .out:
-    add     rsp, 8 * 64
+    add     rsp, 8 * MAXBRANCH
     pop     r13
     pop     r12
     pop     rbx
@@ -1639,6 +1695,8 @@ rx_bracket:
     push    r13
     push    r14
     mov     r14, [classcount]
+    cmp     r14, MAXCLASS
+    jae     too_large
     inc     qword [classcount]
     imul    rdi, r14, 32
     add     rdi, classes
@@ -1817,6 +1875,17 @@ class_add_named:
     jz      .nextbyte
     mov     rax, r14
     call    class_set_bit
+    cmp     byte [opt_i], 0             ;and its other case
+    je      .nextbyte
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    call    is_alpha_dl
+    test    al, al
+    jz      .nextbyte
+    mov     rax, r14
+    xor     al, 0x20
+    call    class_set_bit
 .nextbyte:
     inc     r14
     jmp     .byte
@@ -1885,7 +1954,7 @@ in_named_class:
     call    name_is
     test    al, al
     jnz     .xdigit
-    jmp     .no
+    jmp     bad_regex
 .alpha:
     call    is_alpha_dl
     jmp     .out
@@ -2054,24 +2123,527 @@ zero_bytes:
     ret
 
 ; ---------------------------------------------------------------------------
-; Matching a compiled pattern. Every way the pattern could fit is tried and
-; the longest kept, because POSIX asks for the longest match rather than the
-; first one found. What is left to do after the piece in hand is carried as
-; a continuation, which is how a group or a repeat knows where to go once its
-; own contents have matched.
+; Matching a compiled pattern: the longest of the leftmost matches, as POSIX
+; asks for.
+;
+; The nodes are turned into the states of a machine, and all the states it can
+; be in are followed at the same time, so the work is at most the length of
+; the line times the size of the pattern. That cannot be done with back
+; references; for them, every way the pattern could fit is tried.
 ; ---------------------------------------------------------------------------
 
+; states_build: make the states for the chain of nodes rdi, regex [regexcount]
+states_build:
+    push    rbx
+    mov     rbx, rdi
+    cmp     qword [statecount], 0
+    jne     .ready
+    mov     qword [statecount], 1       ;0 means none
+    xor     ecx, ecx
+.fold:
+    mov     eax, ecx
+    cmp     byte [opt_i], 0
+    je      .folded
+    call    upper_al
+.folded:
+    mov     [fold + rcx], al
+    inc     ecx
+    cmp     ecx, 256
+    jb      .fold
+.ready:
+    mov     byte [states_full], 0
+    mov     edi, N_MATCH
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    call    state_new
+    mov     rdi, rbx
+    mov     rsi, rax
+    call    build
+    mov     rbx, rax
+    cmp     byte [states_full], 0
+    jne     .out
+    mov     rcx, [regexcount]
+    mov     [rx_entry + rcx * 4], ebx
+    mov     edi, 256
+    call    small_alloc
+    mov     rcx, [regexcount]
+    mov     [rx_first + rcx * 8], rax
+    inc     qword [step]
+    mov     rdi, rbx
+    mov     rsi, rax
+    call    mark_first
+.out:
+    pop     rbx
+    ret
+
+; small_alloc: rax = rdi bytes, without a mapping for each
+small_alloc:
+    push    rbx
+    mov     rbx, rdi
+    cmp     [small_left], rdi
+    jae     .take
+    mov     edi, 1 << 20
+    call    xalloc
+    mov     [small_ptr], rax
+    mov     qword [small_left], 1 << 20
+.take:
+    mov     rax, [small_ptr]
+    add     [small_ptr], rbx
+    sub     [small_left], rbx
+    pop     rbx
+    ret
+
+; state_new: rax = a state of type rdi, with rsi, next rdx and other rcx
+state_new:
+    mov     rax, [statecount]
+    cmp     rax, MAXSTATES
+    jae     .full
+    inc     qword [statecount]
+    mov     r8, rax
+    shl     r8, 5                       ;SF_SIZE
+    add     r8, states
+    mov     [r8 + SF_TYPE], rdi
+    mov     [r8 + SF_A], rsi
+    mov     [r8 + SF_NEXT], rdx
+    mov     [r8 + SF_OTHER], rcx
+    ret
+.full:
+    mov     byte [states_full], 1
+    xor     eax, eax
+    ret
+
+; build: rax = the state where the chain of nodes rdi begins when state rsi
+; comes after it
+build:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+.node:
+    mov     rax, rsi
+    test    rdi, rdi
+    jz      .out
+    cmp     byte [states_full], 0
+    jne     .out
+    imul    rbx, rdi, ND_SIZE
+    add     rbx, nodes
+    mov     rdi, [rbx + ND_NEXT]
+    mov     rax, [rbx + ND_TYPE]
+    cmp     rax, N_GSTART               ;what a group matched is not needed
+    je      .node
+    cmp     rax, N_GEND
+    je      .node
+    cmp     rax, N_BACKREF
+    je      .cannot
+    push    rax
+    call    build                       ;the rest of the chain
+    mov     r12, rax
+    pop     rax
+    cmp     rax, N_ALT
+    je      .alt
+    cmp     rax, N_REP
+    je      .rep
+    mov     rdi, rax
+    mov     rsi, [rbx + ND_A]
+    mov     rdx, r12
+    xor     ecx, ecx
+    call    state_new
+    jmp     .out
+.cannot:
+    mov     byte [states_full], 1
+    jmp     .out
+
+.alt:
+    mov     r13, [rbx + ND_A]
+    mov     r14, [rbx + ND_B]
+    dec     r14
+    mov     rax, r13
+    add     rax, r14
+    mov     rdi, [altlist + rax * 8]
+    mov     rsi, r12
+    call    build
+    mov     r15, rax
+.branch:
+    test    r14, r14
+    jz      .built
+    dec     r14
+    mov     rax, r13
+    add     rax, r14
+    mov     rdi, [altlist + rax * 8]
+    mov     rsi, r12
+    call    build
+    mov     edi, N_SPLIT
+    mov     rdx, rax
+    mov     rcx, r15
+    call    state_new
+    mov     r15, rax
+    jmp     .branch
+
+.rep:
+    mov     r13, [rbx + ND_B]           ;at least
+    mov     r14, [rbx + ND_C]           ;at most
+    mov     r15, r12
+    cmp     r14, -1
+    jne     .bounded
+    mov     edi, N_SPLIT
+    xor     edx, edx
+    mov     rcx, r12
+    call    state_new
+    mov     r15, rax
+    mov     rdi, [rbx + ND_A]
+    mov     rsi, rax
+    call    build
+    mov     rcx, r15
+    shl     rcx, 5
+    mov     [states + rcx + SF_NEXT], rax
+    jmp     .copies
+.bounded:
+    sub     r14, r13
+    jb      .cannot
+.optional:
+    test    r14, r14
+    jz      .copies
+    cmp     byte [states_full], 0
+    jne     .out
+    mov     rdi, [rbx + ND_A]
+    mov     rsi, r15
+    call    build
+    mov     edi, N_SPLIT
+    mov     rdx, rax
+    mov     rcx, r12
+    call    state_new
+    mov     r15, rax
+    dec     r14
+    jmp     .optional
+.copies:
+    test    r13, r13
+    jz      .built
+    cmp     byte [states_full], 0
+    jne     .out
+    mov     rdi, [rbx + ND_A]
+    mov     rsi, r15
+    call    build
+    mov     r15, rax
+    dec     r13
+    jmp     .copies
+.built:
+    mov     rax, r15
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; mark_first: set those of the 256 bytes at rsi that a match can begin with
+; when it begins in state rdi; all of them when it can be empty
+mark_first:
+    mov     rax, [step]
+    cmp     [st_gen + rdi * 8], rax
+    je      .out
+    mov     [st_gen + rdi * 8], rax
+    shl     rdi, 5
+    add     rdi, states
+    mov     rax, [rdi + SF_TYPE]
+    cmp     rax, N_SPLIT
+    je      .split
+    cmp     rax, N_BOL
+    je      .next
+    cmp     rax, N_EOL
+    je      .next
+    cmp     rax, N_CHAR
+    je      .char
+    cmp     rax, N_CLASS
+    je      .class
+    mov     rdi, rsi
+    mov     eax, 0x01010101
+    mov     ecx, 64
+    rep     stosd
+.out:
+    ret
+.next:
+    mov     rdi, [rdi + SF_NEXT]
+    jmp     mark_first
+.split:
+    push    rdi
+    push    rsi
+    mov     rdi, [rdi + SF_NEXT]
+    call    mark_first
+    pop     rsi
+    pop     rdi
+    mov     rdi, [rdi + SF_OTHER]
+    jmp     mark_first
+.char:
+    mov     rax, [rdi + SF_A]
+    xor     ecx, ecx
+.compare:
+    cmp     [fold + rcx], al
+    jne     .differs
+    mov     byte [rsi + rcx], 1
+.differs:
+    inc     ecx
+    cmp     ecx, 256
+    jb      .compare
+    ret
+.class:
+    mov     rdi, [rdi + SF_A]
+    shl     rdi, 5
+    add     rdi, classes
+    xor     ecx, ecx
+.member:
+    bt      [rdi], ecx
+    jnc     .outside
+    mov     byte [rsi + rcx], 1
+.outside:
+    inc     ecx
+    cmp     ecx, 256
+    jb      .member
+    ret
+
+; states_exec: like regex_exec, from state r8 and with the first bytes r9
+states_exec:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    r8
+    push    r9
+    mov     qword [have_best], 0
+    xor     ebx, ebx                    ;position
+    xor     ebp, ebp                    ;states in the list
+    mov     r12, lists                  ;the list
+    mov     r13, lists + MAXSTATES * 16 ;the one for the next position
+    inc     qword [step]
+.position:
+    cmp     qword [have_best], 0
+    jne     .started                    ;later ones are of no use
+    test    rbp, rbp
+    jnz     .start
+    mov     rcx, [m_text]
+    mov     rdx, [rsp]
+    mov     rax, [m_len]
+.skip:                                  ;to where one can begin
+    cmp     rbx, rax
+    jae     .start
+    movzx   esi, byte [rcx + rbx]
+    cmp     byte [rdx + rsi], 0
+    jne     .start
+    inc     rbx
+    jmp     .skip
+.start:
+    cmp     byte [opt_x], 0
+    je      .anywhere
+    mov     rax, rbx
+    or      rax, [m_notbol]
+    jnz     .started
+.anywhere:
+    cmp     byte [opt_w], 0
+    je      .enter
+    mov     rax, rbx
+    or      rax, [m_notbol]
+    jz      .enter
+    mov     rax, [m_text]
+    movzx   eax, byte [rax + rbx - 1]
+    call    is_word_char
+    test    al, al
+    jz      .enter
+    test    rbp, rbp
+    jnz     .started
+    inc     rbx
+    cmp     rbx, [m_len]
+    jbe     .position
+    jmp     .end
+.enter:
+    mov     rdi, [rsp + 8]
+    mov     rsi, rbx
+    call    state_enter
+.started:
+    test    rbp, rbp
+    jz      .end
+    cmp     rbx, [m_len]
+    jae     .end
+    inc     qword [step]
+    mov     r15, r12                    ;read this list...
+    mov     r14, rbp
+    shl     r14, 4
+    add     r14, r12
+    mov     r12, r13                    ;...and write the other
+    mov     r13, r15
+    xor     ebp, ebp
+    mov     rax, [m_text]
+    movzx   eax, byte [rax + rbx]
+    inc     rbx
+    push    rax
+.state:
+    cmp     r15, r14
+    jae     .stepped
+    mov     rdx, [r15]
+    mov     rsi, [r15 + 8]
+    add     r15, 16
+    cmp     qword [have_best], 0
+    je      .wanted
+    cmp     rsi, [m_start]
+    ja      .state
+.wanted:
+    shl     rdx, 5
+    add     rdx, states
+    mov     rcx, [rdx + SF_TYPE]
+    mov     rax, [rsp]
+    cmp     ecx, N_CHAR
+    je      .char
+    cmp     ecx, N_ANY
+    je      .goes
+    cmp     ecx, N_CLASS
+    jne     .state
+    mov     rcx, [rdx + SF_A]
+    shl     rcx, 5
+    bt      [classes + rcx], eax
+    jc      .goes
+    jmp     .state
+.char:
+    movzx   eax, byte [fold + rax]
+    cmp     rax, [rdx + SF_A]
+    jne     .state
+.goes:
+    mov     rdi, [rdx + SF_NEXT]
+    call    state_enter
+    jmp     .state
+.stepped:
+    pop     rax
+    jmp     .position
+.end:
+    mov     rax, [m_start]
+    mov     [rx_mso], rax
+    mov     rax, [best_end]
+    mov     [rx_meo], rax
+    mov     rax, [have_best]
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; state_enter: add state rdi, and those that follow without a byte, to the
+; list r12 with length rbp, for a match that began at rsi. rbx is the position
+; now.
+state_enter:
+    mov     rax, [step]
+    cmp     [st_gen + rdi * 8], rax
+    je      .again
+    mov     [st_gen + rdi * 8], rax
+    mov     [st_slot + rdi * 4], ebp
+    mov     rax, rbp
+    shl     rax, 4
+    add     rax, r12
+    mov     [rax], rdi
+    mov     [rax + 8], rsi
+    inc     rbp
+    jmp     .follow
+.again:                                 ;only a match that began earlier counts
+    mov     eax, [st_slot + rdi * 4]
+    shl     rax, 4
+    add     rax, r12
+    cmp     [rax + 8], rsi
+    jbe     .out
+    mov     [rax + 8], rsi
+.follow:
+    shl     rdi, 5
+    add     rdi, states
+    mov     rax, [rdi + SF_TYPE]
+    cmp     eax, N_SPLIT
+    je      .split
+    cmp     eax, N_MATCH
+    je      .match
+    cmp     eax, N_BOL
+    je      .bol
+    cmp     eax, N_EOL
+    jne     .out
+    cmp     rbx, [m_len]
+    jne     .out
+.next:
+    mov     rdi, [rdi + SF_NEXT]
+    jmp     state_enter
+.bol:
+    mov     rax, rbx
+    or      rax, [m_notbol]
+    jz      .next
+.out:
+    ret
+.split:
+    push    rdi
+    mov     rdi, [rdi + SF_NEXT]
+    call    state_enter
+    pop     rdi
+    mov     rdi, [rdi + SF_OTHER]
+    jmp     state_enter
+.match:
+    cmp     rbx, [m_len]
+    je      .proper
+    cmp     byte [opt_x], 0
+    jne     .out
+    cmp     byte [opt_w], 0
+    je      .proper
+    mov     rax, [m_text]
+    movzx   eax, byte [rax + rbx]
+    call    is_word_char
+    test    al, al
+    jnz     .out
+.proper:
+    cmp     qword [have_best], 0
+    je      .better
+    cmp     rsi, [m_start]
+    ja      .out
+    jb      .better
+    cmp     rbx, [best_end]
+    jbe     .out
+.better:
+    mov     qword [have_best], 1
+    mov     [m_start], rsi
+    mov     [best_end], rbx
+    ret
+
 ; regex_exec: pattern rdi against the rdx characters at rsi, with rcx saying
-; whether the start of that text is really the start of a line.
+; whether something comes before that text, and r8 and r9 the first state and
+; the bytes that a match can begin with.
 ;   al = 1 on a match, with rx_mso and rx_meo bracketing it.
 regex_exec:
+    mov     [m_text], rsi
+    mov     [m_len], rdx
+    mov     [m_notbol], rcx
+    test    r8, r8
+    jnz     states_exec
+; What is left to do after the piece in hand is carried as a continuation,
+; which is how a group or a repeat knows where to go once its own contents
+; have matched. That takes some hundred bytes of stack for each repetition.
+    push    rbp
+    mov     rbp, rsp
+    push    rdi
+    cmp     qword [bigstack], 0
+    jne     .stack
+    mov     edi, BIGSTACK
+    call    xalloc
+    add     rax, BIGSTACK
+    mov     [bigstack], rax
+.stack:
+    pop     rdi
+    mov     rsp, [bigstack]
+    call    .tries
+    mov     rsp, rbp
+    pop     rbp
+    ret
+.tries:
     push    rbx
     push    r12
     push    r13
     mov     rbx, rdi
-    mov     [m_text], rsi
-    mov     [m_len], rdx
-    mov     [m_notbol], rcx
     xor     r12, r12
 .start:
     cmp     r12, [m_len]
@@ -2116,7 +2688,7 @@ regex_exec:
 cont_push:
     mov     rax, [conttop]
     cmp     rax, MAXCONTS
-    jae     bad_regex
+    jae     too_large
     inc     qword [conttop]
     imul    rax, rax, CT_SIZE
     add     rax, conts
@@ -2131,7 +2703,7 @@ cont_push:
 cont_push_rep:
     mov     rax, [conttop]
     cmp     rax, MAXCONTS
-    jae     bad_regex
+    jae     too_large
     inc     qword [conttop]
     imul    rax, rax, CT_SIZE
     add     rax, conts
@@ -2233,6 +2805,8 @@ rx_match:
     jmp     .step
 .gstart:
     mov     r15, [r14 + ND_A]
+    cmp     r15, MAXGROUPS              ;nothing refers to these
+    jae     .nogroup
     mov     rax, [cap_s + r15 * 8]
     push    rax
     mov     [cap_s + r15 * 8], r12
@@ -2245,6 +2819,8 @@ rx_match:
     jmp     .out
 .gend:
     mov     r15, [r14 + ND_A]
+    cmp     r15, MAXGROUPS              ;nothing refers to these
+    jae     .nogroup
     mov     rax, [cap_e + r15 * 8]
     push    rax
     mov     [cap_e + r15 * 8], r12
@@ -2255,6 +2831,9 @@ rx_match:
     pop     rax
     mov     [cap_e + r15 * 8], rax
     jmp     .out
+.nogroup:
+    mov     rbx, [r14 + ND_NEXT]
+    jmp     .step
 .backref:
     mov     r15, [r14 + ND_A]
     mov     rax, [cap_s + r15 * 8]
@@ -2503,8 +3082,8 @@ fast_match:
     jne     .nocaret
     cmp     byte [rbx], '^'
     jne     .nocaret
-    cmp     r12, [g_start]
-    jne     .nextpattern
+    test    r12, r12
+    jnz     .nextpattern
     inc     rbx
 .nocaret:
     xor     r14, r14                    ;characters matched so far
@@ -2674,7 +3253,10 @@ line_match:
     mov     rax, [g_eo]
     mov     [g_meo], rax
     mov     qword [g_rc], 0
-    jmp     .done
+    mov     al, [opt_o]                 ;does it matter which match it is?
+    or      al, [opt_x]
+    or      al, [opt_color]
+    jz      .done
 .regexes:
     xor     r12, r12
 .regex:
@@ -2709,6 +3291,8 @@ line_match:
     jz      .exec
     mov     rcx, 1
 .exec:
+    mov     r8d, [rx_entry + r12 * 4]
+    mov     r9, [rx_first + r12 * 8]
     call    regex_exec
     test    al, al
     jz      .failed
@@ -2737,13 +3321,13 @@ line_match:
 .failed:
     mov     qword [rx_rc + r12 * 8], 1
 .usecached:
+    cmp     qword [rx_rc + r12 * 8], 0
+    jne     .nextregex
     mov     rdi, [rx_so + r12 * 8]
     mov     rsi, [rx_eo + r12 * 8]
     call    match_word
     test    al, al
     jz      .nextregex
-    cmp     qword [rx_rc + r12 * 8], 0
-    jne     .nextregex
     cmp     qword [g_rc], 0
     jne     .take
     mov     rax, [rx_so + r12 * 8]
@@ -2916,14 +3500,20 @@ read_line:
     mov     [readend], rax
     jmp     .byte
 .have:
+    lea     rax, [rbx + 2]              ;the byte and a NUL after the last
+    cmp     rax, [linecap]
+    jbe     .store
+    mov     rdi, linebuf
+    mov     rsi, rax
+    call    grow
+.store:
+    mov     rax, [readpos]
     movzx   ecx, byte [readbuf + rax]
     inc     rax
     mov     [readpos], rax
-    cmp     rbx, LINECAP - 2
-    jae     .store
-    mov     [linebuf + rbx], cl
+    mov     rdx, [linebuf]
+    mov     [rdx + rbx], cl
     inc     rbx
-.store:
     cmp     cl, [delim]
     jne     .byte
 .done:
@@ -2931,13 +3521,14 @@ read_line:
     jz      .empty
     mov     r12, rbx
     mov     al, [delim]
-    cmp     [linebuf + rbx - 1], al
+    mov     rdx, [linebuf]
+    cmp     [rdx + rbx - 1], al
     jne     .noterm
     dec     rbx
 .noterm:
     mov     [g_ulen], rbx
-    mov     byte [linebuf + rbx], 0
-    mov     qword [g_line], linebuf
+    mov     byte [rdx + rbx], 0
+    mov     [g_line], rdx
     mov     rax, r12
     pop     r12
     pop     rbx
@@ -2987,9 +3578,8 @@ do_grep:
     mov     qword [g_before], 0
     mov     qword [g_new], 1
     mov     qword [barspending], 0
-    mov     qword [ctx_count], 0
     mov     qword [ctx_head], 0
-    mov     qword [ctxw], 0
+    mov     qword [ctx_tail], 0
 .line:
     call    read_line
     test    rax, rax
@@ -3017,12 +3607,20 @@ do_grep:
     jne     .checkx
     cmp     byte [opt_o], 0
     je      .checkx
-    cmp     qword [g_meo], 0
+    mov     al, [opt_v]
+    or      al, [opt_x]
+    or      al, [opt_c]
+    or      al, [opt_l]
+    or      al, [opt_L]
+    or      al, [opt_q]
+    jnz     .checkx
+    mov     rax, [g_meo]
+    cmp     rax, [g_mso]
     jne     .checkx
-    mov     rax, [g_ulen]
-    cmp     rax, [g_start]
-    jbe     .checkx
-    mov     qword [g_move], 1
+    inc     qword [g_matched]           ;it is one, though there is nothing
+    mov     qword [found], 1            ;to print
+    inc     rax
+    mov     [g_move], rax
     jmp     .advance
 .checkx:
     cmp     qword [g_rc], 0
@@ -3237,7 +3835,9 @@ do_grep:
     mov     sil, '-'
     mov     rdx, [curname]
     mov     rcx, [g_lcount]
-    xor     r8, r8
+    mov     r8, [g_offset]              ;by now that of the next line
+    sub     r8, [g_rawlen]
+    inc     r8
     mov     r9, [g_ulen]
     call    outline
     xor     r14, r14
@@ -3300,72 +3900,107 @@ do_grep:
     pop     rbx
     ret
 
-; push_context / pop_context / flush_context: the lines held back so that -B
-; can show what came before a match.
-push_context:
+; grow: make the mapping whose address and size are at rdi hold at least rsi
+; bytes
+grow:
     push    rbx
     push    r12
-    mov     rax, [ctxw]
-    mov     rcx, [g_ulen]
-    add     rcx, rax
-    inc     rcx
-    cmp     rcx, LINECAP
-    jb      .room
-    xor     rax, rax
-    mov     [ctxw], rax
-.room:
-    mov     rbx, [ctx_head]
-    add     rbx, [ctx_count]
-    and     rbx, MAXDEPTH - 1
-    mov     [ctx_off + rbx * 8], rax
-    mov     rcx, [g_ulen]
-    mov     [ctx_len + rbx * 8], rcx
-    mov     rdx, [g_offset]
-    sub     rdx, [g_rawlen]
-    mov     [ctx_boff + rbx * 8], rdx
-    lea     rdi, [ctxbuf + rax]
-    mov     rsi, [g_line]
-    mov     rdx, [g_ulen]
-    call    copy_bytes
-    mov     rax, [ctxw]
-    add     rax, [g_ulen]
-    inc     rax
-    mov     [ctxw], rax
-    inc     qword [ctx_count]
+    mov     rbx, rdi
+    mov     r12, [rbx + 8]
+    test    r12, r12
+    jnz     .double
+    mov     r12, LINECAP / 2
+.double:
+    add     r12, r12
+    cmp     r12, rsi
+    jb      .double
+    mov     rdi, [rbx]
+    test    rdi, rdi
+    jz      .first
+    mov     eax, SYS_MREMAP
+    mov     rsi, [rbx + 8]
+    mov     rdx, r12
+    mov     r10d, SLURP_MAYMOVE
+    syscall
+    cmp     rax, -4095
+    jae     slurp_oom
+    jmp     .set
+.first:
+    mov     rdi, r12
+    call    xalloc
+.set:
+    mov     [rbx], rax
+    mov     [rbx + 8], r12
     pop     r12
     pop     rbx
     ret
 
+; push_context / pop_context / flush_context: the lines held back so that -B
+; can show what came before a match.
+push_context:
+    mov     rax, [ctx_head]             ;when more than half is no longer
+    cmp     rax, LINECAP                ;needed the rest moves to the front
+    jb      .placed
+    mov     rcx, [ctx_tail]
+    sub     rcx, rax
+    cmp     rcx, rax
+    ja      .placed
+    mov     rdi, [ctxbuf]
+    lea     rsi, [rdi + rax]
+    mov     [ctx_tail], rcx
+    mov     qword [ctx_head], 0
+    rep     movsb
+.placed:
+    mov     rsi, [ctx_tail]
+    add     rsi, [g_ulen]
+    add     rsi, 16
+    cmp     rsi, [ctxcap]
+    jbe     .room
+    mov     rdi, ctxbuf
+    call    grow
+.room:
+    mov     rdi, [ctxbuf]
+    add     rdi, [ctx_tail]
+    mov     rcx, [g_ulen]
+    mov     [rdi], rcx
+    mov     rax, [g_offset]
+    sub     rax, [g_rawlen]
+    mov     [rdi + 8], rax
+    add     rdi, 16
+    lea     rax, [rcx + 16]
+    add     [ctx_tail], rax
+    mov     rsi, [g_line]
+    rep     movsb
+    ret
+
 pop_context:
-    mov     rax, [ctx_head]
-    inc     rax
-    and     rax, MAXDEPTH - 1
-    mov     [ctx_head], rax
-    dec     qword [ctx_count]
+    mov     rax, [ctxbuf]
+    mov     rcx, [ctx_head]
+    add     rcx, [rax + rcx]
+    add     rcx, 16
+    mov     [ctx_head], rcx
     ret
 
 flush_context:
     push    rbx
-    push    r12
 .entry:
-    cmp     qword [ctx_count], 0
-    je      .out
     mov     rbx, [ctx_head]
-    mov     rdi, ctxbuf
-    add     rdi, [ctx_off + rbx * 8]
+    cmp     rbx, [ctx_tail]
+    jae     .out
+    add     rbx, [ctxbuf]
+    lea     rdi, [rbx + 16]
     mov     sil, '-'
     mov     rdx, [curname]
     mov     rcx, [g_lcount]
     sub     rcx, [g_before]
-    mov     r8, [ctx_boff + rbx * 8]
+    mov     r8, [rbx + 8]
     inc     r8
-    mov     r9, [ctx_len + rbx * 8]
+    mov     r9, [rbx]
     call    outline
     call    pop_context
     dec     qword [g_before]
     jmp     .entry
 .out:
-    pop     r12
     pop     rbx
     ret
 
@@ -3511,11 +4146,6 @@ run_grep:
     mov     rax, [opt_C]
     mov     [opt_B], rax
 .havebefore:
-    mov     rax, [opt_B]
-    cmp     rax, MAXDEPTH - 1
-    jbe     .boundedb
-    mov     qword [opt_B], MAXDEPTH - 1
-.boundedb:
     xor     eax, eax
     cmp     byte [opt_z], 0
     jne     .havedelim
@@ -4192,10 +4822,16 @@ out_flush:
     mov     rdx, [outlen]
     test    rdx, rdx
     jz      .out
+    mov     rsi, outbuf
+.write:
     mov     rax, SYS_WRITE
     mov     rdi, STDOUT_FILENO
-    mov     rsi, outbuf
     syscall
+    test    rax, rax
+    jle     .failed
+    add     rsi, rax
+    sub     rdx, rax
+    jnz     .write
     mov     qword [outlen], 0
 .out:
     pop     rdx
@@ -4203,3 +4839,6 @@ out_flush:
     pop     rdi
     pop     rcx
     ret
+.failed:
+    write   STDERR_FILENO, e_write, e_write_l
+    exit    2
