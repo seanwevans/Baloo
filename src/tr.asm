@@ -1,279 +1,492 @@
-; src/tr.asm -- tr(1): translate, delete (-d), squeeze (-s) or truncate (-t)
-; characters from stdin to stdout. Sets are treated as literal byte lists
-; (ranges/classes are not implemented).
+; src/tr.asm -- tr(1): translate, squeeze or delete bytes.
+; Usage: tr [-cCst] SET1 SET2       translate, then squeeze with -s
+;        tr -d [-cC] SET1           delete
+;        tr -s [-cC] SET1           squeeze repeats
+;        tr -ds [-cC] SET1 SET2     delete SET1, then squeeze SET2
+;   -c, -C  use the complement of SET1
+;   -t      cut SET1 to the length of SET2 instead of padding SET2
+;
+; Sets understand ranges (a-z), classes ([:alpha:] and the rest), equivalence
+; classes ([=a=]), repeats in SET2 ([x*3], [x*]), and the escapes \NNN \\ \a \b
+; \f \n \r \t \v. Everything works on single bytes, as in the C locale.
 
     %include "include/sysdefs.inc"
 
-    %define IOBUF 65536
+    %define PROG "tr"
+
+    %include "include/util.inc"
+
+    %define SET_CAP 8192                ;expanded sets; only 256 can matter
+    %define BUFFER_SIZE 65536
 
 section .bss
-    inbuf       resb IOBUF
-    outbuf      resb IOBUF
-    outpos      resq 1
-    char_map    resb 256                ;translation table
-    del_set     resb 256                ;bytes to delete
-    sq_set      resb 256                ;bytes to squeeze
-    set1        resb 256
-    set2        resb 256
+    buffer      resb BUFFER_SIZE
+    outbuf      resb BUFFER_SIZE
+    set1        resb SET_CAP
+    set2        resb SET_CAP
     set1_len    resq 1
     set2_len    resq 1
-    d_flag      resb 1
-    s_flag      resb 1
-    t_flag      resb 1
-    xlat_flag   resb 1                  ;translation table in use
+    member      resb 256                ;1 for each byte in SET1 (or not, -c)
+    squeeze     resb 256                ;1 for each byte -s applies to
+    map         resb 256
+    opt_c       resb 1
+    opt_d       resb 1
+    opt_s       resb 1
+    opt_t       resb 1
+    is_set2     resb 1
 
-section .data
-    usage_msg   db "Usage: tr [-dst] SET1 [SET2]", 10
-    usage_len   equ $ - usage_msg
+section .rodata
+    optstring   db "cCdst", 0
+
+; name, then inclusive ranges, ended by a range that runs backwards
+class_table:
+    db "alnum:]", 0, "09AZaz", 1, 0
+    db "alpha:]", 0, "AZaz", 1, 0
+    db "blank:]", 0, 9, 9, 32, 32, 1, 0
+    db "cntrl:]", 0, 0, 31, 127, 127, 1, 0
+    db "digit:]", 0, "09", 1, 0
+    db "graph:]", 0, 33, 126, 1, 0
+    db "lower:]", 0, "az", 1, 0
+    db "print:]", 0, 32, 126, 1, 0
+    db "punct:]", 0, 33, 47, 58, 64, 91, 96, 123, 126, 1, 0
+    db "space:]", 0, 9, 13, 32, 32, 1, 0
+    db "upper:]", 0, "AZ", 1, 0
+    db "xdigit:]", 0, "09AFaf", 1, 0
+    db 0
 
 section .text
-global      _start
+global _start
 
 _start:
-;identity translation table, empty delete/squeeze sets
-    xor         rcx, rcx
-.init:
-    mov         [char_map + rcx], cl
-    mov         byte [del_set + rcx], 0
-    mov         byte [sq_set + rcx], 0
-    inc         rcx
-    cmp         rcx, 256
-    jl          .init
-    mov         byte [d_flag], 0
-    mov         byte [s_flag], 0
-    mov         byte [t_flag], 0
-    mov         byte [xlat_flag], 0
-    mov         qword [outpos], 0
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    mov     rcx, opt_c
+    cmp     al, 'c'
+    je      .set
+    cmp     al, 'C'
+    je      .set
+    mov     rcx, opt_d
+    cmp     al, 'd'
+    je      .set
+    mov     rcx, opt_s
+    cmp     al, 's'
+    je      .set
+    mov     rcx, opt_t
+    cmp     al, 't'
+    jne     .usage
+.set:
+    mov     byte [rcx], 1
+    jmp     .options
 
-    mov         r12, [rsp]              ;argc
-    lea         r13, [rsp + 16]         ;&argv[1]
-    dec         r12                     ;operand count
+.parsed:
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+    mov     rsi, rax
+    mov     rdi, set1
+    call    expand_set
+    mov     [set1_len], rax
+    call    next_arg
+    mov     rbx, rax                    ;SET2, or 0
+    test    rax, rax
+    jz      .one
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    cmp     byte [opt_d], 0             ;-d takes a second set only with -s
+    je      .two
+    cmp     byte [opt_s], 0
+    je      .usage
+    jmp     .two
+.one:
+    mov     al, [opt_d]
+    cmp     al, [opt_s]                 ;one set: exactly one of -d and -s
+    je      .usage
+.two:
 
-opt_loop:
-    cmp         r12, 0
-    je          show_usage
-    mov         rdi, [r13]
-    cmp         byte [rdi], '-'
-    jne         have_set1
-    cmp         byte [rdi + 1], 0
-    je          have_set1               ;lone "-" is not an option
-    inc         rdi
-.char:
-    movzx       eax, byte [rdi]
-    test        al, al
-    je          .next
-    cmp         al, 'd'
-    je          .sd
-    cmp         al, 's'
-    je          .ss
-    cmp         al, 't'
-    je          .st
-    jmp         show_usage
-.sd:
-    mov         byte [d_flag], 1
-    inc         rdi
-    jmp         .char
-.ss:
-    mov         byte [s_flag], 1
-    inc         rdi
-    jmp         .char
-.st:
-    mov         byte [t_flag], 1
-    inc         rdi
-    jmp         .char
-.next:
-    add         r13, 8
-    dec         r12
-    jmp         opt_loop
+; membership of SET1, complemented on request
+    mov     rsi, set1
+    mov     rcx, [set1_len]
+    mov     rdi, member
+    call    mark
+    cmp     byte [opt_c], 0
+    je      .marked
+    xor     ecx, ecx
+    xor     edx, edx
+.complement:                            ;SET1 becomes the other bytes, in order
+    xor     byte [member + rcx], 1
+    jz      .outside
+    mov     [set1 + rdx], cl
+    inc     edx
+.outside:
+    inc     ecx
+    cmp     ecx, 256
+    jb      .complement
+    mov     [set1_len], rdx
+.marked:
 
-have_set1:
-    cmp         r12, 0
-    je          show_usage
-    mov         rdi, [r13]
-    mov         rsi, set1
-    call        copy_set
-    mov         [set1_len], rax
-    add         r13, 8
-    dec         r12
+    xor     ecx, ecx
+.identity:
+    mov     [map + rcx], cl
+    inc     ecx
+    cmp     ecx, 256
+    jb      .identity
 
-    mov         qword [set2_len], 0
-    cmp         r12, 0
-    je          .no_set2
-    mov         rdi, [r13]
-    mov         rsi, set2
-    call        copy_set
-    mov         [set2_len], rax
-.no_set2:
-;require a second set unless -d/-s/-t was given
-    cmp         qword [set2_len], 0
-    jne         setup
-    cmp         byte [d_flag], 1
-    je          setup
-    cmp         byte [s_flag], 1
-    je          setup
-    cmp         byte [t_flag], 1
-    je          setup
-    jmp         show_usage
+    test    rbx, rbx
+    jz      .only_set1
+    mov     byte [is_set2], 1
+    mov     rsi, rbx
+    mov     rdi, set2
+    call    expand_set
+    mov     [set2_len], rax
+    cmp     byte [opt_d], 0
+    jne     .squeeze_set2
 
-setup:
-;-t truncates SET1 to the length of SET2
-    cmp         byte [t_flag], 1
-    jne         .no_trunc
-    mov         rax, [set2_len]
-    test        rax, rax
-    jz          .no_trunc
-    cmp         [set1_len], rax
-    jle         .no_trunc
-    mov         [set1_len], rax
-.no_trunc:
-;build the translation table when a SET2 exists and we are not deleting
-    cmp         qword [set2_len], 0
-    je          .delmap
-    cmp         byte [d_flag], 1
-    je          .delmap
-    mov         byte [xlat_flag], 1
-    xor         rcx, rcx
-.xl:
-    cmp         rcx, [set1_len]
-    jge         .delmap
-    mov         rbx, rcx                ;index into SET2 (extend with last)
-    cmp         rbx, [set2_len]
-    jl          .have_j
-    mov         rbx, [set2_len]
-    dec         rbx
-.have_j:
-    movzx       rax, byte [set1 + rcx]
-    movzx       rdx, byte [set2 + rbx]
-    mov         [char_map + rax], dl
-    inc         rcx
-    jmp         .xl
-.delmap:
-    cmp         byte [d_flag], 1
-    jne         .sqmap
-    xor         rcx, rcx
-.dl:
-    cmp         rcx, [set1_len]
-    jge         .sqmap
-    movzx       rax, byte [set1 + rcx]
-    mov         byte [del_set + rax], 1
-    inc         rcx
-    jmp         .dl
-.sqmap:
-    cmp         byte [s_flag], 1
-    jne         run
-;squeeze set is SET2 when present, otherwise SET1
-    mov         rsi, set1
-    mov         rdx, [set1_len]
-    cmp         qword [set2_len], 0
-    je          .sq_have
-    mov         rsi, set2
-    mov         rdx, [set2_len]
-.sq_have:
-    xor         rcx, rcx
-.sl:
-    cmp         rcx, rdx
-    jge         run
-    movzx       rax, byte [rsi + rcx]
-    mov         byte [sq_set + rax], 1
-    inc         rcx
-    jmp         .sl
+; build the translation table
+    mov     rcx, [set1_len]
+    mov     rdx, [set2_len]
+    test    rdx, rdx
+    jnz     .nonempty
+    cmp     byte [opt_t], 0
+    jne     .squeeze_set2
+    test    rcx, rcx
+    jz      .squeeze_set2
+    die     1, "when not truncating set1, string2 must be non-empty"
+.nonempty:
+    cmp     rcx, rdx
+    jbe     .pair
+    cmp     byte [opt_t], 0
+    jne     .cut
+    mov     al, [set2 + rdx - 1]        ;repeat the last byte of SET2
+.pad:
+    mov     [set2 + rdx], al
+    inc     rdx
+    cmp     rdx, rcx
+    jb      .pad
+    jmp     .pair
+.cut:
+    mov     rcx, rdx
+.pair:
+    xor     r8d, r8d
+.mapping:
+    cmp     r8, rcx
+    jae     .squeeze_set2
+    movzx   eax, byte [set1 + r8]
+    mov     dl, [set2 + r8]
+    mov     [map + rax], dl
+    inc     r8
+    jmp     .mapping
+.squeeze_set2:
+    cmp     byte [opt_s], 0
+    je      .copy
+    mov     rsi, set2
+    mov     rcx, [set2_len]
+    mov     rdi, squeeze
+    call    mark
+    jmp     .copy
+.only_set1:
+    cmp     byte [opt_s], 0
+    je      .copy
+    mov     rsi, member
+    mov     rdi, squeeze
+    mov     ecx, 256
+    rep     movsb
 
-run:
-    mov         r15, -1                 ;last byte written (for squeeze)
+.copy:
+    mov     r14d, -1                    ;last byte written
+    movzx   r15d, byte [opt_d]
 .read:
-    mov         rax, SYS_READ
-    mov         rdi, STDIN_FILENO
-    mov         rsi, inbuf
-    mov         rdx, IOBUF
+    xor     eax, eax
+    xor     edi, edi
+    mov     rsi, buffer
+    mov     edx, BUFFER_SIZE
     syscall
-    cmp         rax, 0
-    jle         .eof
-    mov         r14, rax                ;bytes read
-    xor         rbx, rbx                ;index
+    cmp     rax, -EINTR
+    je      .read
+    test    rax, rax
+    jz      .done
+    js      .unreadable
+    mov     r12, rax
+    xor     ebx, ebx
+    xor     r13d, r13d                  ;bytes in outbuf
 .byte:
-    cmp         rbx, r14
-    jge         .read
-    movzx       rax, byte [inbuf + rbx]
-    inc         rbx
-;delete?
-    cmp         byte [d_flag], 1
-    jne         .translate
-    cmp         byte [del_set + rax], 1
-    je          .byte                   ;deleted
+    movzx   eax, byte [buffer + rbx]
+    test    r15d, r15d
+    jz      .translate
+    cmp     byte [member + rax], 0
+    jne     .skip
 .translate:
-    cmp         byte [xlat_flag], 1
-    jne         .have_c
-    movzx       rax, byte [char_map + rax]
-.have_c:
-;squeeze?
-    cmp         byte [s_flag], 1
-    jne         .emit
-    cmp         byte [sq_set + rax], 1
-    jne         .emit
-    cmp         rax, r15
-    je          .byte                   ;squeezed repeat
+    movzx   eax, byte [map + rax]
+    cmp     eax, r14d
+    jne     .emit
+    cmp     byte [squeeze + rax], 0
+    jne     .skip
 .emit:
-    mov         r15, rax
-    call        put_byte
-    jmp         .byte
-.eof:
-    call        flush
-    exit        0
-
-; put_byte: append al-ish (rax low byte) to outbuf, flushing when full
-put_byte:
-    mov         rcx, [outpos]
-    mov         [outbuf + rcx], al
-    inc         rcx
-    mov         [outpos], rcx
-    cmp         rcx, IOBUF
-    jl          .ok
-    call        flush
-.ok:
-    ret
-
-; flush: write and reset outbuf (preserves the working registers)
-flush:
-    push        rax
-    push        rbx
-    push        rcx
-    push        rdx
-    push        rsi
-    push        rdi
-    push        r11
-    mov         rdx, [outpos]
-    test        rdx, rdx
-    jz          .empty
-    mov         rax, SYS_WRITE
-    mov         rdi, STDOUT_FILENO
-    mov         rsi, outbuf
-    syscall
-    mov         qword [outpos], 0
-.empty:
-    pop         r11
-    pop         rdi
-    pop         rsi
-    pop         rdx
-    pop         rcx
-    pop         rbx
-    pop         rax
-    ret
-
-; copy_set: rdi -> NUL-terminated arg, rsi -> dest (max 255); returns length
-copy_set:
-    xor         rcx, rcx
-.loop:
-    mov         al, [rdi + rcx]
-    test        al, al
-    je          .done
-    mov         [rsi + rcx], al
-    inc         rcx
-    cmp         rcx, 255
-    jl          .loop
+    mov     r14d, eax
+    mov     [outbuf + r13], al
+    inc     r13
+.skip:
+    inc     rbx
+    cmp     rbx, r12
+    jb      .byte
+    mov     edi, STDOUT_FILENO
+    mov     rsi, outbuf
+    mov     rdx, r13
+    call    write_all
+    jnc     .read
+    jmp     out_failed
+.unreadable:
+    xor     edi, edi
+    call    warn_errno
+    finish  1
 .done:
-    mov         rax, rcx
+    finish  0
+.usage:
+    usage   1, "tr [-cdst] SET1 [SET2]"
+
+; mark: set rdi[b] for each of the rcx bytes b at rsi
+mark:
+    test    rcx, rcx
+    jz      .out
+    movzx   eax, byte [rsi]
+    mov     byte [rdi + rax], 1
+    inc     rsi
+    dec     rcx
+    jmp     mark
+.out:
     ret
 
-show_usage:
-    write       STDERR_FILENO, usage_msg, usage_len
-    exit        1
+; get_char: take one possibly escaped byte from rsi -> al
+get_char:
+    movzx   eax, byte [rsi]
+    inc     rsi
+    cmp     al, '\'
+    jne     .out
+    movzx   ecx, byte [rsi]
+    test    cl, cl                      ;a lone backslash at the end is itself
+    jz      .out
+    inc     rsi
+    mov     edx, ecx
+    sub     edx, '0'
+    cmp     edx, 7
+    jbe     .octal
+    mov     al, 7
+    cmp     cl, 'a'
+    je      .out
+    mov     al, 8
+    cmp     cl, 'b'
+    je      .out
+    mov     al, 12
+    cmp     cl, 'f'
+    je      .out
+    mov     al, 10
+    cmp     cl, 'n'
+    je      .out
+    mov     al, 13
+    cmp     cl, 'r'
+    je      .out
+    mov     al, 9
+    cmp     cl, 't'
+    je      .out
+    mov     al, 11
+    cmp     cl, 'v'
+    je      .out
+    mov     al, cl
+.out:
+    ret
+.octal:
+    mov     eax, edx
+    mov     r8d, 2                      ;up to two more digits
+.digit:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 7
+    ja      .out
+    lea     edx, [rcx + rax*8]
+    cmp     edx, 255
+    ja      .out
+    mov     eax, edx
+    inc     rsi
+    dec     r8d
+    jnz     .digit
+    ret
+
+; expand_set: write out the set at rsi to rdi -> rax = its length
+expand_set:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi                    ;start
+    xor     r12d, r12d                  ;length so far
+.next:
+    mov     al, [rsi]
+    test    al, al
+    jz      .done
+    cmp     al, '['
+    jne     .plain
+    cmp     byte [rsi + 1], ':'
+    je      .class
+    cmp     byte [rsi + 1], '='
+    je      .equiv
+    cmp     byte [is_set2], 0
+    je      .plain
+    mov     r13, rsi                    ;"[c*N]"?
+    inc     rsi
+    cmp     byte [rsi], 0
+    je      .not_repeat
+    call    get_char
+    cmp     byte [rsi], '*'
+    jne     .not_repeat
+    inc     rsi
+    mov     r8d, 10
+    cmp     byte [rsi], '0'
+    jne     .radix
+    mov     r8d, 8
+.radix:
+    xor     edx, edx
+.count:
+    movzx   ecx, byte [rsi]
+    cmp     cl, ']'
+    je      .repeat
+    sub     ecx, '0'
+    cmp     ecx, r8d
+    jae     .not_repeat
+    imul    edx, r8d
+    add     edx, ecx
+    cmp     edx, 256
+    jbe     .small
+    mov     edx, 256                    ;more can make no difference
+.small:
+    inc     rsi
+    jmp     .count
+.repeat:
+    inc     rsi
+    test    edx, edx
+    jnz     .fill
+    mov     rdx, [set1_len]             ;"[c*]": as many as SET1 still needs
+    sub     rdx, r12
+    push    rsi                         ;less what follows it in SET2
+    mov     r9b, al
+    xor     ecx, ecx
+.tail:
+    cmp     byte [rsi], 0
+    je      .tailed
+    push    rcx
+    push    rdx
+    call    get_char
+    pop     rdx
+    pop     rcx
+    inc     ecx
+    jmp     .tail
+.tailed:
+    pop     rsi
+    mov     al, r9b
+    sub     rdx, rcx
+    jle     .next
+.fill:
+    call    .put
+    dec     rdx
+    jnz     .fill
+    jmp     .next
+.not_repeat:
+    mov     rsi, r13
+
+.plain:
+    call    get_char
+    cmp     byte [rsi], '-'
+    jne     .single
+    cmp     byte [rsi + 1], 0
+    je      .single
+    inc     rsi
+    movzx   r13d, al
+    call    get_char
+    movzx   ecx, al
+    cmp     ecx, r13d
+    jb      .backwards
+    mov     edx, ecx
+.range:
+    mov     eax, r13d
+    call    .put
+    inc     r13d
+    cmp     r13d, edx
+    jbe     .range
+    jmp     .next
+.single:
+    call    .put
+    jmp     .next
+.equiv:                                 ;"[=c=]"
+    mov     r13, rsi
+    add     rsi, 2
+    cmp     byte [rsi], 0
+    je      .as_is
+    call    get_char
+    cmp     word [rsi], "=]"
+    jne     .as_is
+    add     rsi, 2
+    jmp     .single
+.as_is:
+    mov     rsi, r13
+    jmp     .plain
+
+.class:
+    add     rsi, 2
+    mov     r13, class_table
+.try:
+    cmp     byte [r13], 0
+    je      .unknown
+    xor     ecx, ecx
+.cmp:
+    mov     al, [r13 + rcx]
+    test    al, al
+    jz      .matched
+    cmp     al, [rsi + rcx]
+    jne     .other
+    inc     ecx
+    jmp     .cmp
+.other:
+    inc     r13                         ;past the name...
+    cmp     byte [r13 - 1], 0
+    jne     .other
+.ranges:                                ;...and its ranges
+    mov     al, [r13]
+    cmp     al, [r13 + 1]
+    lea     r13, [r13 + 2]
+    jbe     .ranges
+    jmp     .try
+.matched:
+    add     rsi, rcx
+    lea     r13, [r13 + rcx + 1]
+.span:
+    movzx   eax, byte [r13]
+    movzx   edx, byte [r13 + 1]
+    add     r13, 2
+    cmp     eax, edx
+    ja      .next
+.member:
+    call    .put
+    inc     eax
+    cmp     eax, edx
+    jbe     .member
+    jmp     .span
+.done:
+    mov     rax, r12
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.put:
+    cmp     r12, SET_CAP - 256
+    jae     .long
+    mov     [rbx + r12], al
+    inc     r12
+    ret
+.long:
+    die     1, "set too long"
+.unknown:
+    die     1, "invalid character class"
+.backwards:
+    die     1, "range endpoints are in reverse order"
