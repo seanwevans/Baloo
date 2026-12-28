@@ -44,7 +44,6 @@ section .bss
     lbuf        resb PATHCAP
     restbuf     resb RESTCAP
     newrest     resb RESTCAP
-    msgbuf      resb PATHCAP + 128
     statbuf     resb 160
     args        resq MAXARGS
     nargs       resq 1
@@ -596,12 +595,11 @@ relpath:
 warn:
     push    rbx
     push    rdi
-    mov     rdi, msgbuf
     mov     rsi, pfx_msg
-    mov     rcx, pfx_len
-    rep     movsb
+    mov     rdx, pfx_len
+    call    err_bytes
     pop     rsi
-    call    append_str
+    call    err_text
     mov     rsi, e_other
     cmp     qword [fail_errno], ENOENT
     jne     .notdir
@@ -617,26 +615,23 @@ warn:
     jne     .emit
     mov     rsi, e_loop
 .emit:
-    call    append_str
-    mov     rdx, rdi
-    mov     rsi, msgbuf
-    sub     rdx, rsi
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    syscall
+    call    err_text
     pop     rbx
     ret
 
-; append_str: copy the NUL-terminated string at rsi to rdi, advancing rdi.
-append_str:
-    mov     al, [rsi]
-    test    al, al
-    jz      .out
-    mov     [rdi], al
-    inc     rdi
-    inc     rsi
-    jmp     append_str
-.out:
+; err_text: the NUL-terminated string at rsi to standard error; err_bytes: rdx
+; bytes there.
+err_text:
+    xor     edx, edx
+.length:
+    cmp     byte [rsi + rdx], 0
+    je      err_bytes
+    inc     rdx
+    jmp     .length
+err_bytes:
+    mov     eax, SYS_WRITE
+    mov     edi, STDERR_FILENO
+    syscall
     ret
 
 ; copy_path: copy the NUL-terminated path at rsi to rdi.
