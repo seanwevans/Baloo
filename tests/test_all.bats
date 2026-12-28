@@ -1216,10 +1216,6 @@ sys.exit(r.returncode)
   assert_output "$(printf 'a\nb\nc')"
 }
 
-@test "unalias — removes an alias" {
-  skip "standalone unalias has no shell context; exits 1"
-}
-
 @test "uniq — collapses adjacent duplicates" {
   run bash -c "printf 'x\nx\ny\n' | '$BIN/uniq'"
   assert_success
