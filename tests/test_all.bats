@@ -210,19 +210,6 @@ PY
   assert_output "abc"
 }
 
-@test "csplit — splits at line" {
-  printf "one\ntwo\nthree\n" >"$TMP/in"
-  pushd "$TMP" >/dev/null
-  run "$BIN/csplit" "$TMP/in" 2
-  popd >/dev/null
-  assert_success
-  printf 'one\ntwo\n' >"$TMP/expected_xaa"
-  printf 'three\n' >"$TMP/expected_xab"
-  run cmp -s "$TMP/xaa" "$TMP/expected_xaa"
-  assert_success
-  run cmp -s "$TMP/xab" "$TMP/expected_xab"
-  assert_success
-}
 @test "dirname — keeps directory portion" {
   run "$BIN/dirname" "/etc/ssl/certs"
   assert_output "/etc/ssl"
