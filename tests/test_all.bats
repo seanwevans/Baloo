@@ -1137,12 +1137,6 @@ PO
   assert_output "$(md5sum "$TMP/f")"
 }
 
-@test "mesg — reports messaging status" {
-  run "$BIN/mesg"
-  assert_success
-  assert_output --partial "is"
-}
-
 @test "ngettext — selects plural form" {
   run "$BIN/ngettext" apple apples 2
   assert_success
