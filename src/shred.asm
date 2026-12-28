@@ -1,121 +1,278 @@
-; src/shred.asm
+; src/shred.asm -- shred(1): overwrite files so that it is hard to recover them.
+; Usage: shred [-fuvz] [-n PASSES] FILE...
+;   -n  how often to write random data, 3 times by default
+;   -z  write zeros at the end, to hide that
+;   -u  remove the files afterwards
+;   -f  make files writable if they are not
+;   -v  show what is done
+;
+; This only helps where a file system writes data in place. Files keep their
+; length. Each pass is written out to the device before the next one starts.
 
     %include "include/sysdefs.inc"
 
-section .bss
-    stat_buf    resb 144                ;buffer for stat
-    zero_buf    resb 4096               ;4k zero buffer
-    path_ptr    resq 1                  ;file path pointer
-    del_flag    resb 1                  ;delete flag
+    %define PROG "shred"
 
-section .data
-    usage_msg   db "Usage: shred [-u] FILE", 10
-    usage_len   equ $ - usage_msg
-    err_open    db "Error: open", 10
-    err_open_len equ $ - err_open
-    err_write   db "Error: write", 10
-    err_write_len equ $ - err_write
-    err_unlink  db "Error: unlink", 10
-    err_unlink_len equ $ - err_unlink
+    %include "include/util.inc"
+    %include "include/permute.inc"
+
+    %define SYS_FSTAT_ID 5
+    %define SYS_LSEEK_ID 8
+    %define SYS_FSYNC_ID 74
+    %define SYS_IOCTL_ID 16
+    %define SYS_GETRANDOM_ID 318
+    %define BLKGETSIZE64 0x80081272
+    %define S_IFMT 0xF000
+    %define S_IFREG 0x8000
+    %define CAP 65536
+
+section .bss
+    buffer      resb CAP
+    stat_buf    resb 144
+    size        resq 1
+    passes      resq 1
+    opt_f       resb 1
+    opt_u       resb 1
+    opt_v       resb 1
+    opt_z       resb 1
+    status      resb 1
+
+section .rodata
+    optstring   db "fn:uvz", 0
+    m_pass      db ": pass ", 0
+    m_of        db " of ", 0
+    m_random    db " (random)", 10, 0
+    m_zero      db " (zeros)", 10, 0
+    m_removed   db ": removed", 10, 0
 
 section .text
 global _start
 
+; r12 = file name, r13 = descriptor, r14 = pass, r15 = number of passes
 _start:
-    pop rcx                             ;argc
-    pop rdi                             ;argv[0]
-    dec rcx
-    cmp rcx, 1
-    jl usage
+    args_init
+    mov     qword [passes], 3
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    test    al, al
+    jz      .parsed
+    mov     rcx, opt_f
+    cmp     al, 'f'
+    je      .flag
+    mov     rcx, opt_u
+    cmp     al, 'u'
+    je      .flag
+    mov     rcx, opt_v
+    cmp     al, 'v'
+    je      .flag
+    mov     rcx, opt_z
+    cmp     al, 'z'
+    je      .flag
+    cmp     al, 'n'
+    jne     .usage
+    mov     rdi, [opt_arg]
+    call    parse_uint
+    jc      .badnumber
+    mov     [passes], rax
+    jmp     .options
+.flag:
+    mov     byte [rcx], 1
+    jmp     .options
+.parsed:
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+.file:
+    mov     r12, rax
+    call    shred
+    jns     .next
+    mov     rdi, r12
+    call    warn_errno
+    mov     byte [status], 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.badnumber:
+    die     1, "invalid number of passes"
+.usage:
+    usage   1, "shred [-fuvz] [-n PASSES] FILE..."
 
-    mov byte [del_flag], 0
-
-    cmp rcx, 2
-    jne .single
-
-; two args possible, check for -u
-    pop rdi                             ;arg1
-    cmp byte [rdi], '-'
-    jne usage
-    cmp byte [rdi+1], 'u'
-    jne usage
-    cmp byte [rdi+2], 0
-    jne usage
-    mov byte [del_flag], 1
-    pop rdi                             ;filename
-    mov [path_ptr], rdi
-    jmp shred_file
-
-.single:
-    pop rdi                             ;filename
-    mov [path_ptr], rdi
-
-shred_file:
-; open file for writing
-    mov rax, SYS_OPEN
-    mov rsi, O_WRONLY
-    xor rdx, rdx
+; shred: do that to the file r12. SF set, and rax = errno, when it fails.
+shred:
+    mov     eax, SYS_OPEN
+    mov     rdi, r12
+    mov     esi, O_WRONLY | 0x100       ;O_NOCTTY
     syscall
-    cmp rax, 0
-    jl open_error
-    mov r12, rax                        ;fd
-
-; stat file to get size
-    mov rax, SYS_STAT
-    mov rdi, [path_ptr]
-    mov rsi, stat_buf
+    cmp     rax, -EACCES
+    jne     .opened
+    cmp     byte [opt_f], 0
+    je      .opened
+    mov     eax, SYS_CHMOD
+    mov     rdi, r12
+    mov     esi, 0o200
     syscall
-    cmp rax, 0
-    jl close_error
-    mov rbx, [stat_buf + 48]            ;file size
-
-write_loop:
-    cmp rbx, 0
-    je done_writing
-    mov rdx, 4096
-    cmp rbx, 4096
-    jbe .partial
-    jmp .do_write
-.partial:
-    mov rdx, rbx
-.do_write:
-    mov rax, SYS_WRITE
-    mov rdi, r12
-    mov rsi, zero_buf
+    mov     eax, SYS_OPEN
+    mov     rdi, r12
+    mov     esi, O_WRONLY
     syscall
-    cmp rax, 0
-    jl close_error
-    sub rbx, rax
-    jmp write_loop
-
-done_writing:
-    mov rax, SYS_CLOSE
-    mov rdi, r12
+.opened:
+    test    rax, rax
+    js      .out
+    mov     r13, rax
+    mov     eax, SYS_FSTAT_ID
+    mov     rdi, r13
+    mov     rsi, stat_buf
     syscall
-
-    cmp byte [del_flag], 1
-    jne exit_success
-    mov rax, SYS_UNLINK
-    mov rdi, [path_ptr]
+    test    rax, rax
+    js      .close
+    mov     rax, [stat_buf + 48]
+    mov     [size], rax
+    mov     eax, [stat_buf + 24]
+    and     eax, S_IFMT
+    cmp     eax, S_IFREG
+    je      .sized
+    cmp     eax, 0x6000                 ;a block device
+    mov     rax, -22                    ;EINVAL
+    jne     .close
+    mov     eax, SYS_IOCTL_ID
+    mov     rdi, r13
+    mov     esi, BLKGETSIZE64
+    mov     rdx, size
     syscall
-    cmp rax, 0
-    jl unlink_error
+    test    rax, rax
+    js      .close
+.sized:
+    movzx   r15d, byte [opt_z]
+    add     r15, [passes]
+    xor     r14d, r14d
+.pass:
+    cmp     r14, r15
+    jae     .written
+    inc     r14
+    call    overwrite
+    test    rax, rax
+    jns     .pass
+.close:
+    push    rax
+    mov     eax, SYS_CLOSE
+    mov     rdi, r13
+    syscall
+    pop     rax
+    test    rax, rax
+.out:
+    ret
+.written:
+    mov     eax, SYS_CLOSE
+    mov     rdi, r13
+    syscall
+    test    rax, rax
+    js      .out
+    cmp     byte [opt_u], 0
+    je      .done
+    mov     eax, SYS_UNLINK
+    mov     rdi, r12
+    syscall
+    test    rax, rax
+    js      .out
+    cmp     byte [opt_v], 0
+    je      .done
+    mov     rsi, m_removed
+    call    note
+.done:
+    xor     eax, eax
+    ret
 
-exit_success:
-    exit 0
+; note: write the name of the file and the string rsi to standard error
+note:
+    push    rsi
+    mov     rsi, .program
+    call    err_str
+    mov     rsi, r12
+    call    err_str
+    pop     rsi
+    jmp     err_str
+.program:
+    db PROG, ": ", 0
 
-usage:
-    write STDERR_FILENO, usage_msg, usage_len
-    exit 1
-
-open_error:
-    write STDERR_FILENO, err_open, err_open_len
-    exit 1
-
-close_error:
-    write STDERR_FILENO, err_write, err_write_len
-    exit 1
-
-unlink_error:
-    write STDERR_FILENO, err_unlink, err_unlink_len
-    exit 1
+; overwrite: pass r14 -> rax = 0 or -errno
+overwrite:
+    push    rbx
+    cmp     byte [opt_v], 0
+    je      .start
+    mov     rsi, m_pass
+    call    note
+    mov     rax, r14
+    call    .number
+    mov     rsi, m_of
+    call    err_str
+    mov     rax, r15
+    call    .number
+    mov     rsi, m_random
+    cmp     r14, [passes]
+    jbe     .kind
+    mov     rsi, m_zero
+.kind:
+    call    err_str
+.start:
+    mov     eax, SYS_LSEEK_ID
+    mov     rdi, r13
+    xor     esi, esi
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .out
+    cmp     r14, [passes]
+    jbe     .random
+    mov     rdi, buffer
+    mov     ecx, CAP
+    xor     eax, eax
+    rep     stosb
+.random:
+    mov     rbx, [size]
+.block:
+    test    rbx, rbx
+    jz      .sync
+    cmp     r14, [passes]
+    ja      .write
+    xor     r8d, r8d
+.fill:
+    mov     eax, SYS_GETRANDOM_ID
+    lea     rdi, [buffer + r8]
+    mov     esi, CAP
+    sub     esi, r8d
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .out
+    add     r8, rax
+    cmp     r8, CAP
+    jb      .fill
+.write:
+    mov     edx, CAP
+    cmp     rbx, rdx
+    cmovb   rdx, rbx
+    mov     eax, SYS_WRITE
+    mov     rdi, r13
+    mov     rsi, buffer
+    syscall
+    cmp     rax, -EINTR
+    je      .write
+    test    rax, rax
+    js      .out
+    sub     rbx, rax
+    jmp     .block
+.sync:
+    mov     eax, SYS_FSYNC_ID
+    mov     rdi, r13
+    syscall
+.out:
+    pop     rbx
+    ret
+.number:
+    call    fmt_uint
+    mov     edi, STDERR_FILENO
+    jmp     write_all
