@@ -30,7 +30,7 @@
     %define OUTCAP 65536
     %define OUTHIGH (OUTCAP - 4096)
     %define PWCAP 65536
-    %define MAXDEPTH 128
+    %define MAXDEPTH (PATHCAP / 2 + 2)  ;a path cannot name more levels
     %define EXECCAP 4096
     %define EXECARGS 8192
     %define EXECBUF (1024 * 1024)
@@ -1137,17 +1137,9 @@ read_children:
     push    rax
     inc     qword [curdepth]
     mov     rax, [curdepth]
-    cmp     rax, MAXDEPTH
-    jb      .haveslot
-    xor     rax, rax                    ;deeper than we can hold a listing for
-    jmp     .slotpushed
-.haveslot:
     imul    rax, rax, DIRCAP
     add     rax, dirbufs
-.slotpushed:
     push    rax
-    test    rax, rax
-    jz      .close
 .batch:
     mov     rax, SYS_GETDENTS64
     mov     rdi, r15
@@ -1179,8 +1171,10 @@ read_children:
 .keep:
     mov     rdi, namestash
     call    copy_str
-    mov     rax, [pathlen]
-    mov     r14, rax
+    mov     r14, [pathlen]
+    add     rax, r14
+    cmp     rax, PATHCAP - 4            ;path_push would cut the name off
+    jae     .toolong
     mov     rsi, namestash
     call    path_push
     mov     al, [follow]
@@ -1195,6 +1189,10 @@ read_children:
 .restore:
     mov     [pathlen], r14
     mov     byte [pathbuf + r14], 0
+    jmp     .entry
+.toolong:
+    mov     byte [status], 1
+    call    warn_path
     jmp     .entry
 .close:
     pop     rax                         ;this level's listing buffer
