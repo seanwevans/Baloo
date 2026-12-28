@@ -19,11 +19,14 @@
 
     %include "include/sysdefs.inc"
 
+    %define PROG "date"
+
+    %include "include/util.inc"
+
     %define SYS_CLOCK_GETTIME_ID 228
     %define SYS_SETTIMEOFDAY 164
 
     %define TZCAP 65536
-    %define OUTCAP 8192
     %define PATHCAP 4096
     %define STRCAP 1024
 
@@ -34,13 +37,13 @@ section .bss
     tzbuf       resb TZCAP
     tzpath      resb PATHCAP
     tzname_buf  resb 256
-    outbuf      resb OUTCAP
-    numbuf      resb 64
     abbrbuf     resb 64
     parsebuf    resb STRCAP
     stbuf       resb 160
     tsbuf       resq 2
-    outlen      resq 1
+    fld_width   resq 1                  ;from %5d
+    fld_pad     resb 1                  ;from %-d, %_d or %0d
+    fld_upper   resb 1                  ;from %^a
     tz_len      resq 1
     tz_timecnt  resq 1
     tz_typecnt  resq 1
@@ -50,6 +53,15 @@ section .bss
     tz_abbroff  resq 1
     tz_blocklen resq 1
     tz_wide     resq 1
+    tz_rule     resq 1                  ;for times after the table, or 0
+    std_name    resb 32
+    dst_name    resb 32
+    std_off     resq 1
+    dst_off     resq 1
+    rule_time   resq 1
+    rule_year   resq 1
+    rule_start  resq 1
+    rule_dst    resq 1                  ;-1: no daylight saving time
     cur_off     resq 1
     cur_abbr    resq 1
     epoch       resq 1
@@ -101,10 +113,9 @@ section .data
     pm_str      db "PM", 0
     utc_abbr    db "UTC", 0
 
-    e_baddate   db "date: bad date", 10
-    e_baddate_len equ $ - e_baddate
-    e_usage     db "Usage: date [-u] [-r FILE] [-d DATE] [-I[SPEC]] [+FORMAT]", 10
-    e_usage_len equ $ - e_usage
+    locale_fmt  db "%a %b %e %H:%M:%S %Y", 0
+    clock12_fmt db "%I:%M:%S %p", 0
+    month_days  db 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 
 section .text
 global _start
@@ -145,7 +156,7 @@ parse:
     je      .f_D
     cmp     al, 'I'
     je      .f_I
-    jmp     usage
+    jmp     show_usage
 .f_utc:
     mov     byte [opt_utc], 1
     jmp     .flag
@@ -164,12 +175,27 @@ parse:
 .f_I:
     mov     byte [have_iso], 1
     mov     [isospec], rsi              ;the rest of the bundle is the spec
+    mov     al, [rsi]
+    test    al, al
+    jz      .next
+    cmp     al, 'd'
+    je      .next
+    cmp     al, 'h'
+    je      .next
+    cmp     al, 'm'
+    je      .next
+    cmp     al, 's'
+    je      .next
+    cmp     al, 'n'
+    jne     show_usage
     jmp     .next
 .setformat:
     lea     rax, [rdi + 1]
     mov     [format], rax
     jmp     .next
 .operand:
+    cmp     qword [setarg], 0
+    jne     show_usage
     mov     [setarg], rdi
 .next:
     add     r13, 8
@@ -186,24 +212,14 @@ opt_value:
     dec     r12
     mov     rdx, [r13]
     test    rdx, rdx
-    jz      usage
+    jz      show_usage
     ret
 
-usage:
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    mov     rsi, e_usage
-    mov     rdx, e_usage_len
-    syscall
-    exit    1
+show_usage:
+    usage   1, "date [-u] [-r FILE | -d DATE [-D FORMAT]] [-I[SPEC]] [+FORMAT]"
 
 bad_date:
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    mov     rsi, e_baddate
-    mov     rdx, e_baddate_len
-    syscall
-    exit    1
+    die     1, "invalid date"
 
 ; ---------------------------------------------------------------------------
 ; run: work out which instant is meant, then print it.
@@ -217,7 +233,7 @@ run:
     mov     rsi, stbuf
     syscall
     test    rax, rax
-    js      bad_date
+    js      .badfile
     mov     rax, [stbuf + ST_MTIME]
     mov     [epoch], rax
     mov     rax, [stbuf + ST_MTIMENS]
@@ -237,6 +253,10 @@ run:
     mov     rdi, rax
     call    parse_setarg                ;refuses anything it cannot read
     jmp     .output
+.badfile:
+    mov     rdi, [rfile]
+    call    warn_errno
+    finish  1
 .now:
     mov     rax, SYS_CLOCK_GETTIME_ID
     xor     rdi, rdi
@@ -261,6 +281,7 @@ run:
     mov     rsi, def_format
 .render:
     call    strftime
+    mov     byte [fld_upper], 0
     mov     al, WHITESPACE_NL
     call    out_char
     jmp     .flush
@@ -269,8 +290,7 @@ run:
     mov     al, WHITESPACE_NL
     call    out_char
 .flush:
-    call    out_flush
-    exit    0
+    finish  0
 
 ; ---------------------------------------------------------------------------
 ; load_output_zone: the zone the answer is printed in -- UTC under -u, and
@@ -436,6 +456,14 @@ parse_epoch_arg:
     inc     r9
     jmp     .fracscale
 .fracstore:
+    test    r8, r8
+    jz      .setfrac
+    test    rax, rax
+    jz      .setfrac
+    dec     qword [epoch]               ;nanoseconds count upwards
+    neg     rax
+    add     rax, 1000000000
+.setfrac:
     mov     [nanos], rax
 .end:
     call    skip_spaces_rbx
@@ -867,6 +895,37 @@ default_today:
 ; finish_civil: fold the fields into an instant, applying an explicit offset
 ; when the text carried one and the zone's own offset otherwise.
 finish_civil:
+    mov     rcx, [in_mon]
+    dec     rcx
+    cmp     rcx, 12
+    jae     bad_date
+    movzx   eax, byte [month_days + rcx]
+    mov     rdx, [in_day]
+    test    rdx, rdx
+    jz      bad_date
+    cmp     rdx, rax
+    ja      bad_date
+    cmp     rcx, 1
+    jne     .time
+    cmp     rdx, 29
+    jne     .time
+    mov     rax, [in_year]              ;is it a leap year?
+    test    al, 3
+    jnz     bad_date
+    xor     edx, edx
+    mov     ecx, 100
+    div     rcx
+    test    edx, edx
+    jnz     .time
+    test    al, 3
+    jnz     bad_date
+.time:
+    cmp     qword [in_hour], 23
+    ja      bad_date
+    cmp     qword [in_min], 59
+    ja      bad_date
+    cmp     qword [in_sec], 60          ;a leap second
+    ja      bad_date
     mov     rdi, [in_year]
     mov     rsi, [in_mon]
     mov     rdx, [in_day]
@@ -1258,6 +1317,7 @@ strftime:
     push    r12
     mov     rbx, rsi
 .scan:
+    mov     byte [fld_upper], 0
     movzx   eax, byte [rbx]
     test    al, al
     jz      .out
@@ -1267,19 +1327,65 @@ strftime:
     movzx   eax, byte [rbx]
     test    al, al
     jz      .trailing                   ;a lone trailing % prints as itself
-; %N may be preceded by how many digits are wanted
-    mov     r12, 9
-    sub     al, '0'
-    cmp     al, 9
-    ja      .directive
-    movzx   r12d, al
-    inc     rbx
+    mov     word [fld_pad], 0           ;and fld_upper
+    mov     qword [fld_width], 0
+.modifier:
     movzx   eax, byte [rbx]
-    test    al, al
-    jz      .out
+    cmp     al, '-'
+    je      .pad
+    cmp     al, '_'
+    je      .pad
+    cmp     al, '0'
+    je      .pad
+    cmp     al, '^'
+    jne     .width
+    mov     byte [fld_upper], 1
+    inc     rbx
+    jmp     .modifier
+.pad:
+    mov     [fld_pad], al
+    inc     rbx
+    jmp     .modifier
+.width:
+    movzx   eax, byte [rbx]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .directive
+    mov     rcx, [fld_width]
+    lea     rcx, [rcx + rcx*4]
+    lea     rcx, [rax + rcx*2]
+    cmp     rcx, 4096
+    ja      bad_format
+    mov     [fld_width], rcx
+    inc     rbx
+    jmp     .width
 .directive:
     movzx   eax, byte [rbx]
+    test    al, al
+    jz      .trailing
     inc     rbx
+    cmp     al, 'c'
+    je      .locale
+    cmp     al, 'g'
+    je      .isoyear2
+    cmp     al, 'G'
+    je      .isoyear
+    cmp     al, 'P'
+    je      .lower_ampm
+    cmp     al, 'q'
+    je      .quarter
+    cmp     al, 'U'
+    je      .week_sunday
+    cmp     al, 'V'
+    je      .isoweek
+    cmp     al, 'W'
+    je      .week_monday
+    cmp     al, 'x'
+    je      .mdy
+    cmp     al, 'X'
+    je      .hhmmss
+    cmp     al, ':'
+    je      .colon_zone
     cmp     al, 'a'
     je      .wday_short
     cmp     al, 'A'
@@ -1346,7 +1452,75 @@ strftime:
     je      .zone_abbr
     cmp     al, '%'
     je      .literal
+    push    rax                         ;not known: print it as it is
+    mov     al, '%'
     call    out_char
+    pop     rax
+    jmp     .literal
+.locale:
+    mov     rsi, locale_fmt
+    call    strftime
+    jmp     .scan
+.time12:
+    mov     rsi, clock12_fmt
+    call    strftime
+    jmp     .scan
+.isoyear:
+    call    iso_week
+    mov     rax, rcx
+    call    out_num
+    jmp     .scan
+.isoyear2:
+    call    iso_week
+    mov     rax, rcx
+    jmp     .modcentury
+.isoweek:
+    call    iso_week
+    call    out_pad2
+    jmp     .scan
+.week_sunday:                           ;weeks start with the first Sunday
+    mov     rax, [cv_yday]
+    add     rax, 7
+    sub     rax, [cv_wday]
+    jmp     .week
+.week_monday:
+    mov     rax, [cv_wday]
+    add     eax, 6
+    xor     edx, edx
+    mov     ecx, 7
+    div     ecx
+    mov     rax, [cv_yday]
+    add     rax, 7
+    sub     rax, rdx
+.week:
+    xor     edx, edx
+    mov     ecx, 7
+    div     rcx
+    call    out_pad2
+    jmp     .scan
+.quarter:
+    mov     rax, [cv_mon]
+    add     eax, 2
+    xor     edx, edx
+    mov     ecx, 3
+    div     ecx
+    call    out_num
+    jmp     .scan
+.lower_ampm:
+    mov     al, 'a'
+    cmp     qword [cv_hour], 12
+    jb      .morning
+    mov     al, 'p'
+.morning:
+    call    out_char
+    mov     al, 'm'
+    jmp     .literal
+.colon_zone:
+    call    no_modifiers
+    cmp     byte [rbx], 'z'
+    jne     .literal
+    inc     rbx
+    call    out_zone
     jmp     .scan
 .trailing:
     mov     al, '%'
@@ -1366,7 +1540,7 @@ strftime:
     mov     rax, [cv_wday]
     mov     rsi, wdays_full
     call    nth_string
-    call    out_str
+    call    out_text
     jmp     .scan
 .mon_short:
     mov     rax, [cv_mon]
@@ -1381,7 +1555,7 @@ strftime:
     dec     rax
     mov     rsi, months_full
     call    nth_string
-    call    out_str
+    call    out_text
     jmp     .scan
 .century:
     mov     rax, [cv_year]
@@ -1432,6 +1606,7 @@ strftime:
     jmp     .scan
 .year2:
     mov     rax, [cv_year]
+.modcentury:
     xor     rdx, rdx
     mov     rcx, 100
     div     rcx
@@ -1457,6 +1632,7 @@ strftime:
     call    out_num
     jmp     .scan
 .isodate:
+    call    no_modifiers
     mov     rax, [cv_year]
     call    out_num
     mov     al, '-'
@@ -1469,6 +1645,7 @@ strftime:
     call    out_pad2
     jmp     .scan
 .mdy:
+    call    no_modifiers
     mov     rax, [cv_mon]
     call    out_pad2
     mov     al, '/'
@@ -1485,6 +1662,7 @@ strftime:
     call    out_pad2
     jmp     .scan
 .hhmm:
+    call    no_modifiers
     mov     rax, [cv_hour]
     call    out_pad2
     mov     al, ':'
@@ -1493,6 +1671,7 @@ strftime:
     call    out_pad2
     jmp     .scan
 .hhmmss:
+    call    no_modifiers
     mov     rax, [cv_hour]
     call    out_pad2
     mov     al, ':'
@@ -1503,21 +1682,6 @@ strftime:
     call    out_char
     mov     rax, [cv_sec]
     call    out_pad2
-    jmp     .scan
-.time12:
-    call    hour12_value
-    call    out_pad2
-    mov     al, ':'
-    call    out_char
-    mov     rax, [cv_min]
-    call    out_pad2
-    mov     al, ':'
-    call    out_char
-    mov     rax, [cv_sec]
-    call    out_pad2
-    mov     al, WHITESPACE_SPACE
-    call    out_char
-    call    put_ampm
     jmp     .scan
 .ampm:
     call    put_ampm
@@ -1528,13 +1692,32 @@ strftime:
     jmp     .scan
 .nanos:
     mov     rax, [nanos]
-    mov     rcx, 9
-    call    out_padded                  ;always nine, then trimmed below
-    mov     rcx, 9
-    sub     rcx, r12
-    jle     .scan
-    sub     [outlen], rcx               ;keep only the digits asked for
-    jmp     .scan
+    mov     r12d, 9                     ;%3N: three digits of the nine
+    cmp     qword [fld_width], 0
+    je      .nanowidth
+    mov     r12, [fld_width]
+.nanowidth:
+    mov     qword [fld_width], 0
+    mov     ecx, 9
+.nanodigits:
+    cmp     r12, rcx
+    jae     .nanoput
+    push    rcx
+    xor     edx, edx
+    mov     ecx, 10
+    div     rcx
+    pop     rcx
+    dec     ecx
+    jmp     .nanodigits
+.nanoput:
+    sub     r12, rcx
+    call    out_padded
+.nanozeros:
+    dec     r12
+    js      .scan
+    mov     al, '0'
+    call    out_char
+    jmp     .nanozeros
 .newline:
     mov     al, WHITESPACE_NL
     call    out_char
@@ -1544,16 +1727,87 @@ strftime:
     call    out_char
     jmp     .scan
 .numeric_zone:
+    call    no_modifiers
     mov     rax, [cur_off]
     call    put_offset
     jmp     .scan
 .zone_abbr:
     mov     rsi, [cur_abbr]
-    call    out_str
+    call    out_text
     jmp     .scan
 .out:
     pop     r12
     pop     rbx
+    ret
+
+no_modifiers:
+    mov     qword [fld_width], 0
+    mov     byte [fld_pad], 0
+    ret
+
+bad_format:
+    die     1, "invalid format"
+
+; iso_week: rax = the ISO 8601 week, rcx = the year that it belongs to
+iso_week:
+    push    rbx
+    mov     rbx, [cv_year]
+    mov     rax, [cv_wday]
+    test    eax, eax
+    jnz     .weekday
+    mov     eax, 7
+.weekday:
+    neg     rax
+    add     rax, [cv_yday]
+    add     rax, 11                     ;cv_yday starts at 0
+    xor     edx, edx
+    mov     ecx, 7
+    div     rcx
+    test    rax, rax
+    jnz     .last
+    dec     rbx
+    call    .weeks
+    jmp     .out
+.last:
+    cmp     eax, 53
+    jb      .out
+    call    .weeks
+    cmp     eax, 53
+    je      .out
+    mov     eax, 1
+    inc     rbx
+.out:
+    mov     rcx, rbx
+    pop     rbx
+    ret
+.weeks:                                 ;rax = weeks of the year rbx: 53 when it
+    mov     rdi, rbx                    ;ends on a Thursday or the one before
+    call    .weekday_end                ;on a Wednesday
+    cmp     edx, 4
+    je      .long
+    lea     rdi, [rbx - 1]
+    call    .weekday_end
+    cmp     edx, 3
+    je      .long
+    mov     eax, 52
+    ret
+.long:
+    mov     eax, 53
+    ret
+.weekday_end:                           ;rdi = year -> rdx = its last weekday
+    mov     rsi, rdi
+    mov     rax, rdi
+    shr     rax, 2
+    add     rsi, rax
+    xor     edx, edx
+    mov     ecx, 25
+    div     rcx
+    sub     rsi, rax
+    shr     rax, 2
+    add     rax, rsi
+    xor     edx, edx
+    mov     ecx, 7
+    div     rcx
     ret
 
 hour12_value:
@@ -1574,7 +1828,7 @@ put_ampm:
     jb      .emit
     mov     rsi, pm_str
 .emit:
-    jmp     out_str
+    jmp     out_text
 
 ; nth_string: the rax'th NUL-terminated string in the table at rsi.
 nth_string:
@@ -1601,8 +1855,9 @@ put_offset:
     mov     al, '-'
     neg     rcx
 .sign:
+    push    rcx
     call    out_char
-    mov     rax, rcx
+    pop     rax
     xor     rdx, rdx
     mov     rcx, 3600
     div     rcx
@@ -1687,6 +1942,12 @@ print_iso:
     call    out_pad2
     ret
 .offset:
+    jmp     out_zone
+.out:
+    ret
+
+; out_zone: the offset from UTC, like +01:00
+out_zone:
     mov     rcx, [cur_off]
     mov     al, '+'
     test    rcx, rcx
@@ -1694,8 +1955,9 @@ print_iso:
     mov     al, '-'
     neg     rcx
 .sign:
+    push    rcx
     call    out_char
-    mov     rax, rcx
+    pop     rax
     xor     rdx, rdx
     mov     rcx, 3600
     div     rcx
@@ -1707,9 +1969,7 @@ print_iso:
     xor     rdx, rdx
     mov     rcx, 60
     div     rcx
-    call    out_pad2
-.out:
-    ret
+    jmp     out_pad2
 
 ; ---------------------------------------------------------------------------
 ; The zone file. It lists the instants the offset changes and a table of the
@@ -1720,6 +1980,9 @@ print_iso:
 ; A null name with -u leaves the fixed UTC fallback in place.
 tz_load:
     push    rbx
+    push    r12
+    mov     r12, rdi
+    mov     qword [tz_rule], 0
     mov     qword [tz_timecnt], 0
     mov     qword [tz_typecnt], 0
     mov     qword [tz_wide], 0
@@ -1771,7 +2034,7 @@ tz_load:
     xor     rdx, rdx
     syscall
     test    rax, rax
-    js      .out
+    js      .nofile
     mov     r8, rax
     xor     r9, r9
 .read:
@@ -1810,9 +2073,311 @@ tz_load:
     jae     .out
     mov     qword [tz_wide], 1
     call    tz_parse_block
+    mov     rax, [tz_blocklen]          ;a line with the rule follows
+    cmp     rax, [tz_len]
+    jae     .out
+    add     rax, tzbuf + 1
+    mov     rdi, rax
+    call    tz_read_rule
+    jc      .out
+    mov     [tz_rule], rdi
 .out:
+    pop     r12
     pop     rbx
     ret
+.nofile:                                ;something like TZ=EST5EDT?
+    mov     rdi, r12
+    test    rdi, rdi
+    jz      .out
+    cmp     byte [rdi], ':'
+    je      .out
+    push    rdi
+    call    tz_read_rule
+    pop     rdi
+    jc      .out
+    mov     [tz_rule], rdi
+    jmp     .out
+
+; tz_read_rule: read names and offsets from the rule rdi, like
+; EST5EDT,M3.2.0,M11.1.0 -> rsi = what follows them. CF set when it is not
+; one. Preserves rdi.
+tz_read_rule:
+    push    rdi
+    mov     rsi, rdi
+    mov     rdi, std_name
+    call    .name
+    jc      .out
+    call    tz_read_time
+    jc      .out
+    neg     rax                         ;written as what to add to get UTC
+    mov     [std_off], rax
+    mov     qword [rule_dst], -1
+    mov     al, [rsi]
+    cmp     al, 10
+    jbe     .ok
+    mov     rdi, dst_name
+    call    .name
+    jc      .out
+    mov     qword [rule_dst], 0
+    call    tz_read_time
+    jc      .hour
+    neg     rax
+    jmp     .dst
+.hour:
+    mov     rax, [std_off]              ;an hour later
+    add     rax, 3600
+.dst:
+    mov     [dst_off], rax
+.ok:
+    clc
+.out:
+    pop     rdi
+    ret
+.name:                                  ;letters, or anything in <>
+    xor     ecx, ecx
+    cmp     byte [rsi], '<'
+    je      .quoted
+.letter:
+    mov     al, [rsi]
+    mov     dl, al
+    or      dl, 32
+    sub     dl, 'a'
+    cmp     dl, 25
+    ja      .named
+    inc     rsi
+    call    .store
+    jc      .bad
+    jmp     .letter
+.quoted:
+    inc     rsi
+    mov     al, [rsi]
+    test    al, al
+    jz      .bad
+    cmp     al, '>'
+    je      .closed
+    call    .store
+    jnc     .quoted
+.bad:
+    stc
+    ret
+.closed:
+    inc     rsi
+.named:
+    mov     byte [rdi + rcx], 0
+    cmp     ecx, 3                      ;CF set for fewer
+    ret
+.store:
+    mov     [rdi + rcx], al
+    inc     ecx
+    cmp     ecx, 31
+    cmc
+    ret
+
+; tz_read_time: rsi = [+-]hh[:mm[:ss]] -> rax = seconds, rsi past it. CF set,
+; and rsi the same, when there is none.
+tz_read_time:
+    xor     r8d, r8d
+    mov     al, [rsi]
+    cmp     al, '-'
+    sete    r8b
+    je      .sign
+    cmp     al, '+'
+    jne     .start
+.sign:
+    inc     rsi
+.start:
+    call    tz_read_number
+    jc      .out
+    imul    r9, rax, 3600
+    mov     r10d, 60
+.part:
+    cmp     byte [rsi], ':'
+    jne     .done
+    inc     rsi
+    call    tz_read_number
+    jc      .out
+    imul    rax, r10
+    add     r9, rax
+    cmp     r10d, 1
+    mov     r10d, 1
+    jne     .part
+.done:
+    mov     rax, r9
+    test    r8d, r8d
+    jz      .ok
+    neg     rax
+.ok:
+    clc
+.out:
+    ret
+
+; tz_read_number: digits at rsi -> rax. CF set when there are none.
+tz_read_number:
+    xor     eax, eax
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 10
+    cmc
+    jc      .out
+.digit:
+    lea     rax, [rax + rax*4]
+    lea     rax, [rcx + rax*2]
+    and     eax, 0xFFFFF
+    inc     rsi
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    jbe     .digit
+    clc
+.out:
+    ret
+
+; tz_apply_rule: like zone_at, by [tz_rule]
+tz_apply_rule:
+    mov     [rule_time], rdi
+    mov     rdi, [tz_rule]
+    call    tz_read_rule
+    cmp     qword [rule_dst], 0
+    jne     .standard
+    cmp     byte [rsi], ','
+    je      .rules
+    mov     rsi, .default
+.rules:
+    push    rsi
+    mov     rdi, [rule_time]
+    add     rdi, [std_off]
+    call    civil_from_epoch
+    mov     rax, [cv_year]
+    mov     [rule_year], rax
+    pop     rsi
+    call    .change
+    sub     rax, [std_off]
+    mov     [rule_start], rax
+    call    .change
+    sub     rax, [dst_off]
+    mov     rcx, [rule_time]
+    mov     rdx, [rule_start]
+    cmp     rdx, rax
+    jg      .south
+    cmp     rcx, rdx
+    jl      .standard
+    cmp     rcx, rax
+    jge     .standard
+.daylight:
+    mov     rax, [dst_off]
+    mov     [cur_off], rax
+    mov     qword [cur_abbr], dst_name
+    ret
+.south:                                 ;the year starts in summer
+    cmp     rcx, rax
+    jl      .daylight
+    cmp     rcx, rdx
+    jge     .daylight
+.standard:
+    mov     rax, [std_off]
+    mov     [cur_off], rax
+    mov     qword [cur_abbr], std_name
+    ret
+.default:
+    db ",M3.2.0,M11.1.0", 0
+
+.change:                                ;rsi = ",Mm.w.d/time" -> rax = when, in
+    push    rbx                         ;local time, rsi past it
+    push    r12
+    cmp     byte [rsi], ','
+    jne     .day
+    inc     rsi
+.day:
+    mov     al, [rsi]
+    cmp     al, 'M'
+    je      .month
+    cmp     al, 'J'
+    jne     .zerobased
+    inc     rsi
+    call    tz_read_number              ;1 to 365, without February 29
+    mov     rbx, rax
+    push    rsi
+    mov     esi, 3
+    call    .first
+    mov     r12, rax
+    mov     esi, 1
+    call    .first
+    pop     rsi
+    sub     r12, rax
+    lea     rax, [rax + rbx - 1]
+    cmp     r12, 60                     ;days to March 1 in a leap year
+    jne     .hour
+    cmp     rbx, 60
+    jb      .hour
+    inc     rax
+    jmp     .hour
+.zerobased:
+    call    tz_read_number
+    mov     rbx, rax
+    push    rsi
+    mov     esi, 1
+    call    .first
+    pop     rsi
+    add     rax, rbx
+    jmp     .hour
+.month:
+    inc     rsi
+    call    tz_read_number
+    mov     rbx, rax                    ;month
+    inc     rsi
+    call    tz_read_number
+    mov     r12, rax                    ;week
+    inc     rsi
+    call    tz_read_number
+    push    rsi
+    push    rax
+    mov     rsi, rbx
+    call    .first
+    push    rax
+    lea     rsi, [rbx + 1]
+    call    .first
+    mov     rbx, rax                    ;end of the month
+    pop     rcx                         ;its first day
+    pop     rdi                         ;weekday
+    lea     rax, [rcx + 7*100000 + 4]   ;1970-01-01 was a Thursday
+    xor     edx, edx
+    mov     r8d, 7
+    div     r8
+    sub     rdi, rdx
+    jns     .thisweek
+    add     rdi, 7
+.thisweek:
+    lea     rax, [rcx + rdi]
+    imul    r12, 7
+    lea     rax, [rax + r12 - 7]
+.fifth:                                 ;week 5 is the last one
+    cmp     rax, rbx
+    jl      .found
+    sub     rax, 7
+    jmp     .fifth
+.found:
+    pop     rsi
+.hour:
+    imul    rbx, rax, 86400
+    mov     eax, 7200
+    cmp     byte [rsi], '/'
+    jne     .sum
+    inc     rsi
+    call    tz_read_time
+.sum:
+    add     rax, rbx
+    pop     r12
+    pop     rbx
+    ret
+.first:                                 ;the first day of month rsi, up to 13
+    mov     rdi, [rule_year]
+    cmp     esi, 13
+    jne     .inyear
+    inc     rdi
+    mov     esi, 1
+.inyear:
+    mov     edx, 1
+    jmp     days_from_civil
 
 ; tz_parse_block: read the header at offset rdi and note where its tables
 ; live. The six counts sit at offset 20 and the data follows the 44-byte
@@ -1894,6 +2459,19 @@ zone_at:
     mov     r12, rdi
     mov     qword [cur_off], 0
     mov     qword [cur_abbr], utc_abbr
+    cmp     qword [tz_rule], 0
+    je      .table
+    mov     rdi, [tz_timecnt]
+    dec     rdi
+    js      .rule
+    call    tz_transition
+    cmp     r12, rax
+    jl      .table
+.rule:
+    mov     rdi, r12
+    call    tz_apply_rule
+    jmp     .out
+.table:
     cmp     qword [tz_typecnt], 0
     je      .out
     cmp     qword [tz_timecnt], 0
@@ -2269,9 +2847,15 @@ parse_setarg:
     xor     rsi, rsi
     syscall
     test    rax, rax
-    js      bad_date                    ;not permitted, most likely
+    js      .failed
     pop     rbx
     ret
+.failed:
+    mov     rdi, .clock
+    call    warn_errno
+    finish  1
+.clock:
+    db "cannot set the clock", 0
 
 ; ---------------------------------------------------------------------------
 ; Scanning helpers. The parsers keep their cursor in rbx.
@@ -2368,59 +2952,64 @@ scan_fraction:
 ; Output.
 ; ---------------------------------------------------------------------------
 out_char:
-    push    rcx
-    mov     rcx, [outlen]
-    cmp     rcx, OUTCAP - 1
-    jae     .out
-    mov     [outbuf + rcx], al
-    inc     qword [outlen]
-.out:
-    pop     rcx
-    ret
+    cmp     byte [fld_upper], 0
+    je      out_byte
+    cmp     al, 'a'
+    jb      out_byte
+    cmp     al, 'z'
+    ja      out_byte
+    sub     al, 32
+    jmp     out_byte
 
+; out_bytes: rdx bytes at rsi, filled up to the width in the modifiers
 out_bytes:
     push    rbx
     push    r12
-    push    r13
-    mov     r12, rsi
-    mov     r13, rdx
-    xor     rbx, rbx
-.copy:
-    cmp     rbx, r13
+    mov     rbx, [fld_width]
+    sub     rbx, rdx
+    push    rsi
+    push    rdx
+.fill:
+    dec     rbx
+    js      .filled
+    mov     al, ' '
+    cmp     byte [fld_pad], '0'
+    jne     .put
+    mov     al, '0'
+.put:
+    call    out_byte
+    jmp     .fill
+.filled:
+    pop     rdx
+    pop     rsi
+    pop     r12
+    pop     rbx
+; out_raw: rdx bytes at rsi
+out_raw:
+    push    rbx
+    push    r12
+    mov     rbx, rsi
+    lea     r12, [rsi + rdx]
+.next:
+    cmp     rbx, r12
     jae     .out
-    mov     al, [r12 + rbx]
+    mov     al, [rbx]
     call    out_char
     inc     rbx
-    jmp     .copy
+    jmp     .next
 .out:
-    pop     r13
     pop     r12
     pop     rbx
     ret
 
-out_str:
-    push    rbx
-    mov     rbx, rsi
-.copy:
-    mov     al, [rbx]
-    test    al, al
-    jz      .out
-    call    out_char
-    inc     rbx
-    jmp     .copy
-.out:
-    pop     rbx
-    ret
-
-out_num:
-    push    rbx
-    mov     rdi, numbuf
-    call    u64_to_dec
-    mov     byte [rdi], 0
-    mov     rsi, numbuf
-    call    out_str
-    pop     rbx
-    ret
+; out_text: the string at rsi
+out_text:
+    xor     edx, edx
+.length:
+    cmp     byte [rsi + rdx], 0
+    je      out_bytes
+    inc     rdx
+    jmp     .length
 
 out_signed:
     test    rax, rax
@@ -2430,103 +3019,57 @@ out_signed:
     call    out_char
     pop     rax
     neg     rax
-    jmp     out_num
-
-; out_pad2: two digits, zero filled.
-out_pad2:
-    mov     rcx, 2
+; out_num: the number rax
+out_num:
+    mov     ecx, 1
     jmp     out_padded
 
-; out_space2: two columns, space filled.
-out_space2:
-    cmp     rax, 10
-    jae     out_num
-    push    rax
-    mov     al, WHITESPACE_SPACE
-    call    out_char
-    pop     rax
-    jmp     out_num
-
-; out_padded: rax as at least rcx digits, zero filled on the left.
+; out_pad2: the same with two digits
+out_pad2:
+    mov     ecx, 2
+; out_padded: with rcx digits, or as the modifiers say
 out_padded:
+    mov     dl, '0'
+    jmp     out_field
+
+; out_space2: with two places, filled with a space
+out_space2:
+    mov     ecx, 2
+    mov     dl, ' '
+out_field:
     push    rbx
     push    r12
-    mov     r12, rcx
-    mov     rbx, rax
-    call    numlen
-    mov     rcx, r12
-    sub     rcx, rax
-    jle     .digits
-.zeros:
-    push    rcx
-    mov     al, '0'
+    push    r13
+    mov     bl, dl
+    cmp     byte [fld_pad], 0
+    je      .width
+    cmp     byte [fld_pad], '-'
+    jne     .pad
+    mov     ecx, 1
+    jmp     .width
+.pad:
+    mov     bl, ' '
+    cmp     byte [fld_pad], '_'
+    je      .width
+    mov     bl, '0'
+.width:
+    mov     r12, [fld_width]
+    test    r12, r12
+    cmovz   r12, rcx
+    call    fmt_uint
+    mov     r13, rsi
+    sub     r12, rdx
+    push    rdx
+.fill:
+    dec     r12
+    js      .digits
+    mov     al, bl
     call    out_char
-    pop     rcx
-    dec     rcx
-    jnz     .zeros
+    jmp     .fill
 .digits:
-    mov     rax, rbx
-    call    out_num
+    pop     rdx
+    mov     rsi, r13
+    pop     r13
     pop     r12
     pop     rbx
-    ret
-
-numlen:
-    push    rax
-    push    rdx
-    mov     r9, 1
-    mov     r10, 10
-.step:
-    cmp     rax, r10
-    jb      .out
-    xor     rdx, rdx
-    div     r10
-    inc     r9
-    jmp     .step
-.out:
-    pop     rdx
-    pop     rax
-    mov     rax, r9
-    ret
-
-u64_to_dec:
-    push    rbx
-    mov     rbx, rdi
-    mov     rcx, 10
-    xor     r8, r8
-.split:
-    xor     rdx, rdx
-    div     rcx
-    add     dl, '0'
-    push    rdx
-    inc     r8
-    test    rax, rax
-    jnz     .split
-.emit:
-    pop     rdx
-    mov     [rbx], dl
-    inc     rbx
-    dec     r8
-    jnz     .emit
-    mov     rdi, rbx
-    pop     rbx
-    ret
-
-out_flush:
-    mov     rdx, [outlen]
-    test    rdx, rdx
-    jz      .out
-    mov     rsi, outbuf
-.write:
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    syscall
-    test    rax, rax
-    jle     .done
-    add     rsi, rax
-    sub     rdx, rax
-    jnz     .write
-.done:
-    mov     qword [outlen], 0
-.out:
-    ret
+    jmp     out_raw
