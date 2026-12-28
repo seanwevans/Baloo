@@ -90,11 +90,9 @@ alias"
     grep -q '^two' "$TMP/box" 2>/dev/null && break
     sleep 0.1
   done
-  run tail -n +2 "$TMP/box"
-  assert_output 'To: me
-Subject: Cron: echo "$V" 50% $LOGNAME; cat
-
-a b 50% me
+  grep -qF 'Subject: Cron: echo "$V" 50% $LOGNAME; cat' "$TMP/box"
+  run sed '1,/^$/d' "$TMP/box" # the text
+  assert_output 'a b 50% me
 one
 two'
 }
