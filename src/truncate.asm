@@ -1,181 +1,238 @@
-; src/truncate.asm -- truncate(1): set a file's size with -s SIZE.
-; SIZE accepts a k/m/g suffix and a leading +, -, <, >, / or % modifier
-; relative to the current size. The file is created if it does not exist.
+; src/truncate.asm -- truncate(1): set the size of files.
+; Usage: truncate [-c] {-s SIZE | -r REFERENCE [-s SIZE]} FILE...
+;   -s  the size, such as 100, 4K or 1MB. After a "+" or "-" it is added to or
+;       taken from the current size; "<" is at most, ">" at least, "/" rounded
+;       down to a multiple, "%" rounded up.
+;   -r  start from the size of REFERENCE instead of the current one
+;   -c  do not create files
 
     %include "include/sysdefs.inc"
 
+    %define PROG "truncate"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/size.inc"
+
     %define SYS_FSTAT 5
+    %define EFBIG 27
+    %define O_NONBLOCK 0x800
+    %define ST_SIZE 48
 
 section .bss
     statbuf     resb 160
+    size        resq 1
+    reference   resq 1                  ;size of the -r file
+    modifier    resb 1
+    have_size   resb 1
+    have_ref    resb 1
+    opt_c       resb 1
+    status      resb 1
 
-section .data
-    usage_msg   db "Usage: truncate -s <size> <file>", 10
-    usage_len   equ $ - usage_msg
-    error_msg   db "truncate: could not truncate file", 10
-    error_len   equ $ - error_msg
+section .rodata
+    optstring   db "cr:s:", 0
+    modifiers   db "+-<>/%", 0
 
 section .text
-global      _start
+global _start
 
 _start:
-    pop         rcx                     ;argc
-    cmp         rcx, 4                  ;program + -s + size + file
-    jne         print_usage
-
-    pop         rdi                     ;program name (discarded)
-    pop         r12                     ;option (must be -s)
-    pop         r13                     ;size string
-    pop         r14                     ;file
-
-    cmp         byte [r12], '-'
-    jne         print_usage
-    cmp         byte [r12 + 1], 's'
-    jne         print_usage
-    cmp         byte [r12 + 2], 0
-    jne         print_usage
-
-;open (creating if needed), then fstat for the current size
-    mov         rax, SYS_OPEN
-    mov         rdi, r14
-    mov         rsi, O_RDWR | O_CREAT
-    mov         rdx, 0o644
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    test    al, al
+    jz      .parsed
+    mov     rdi, [opt_arg]
+    cmp     al, 'c'
+    je      .no_create
+    cmp     al, 'r'
+    je      .reference
+    cmp     al, 's'
+    jne     .usage
+    mov     byte [have_size], 1
+    mov     byte [modifier], 0
+    mov     rcx, modifiers
+.modifier:
+    mov     al, [rcx]
+    test    al, al
+    jz      .number
+    inc     rcx
+    cmp     al, [rdi]
+    jne     .modifier
+    mov     [modifier], al
+    inc     rdi
+.number:
+    call    parse_size
+    jc      .badsize
+    mov     [size], rax
+    cmp     byte [modifier], '/'
+    je      .divisor
+    cmp     byte [modifier], '%'
+    jne     .options
+.divisor:
+    test    rax, rax
+    jz      .badsize
+    jmp     .options
+.no_create:
+    mov     byte [opt_c], 1
+    jmp     .options
+.reference:
+    mov     rbx, rdi
+    mov     eax, SYS_STAT
+    mov     rsi, statbuf
     syscall
-    test        rax, rax
-    js          error_exit
-    mov         r15, rax                ;fd
+    test    rax, rax
+    js      .badref
+    mov     rax, [statbuf + ST_SIZE]
+    mov     [reference], rax
+    mov     byte [have_ref], 1
+    jmp     .options
 
-    mov         rax, SYS_FSTAT
-    mov         rdi, r15
-    mov         rsi, statbuf
+.parsed:
+    mov     al, [have_size]
+    or      al, [have_ref]
+    jz      .usage
+    cmp     byte [have_ref], 0          ;-r with a plain size makes no sense
+    je      .operands
+    cmp     byte [have_size], 0
+    je      .operands
+    cmp     byte [modifier], 0
+    je      .conflict
+.operands:
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+.file:
+    mov     r12, rax
+    mov     eax, SYS_OPEN
+    mov     rdi, r12
+    mov     esi, O_WRONLY | O_CREAT | O_NONBLOCK
+    cmp     byte [opt_c], 0
+    je      .open
+    mov     esi, O_WRONLY | O_NONBLOCK
+.open:
+    mov     edx, 0o666
     syscall
-    mov         rbx, [statbuf + 48]     ;current size
+    test    rax, rax
+    js      .no_open
+    mov     r13, rax
+    mov     rdi, rax
+    mov     eax, SYS_FSTAT
+    mov     rsi, statbuf
+    syscall
+    mov     rbx, [statbuf + ST_SIZE]    ;size to start from
+    cmp     byte [have_ref], 0
+    je      .resize
+    mov     rbx, [reference]
+.resize:
+    call    new_size
+    jc      .failed
+    mov     rsi, rax
+    mov     eax, SYS_FTRUNCATE
+    mov     rdi, r13
+    syscall
+    test    rax, rax
+    jns     .close
+.failed:
+    mov     rdi, r12
+    call    warn_errno
+    mov     byte [status], 1
+.close:
+    mov     rdi, r13
+    call    close_in
+    jmp     .next
+.no_open:
+    cmp     byte [opt_c], 0
+    je      .report
+    cmp     rax, -ENOENT                ;-c skips missing files quietly
+    je      .next
+.report:
+    mov     rdi, r12
+    call    warn_errno
+    mov     byte [status], 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.badsize:
+    die     1, "invalid size"
+.badref:
+    mov     rdi, rbx
+    call    warn_errno
+    finish  1
+.conflict:
+    die     1, "with -r, the size has to be relative"
+.usage:
+    usage   1, "truncate [-c] {-s SIZE | -r REFERENCE} FILE..."
 
-;parse the size argument -> modifier in r10, magnitude in r11
-    mov         rsi, r13
-    movzx       r10, byte [rsi]         ;possible modifier
-    cmp         r10b, '+'
-    je          .mod
-    cmp         r10b, '-'
-    je          .mod
-    cmp         r10b, '<'
-    je          .mod
-    cmp         r10b, '>'
-    je          .mod
-    cmp         r10b, '/'
-    je          .mod
-    cmp         r10b, '%'
-    je          .mod
-    xor         r10, r10                ;no modifier (absolute)
-    jmp         .parse
-.mod:
-    inc         rsi
-.parse:
-    call        parse_size              ;rax = magnitude
-    mov         r11, rax                ;N
-
-;compute the new size from the modifier
-    test        r10, r10
-    jz          .absolute
-    cmp         r10b, '+'
-    je          .add
-    cmp         r10b, '-'
-    je          .sub
-    cmp         r10b, '<'
-    je          .atmost
-    cmp         r10b, '>'
-    je          .atleast
-    cmp         r10b, '/'
-    je          .rdown
-;'%' round up to a multiple of N
-    mov         rax, rbx
-    add         rax, r11
-    dec         rax
-    xor         rdx, rdx
-    div         r11
-    mul         r11
-    jmp         .do_truncate
-.rdown:
-    mov         rax, rbx                ;round down to a multiple of N
-    xor         rdx, rdx
-    div         r11
-    mul         r11
-    jmp         .do_truncate
+; new_size: rbx = size to start from -> rax. CF set and rax = -EFBIG when the
+; result is too large.
+new_size:
+    mov     rax, rbx
+    cmp     byte [have_size], 0
+    je      .ok
+    mov     rcx, [size]
+    mov     dl, [modifier]
+    cmp     dl, '+'
+    je      .add
+    cmp     dl, '-'
+    je      .sub
+    cmp     dl, '<'
+    je      .atmost
+    cmp     dl, '>'
+    je      .atleast
+    cmp     dl, '/'
+    je      .down
+    cmp     dl, '%'
+    je      .up
+    mov     rax, rcx
+.ok:
+    clc
+    ret
 .add:
-    mov         rax, rbx
-    add         rax, r11
-    jmp         .do_truncate
+    add     rax, rcx
+    jo      .big
+    clc
+    ret
 .sub:
-    mov         rax, rbx
-    sub         rax, r11
-    jns         .do_truncate
-    xor         rax, rax                ;clamp at zero
-    jmp         .do_truncate
+    xor     edx, edx
+    sub     rax, rcx
+    cmovs   rax, rdx
+    clc
+    ret
 .atmost:
-    mov         rax, rbx                ;min(current, N)
-    cmp         rax, r11
-    jbe         .do_truncate
-    mov         rax, r11
-    jmp         .do_truncate
+    cmp     rax, rcx
+    cmova   rax, rcx
+    clc
+    ret
 .atleast:
-    mov         rax, rbx                ;max(current, N)
-    cmp         rax, r11
-    jae         .do_truncate
-    mov         rax, r11
-    jmp         .do_truncate
-.absolute:
-    mov         rax, r11
-
-.do_truncate:
-    mov         rsi, rax                ;length
-    mov         rax, SYS_FTRUNCATE
-    mov         rdi, r15
-    syscall
-    test        rax, rax
-    js          error_exit
-
-    mov         rax, SYS_CLOSE
-    mov         rdi, r15
-    syscall
-    exit        0
-
-print_usage:
-    write       STDERR_FILENO, usage_msg, usage_len
-    exit        1
-
-error_exit:
-    write       STDERR_FILENO, error_msg, error_len
-    exit        1
-
-; parse_size: rsi -> digits with optional k/m/g suffix; rax = value
-parse_size:
-    xor         rax, rax
-.loop:
-    movzx       rcx, byte [rsi]
-    cmp         cl, '0'
-    jb          .suffix
-    cmp         cl, '9'
-    ja          .suffix
-    imul        rax, rax, 10
-    sub         cl, '0'
-    add         rax, rcx
-    inc         rsi
-    jmp         .loop
-.suffix:
-    or          cl, 0x20                ;fold case
-    cmp         cl, 'k'
-    je          .k
-    cmp         cl, 'm'
-    je          .m
-    cmp         cl, 'g'
-    je          .g
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    clc
     ret
-.k:
-    shl         rax, 10
+.down:
+    xor     edx, edx
+    div     rcx
+    mul     rcx
+    clc
     ret
-.m:
-    shl         rax, 20
+.up:
+    xor     edx, edx
+    div     rcx
+    test    rdx, rdx
+    jz      .ok_up
+    inc     rax
+.ok_up:
+    mul     rcx
+    jo      .big
+    test    rax, rax
+    js      .big
+    clc
     ret
-.g:
-    shl         rax, 30
+.big:
+    mov     rax, -EFBIG
+    stc
     ret
