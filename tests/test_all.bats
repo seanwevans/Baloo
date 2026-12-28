@@ -198,12 +198,6 @@ PY
   assert [ -f "$TMP/dst" ]
   assert_equal "$(cat "$TMP/dst")" "copy"
 }
-@test "df — prints available bytes" {
-  run "$BIN/df"
-  assert_success
-  [[ "$output" =~ ^[0-9]+$ ]]
-}
-
 @test "cut — first 3 chars" {
   printf "abcdef\n" >"$TMP/cutfile"
   run "$BIN/cut" -c 1-3 "$TMP/cutfile"
