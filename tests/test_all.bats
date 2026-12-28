@@ -986,10 +986,6 @@ bob\ttty1\t1234567891'
   [[ "$output" =~ ^[0-9]+$ ]]
 }
 
-@test "getopts — parses options" {
-  skip "known bug: getopts segfaults (exit 139)"
-}
-
 @test "gettext — echoes its argument" {
   run "$BIN/gettext" hello
   assert_success
