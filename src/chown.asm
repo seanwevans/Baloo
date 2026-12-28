@@ -21,9 +21,9 @@ section .bss
 section .data
     passwd_path db "/etc/passwd", 0
     group_path  db "/etc/group", 0
-err_msg     db "chown: cannot change ownership", WHITESPACE_NL
+    err_msg     db "chown: cannot change ownership", WHITESPACE_NL
     err_len     equ $ - err_msg
-usage_msg   db "chown: need owner and file", WHITESPACE_NL
+    usage_msg   db "chown: need owner and file", WHITESPACE_NL
     usage_len   equ $ - usage_msg
 
 section .text
@@ -93,7 +93,7 @@ after_parse:
     mov     al, [spec + rcx]
     test    al, al
     jz      .split
-cmp     al, ':'
+    cmp     al, ':'
     jne     .fc_next
     mov     rbx, rcx
     jmp     .split
@@ -194,13 +194,13 @@ resolve:
 .namedone:
     cmp     r9, rdx
     jge     .nextline
-cmp     byte [rsi + r9], ':'
+    cmp     byte [rsi + r9], ':'
     jne     .nextline
     inc     r9                          ;past name colon
 .skipf:
     cmp     r9, rdx
     jge     .notfound
-cmp     byte [rsi + r9], ':'
+    cmp     byte [rsi + r9], ':'
     je      .atid
     inc     r9
     jmp     .skipf

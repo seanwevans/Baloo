@@ -32,7 +32,7 @@ section .data
     def_tmp     db "/tmp", 0
     long_tmpdir db "--tmpdir", 0
     long_dir    db "--directory", 0
-err_msg     db "mktemp: failed to create", WHITESPACE_NL
+    err_msg     db "mktemp: failed to create", WHITESPACE_NL
     err_len     equ $ - err_msg
 
 section .text

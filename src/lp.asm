@@ -10,7 +10,7 @@ section .bss
 section .data
     printer_dev1 db "/dev/usb/lp0", 0
     printer_dev2 db "/dev/lp0", 0
-printer_err  db "lp: cannot open printer", WHITESPACE_NL
+    printer_err  db "lp: cannot open printer", WHITESPACE_NL
     printer_err_len equ $ - printer_err
 
 section .text

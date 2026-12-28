@@ -9,7 +9,7 @@ section .bss
 section .data
     decimal_base dq 10
     units       db 0, 'K', 'M', 'G', 'T', 'P', 'E'
-usage_msg   db "Usage: numfmt NUMBER", 10
+    usage_msg   db "Usage: numfmt NUMBER", 10
     usage_len   equ $ - usage_msg
     newline     db WHITESPACE_NL
 

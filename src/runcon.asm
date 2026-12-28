@@ -28,15 +28,15 @@ section .data
     attr_current db "/proc/self/attr/current", 0
     attr_exec    db "/proc/self/attr/exec", 0
     selinux_mnt  db "/sys/fs/selinux", 0
-no_cmd_msg   db "runcon: no command specified", 10, "Try 'runcon --help' for more information.", 10
+    no_cmd_msg   db "runcon: no command specified", 10, "Try 'runcon --help' for more information.", 10
     no_cmd_len   equ $ - no_cmd_msg
-sel_msg      db "runcon: runcon may be used only on a SELinux kernel", 10
+    sel_msg      db "runcon: runcon may be used only on a SELinux kernel", 10
     sel_len      equ $ - sel_msg
-set_err_msg  db "runcon: failed to set execution context", 10
+    set_err_msg  db "runcon: failed to set execution context", 10
     set_err_len  equ $ - set_err_msg
-read_err_msg db "runcon: failed to get current context", 10
+    read_err_msg db "runcon: failed to get current context", 10
     read_err_len equ $ - read_err_msg
-run_err_msg  db "runcon: cannot run command", 10
+    run_err_msg  db "runcon: cannot run command", 10
     run_err_len  equ $ - run_err_msg
     newline      db 10
 

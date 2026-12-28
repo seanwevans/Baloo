@@ -22,13 +22,13 @@ section .bss
     promptbuf   resb 1
 
 section .data
-usage_msg   db "mv: need source and destination", WHITESPACE_NL
+    usage_msg   db "mv: need source and destination", WHITESPACE_NL
     usage_len   equ $ - usage_msg
-err_pre     db "mv: cannot move '"
+    err_pre     db "mv: cannot move '"
     err_pre_len equ $ - err_pre
     err_post    db "'", WHITESPACE_NL
     err_post_len equ $ - err_post
-prompt_pre  db "mv: overwrite '"
+    prompt_pre  db "mv: overwrite '"
     prompt_pre_len equ $ - prompt_pre
     prompt_post db "'? "
     prompt_post_len equ $ - prompt_post

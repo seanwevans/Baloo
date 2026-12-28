@@ -89,7 +89,7 @@ section .data
     localtime_p db "/etc/localtime", 0
     utc_name    db "UTC", 0
 
-def_format  db "%a %b %e %H:%M:%S %Z %Y", 0
+    def_format  db "%a %b %e %H:%M:%S %Z %Y", 0
     wdays       db "SunMonTueWedThuFriSat"
     wdays_full  db "Sunday", 0, "Monday", 0, "Tuesday", 0, "Wednesday", 0
     db "Thursday", 0, "Friday", 0, "Saturday", 0
@@ -101,9 +101,9 @@ def_format  db "%a %b %e %H:%M:%S %Z %Y", 0
     pm_str      db "PM", 0
     utc_abbr    db "UTC", 0
 
-e_baddate   db "date: bad date", 10
+    e_baddate   db "date: bad date", 10
     e_baddate_len equ $ - e_baddate
-e_usage     db "Usage: date [-u] [-r FILE] [-d DATE] [-I[SPEC]] [+FORMAT]", 10
+    e_usage     db "Usage: date [-u] [-r FILE] [-d DATE] [-I[SPEC]] [+FORMAT]", 10
     e_usage_len equ $ - e_usage
 
 section .text
@@ -279,7 +279,7 @@ run:
 load_output_zone:
     cmp     byte [opt_utc], 0
     je      .fromenv
-xor     rdi, rdi                    ;no zone file: fixed at UTC
+    xor     rdi, rdi                    ;no zone file: fixed at UTC
     jmp     tz_load
 .fromenv:
     mov     rdi, tz_env
@@ -808,7 +808,7 @@ field2:
     ret
 
 want_colon:
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     jne     bad_date
     inc     rbx
     ret
@@ -944,14 +944,14 @@ try_iso:
     test    rcx, rcx
     jz      .zone
     mov     [in_hour], rax
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     jne     .zone
     inc     rbx
     call    scan_digits
     test    rcx, rcx
     jz      .no
     mov     [in_min], rax
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     jne     .zone
     inc     rbx
     call    scan_digits
@@ -985,7 +985,7 @@ try_time_only:
     call    scan_digits
     test    rcx, rcx
     jz      .no
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     jne     .no
     mov     [in_hour], rax
     inc     rbx
@@ -994,7 +994,7 @@ cmp     byte [rbx], ':'
     jz      .no
     mov     [in_min], rax
     mov     qword [in_sec], 0
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     jne     .zone
     inc     rbx
     call    scan_digits
@@ -1045,7 +1045,7 @@ try_month_name:
     test    rcx, rcx
     jz      .no
     mov     [in_hour], rax
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     jne     .no
     inc     rbx
     call    scan_digits
@@ -1053,7 +1053,7 @@ cmp     byte [rbx], ':'
     jz      .no
     mov     [in_min], rax
     mov     qword [in_sec], 0
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     jne     .year
     inc     rbx
     call    scan_digits
@@ -1185,7 +1185,7 @@ scan_zone:
     mov     qword [have_offset], 1
     ret
 .named:
-call    skip_alpha_word             ;a local abbreviation: the zone stands
+    call    skip_alpha_word             ;a local abbreviation: the zone stands
     ret
 .offset:
     push    r12
@@ -1202,7 +1202,7 @@ call    skip_alpha_word             ;a local abbreviation: the zone stands
     mov     r8, rax
     mov     r9, rcx
     call    skip_spaces_rbx
-cmp     byte [rbx], ':'
+    cmp     byte [rbx], ':'
     je      .withcolon
 ; no colon: one or two digits are hours, three are H MM, four are HH MM
     cmp     r9, 3
@@ -1487,7 +1487,7 @@ strftime:
 .hhmm:
     mov     rax, [cv_hour]
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_min]
     call    out_pad2
@@ -1495,11 +1495,11 @@ mov     al, ':'
 .hhmmss:
     mov     rax, [cv_hour]
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_min]
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_sec]
     call    out_pad2
@@ -1507,11 +1507,11 @@ mov     al, ':'
 .time12:
     call    hour12_value
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_min]
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_sec]
     call    out_pad2
@@ -1656,7 +1656,7 @@ print_iso:
     call    out_char
     mov     rax, [cv_hour]
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_min]
     call    out_pad2
@@ -1677,11 +1677,11 @@ mov     al, ':'
     call    out_char
     mov     rax, [cv_hour]
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_min]
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rax, [cv_sec]
     call    out_pad2
@@ -1701,7 +1701,7 @@ mov     al, ':'
     div     rcx
     push    rdx
     call    out_pad2
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     pop     rax
     xor     rdx, rdx
@@ -1729,7 +1729,7 @@ tz_load:
     cmp     byte [rdi], 0
     je      .localtime
     mov     rsi, rdi
-cmp     byte [rsi], ':'
+    cmp     byte [rsi], ':'
     jne     .build
     inc     rsi
 .build:
@@ -1804,7 +1804,7 @@ cmp     byte [rsi], ':'
     xor     rdi, rdi
     call    tz_parse_block
     cmp     byte [tzbuf + 4], '2'
-jb      .out                        ;version 1: that block is all there is
+    jb      .out                        ;version 1: that block is all there is
     mov     rdi, [tz_blocklen]
     cmp     rdi, [tz_len]
     jae     .out

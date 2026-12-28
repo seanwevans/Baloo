@@ -60,13 +60,13 @@ section .data
     l_preserve  db "preserve-status", 0
     l_signal    db "signal", 0
 
-e_usage     db "timeout: usage: timeout [-iv] [-k DURATION] [-s SIGNAL] DURATION COMMAND...", 10
+    e_usage     db "timeout: usage: timeout [-iv] [-k DURATION] [-s SIGNAL] DURATION COMMAND...", 10
     e_usage_len equ $ - e_usage
-e_badsig    db "timeout: bad -s", 10
+    e_badsig    db "timeout: bad -s", 10
     e_badsig_l  equ $ - e_badsig
-e_badtime   db "timeout: bad duration", 10
+    e_badtime   db "timeout: bad duration", 10
     e_badtime_l equ $ - e_badtime
-v_head      db "timeout: sending signal ", 0
+    v_head      db "timeout: sending signal ", 0
     v_middle    db " to command ", 0
 
     signames    db "HUP", 0, "INT", 0, "QUIT", 0, "ILL", 0, "TRAP", 0
@@ -79,7 +79,7 @@ v_head      db "timeout: sending signal ", 0
     signame_count equ 31
 
     env_path    db "PATH=", 0
-default_path db "/usr/bin:/bin", 0
+    default_path db "/usr/bin:/bin", 0
 
 section .text
 global _start
@@ -781,7 +781,7 @@ exec_command:
     movzx   eax, byte [r12]
     test    al, al
     jz      .lastone
-cmp     al, ':'
+    cmp     al, ':'
     je      .attempt
     mov     [pathbuf + rcx], al
     inc     rcx

@@ -171,7 +171,7 @@ section .data
     s_isa       db " is a ", 0
     s_while     db " while file ", 0
     s_onlyin    db "Only in ", 0
-s_onlysep   db ": ", 0
+    s_onlysep   db ": ", 0
     s_sep3      db "---", 10, 0
     s_lt        db "< ", 0
     s_gt        db "> ", 0
@@ -186,11 +186,11 @@ s_onlysep   db ": ", 0
     t_socket    db "socket", 0
     t_unknown   db "special file", 0
 
-e_open_pre  db "diff: ", 0
-e_open_post db ": No such file or directory", 10, 0
-e_badopt    db "diff: unrecognized option", 10
+    e_open_pre  db "diff: ", 0
+    e_open_post db ": No such file or directory", 10, 0
+    e_badopt    db "diff: unrecognized option", 10
     e_badopt_len equ $ - e_badopt
-e_usage     db "Usage: diff [-u] [-q] [-r] FILE1 FILE2", 10
+    e_usage     db "Usage: diff [-u] [-q] [-r] FILE1 FILE2", 10
     e_usage_len equ $ - e_usage
 
 section .text

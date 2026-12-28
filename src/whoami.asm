@@ -8,7 +8,7 @@ section .bss
 section .data
     passwd_file     db "/etc/passwd", 0
     newline         db WHITESPACE_NL
-error_open      db "whoami: cannot open /etc/passwd", 10
+    error_open      db "whoami: cannot open /etc/passwd", 10
     error_open_len  equ $ - error_open
 
 section .text
@@ -120,8 +120,8 @@ parse_passwd_line:
     mov             rdi, rbx            ;current position for searching
     mov             rcx, rdx            ;remaining length in line
 
-mov             al, ':'             ; Character to find
-repne           scasb               ; Scan for ':'
+    mov             al, ':'             ;Character to find
+    repne           scasb               ;Scan for ':'
     je              .found_colon1
     jmp             .parse_fail         ;Colon not found - malformed line
 
@@ -132,14 +132,14 @@ repne           scasb               ; Scan for ':'
     dec             r10                 ;pointer at first colon
     sub             r10, r8             ;length of username
 
-mov             al, ':'
+    mov             al, ':'
     repne           scasb
     je              .found_colon2
     jmp             .parse_fail         ;Colon not found
 
 .found_colon2:
     mov             rsi, rdi            ;start of UID field candidate
-mov             al, ':'
+    mov             al, ':'
     repne           scasb
     je              .found_colon3
     jmp             .parse_fail         ;Colon not found

@@ -187,13 +187,13 @@ section .data
     p_dot       db ".", 0
 
     passwd_path db "/etc/passwd", 0
-e_pre       db "find: ", 0
-e_needarg   db ": needs an argument", 10, 0
-e_badexpr   db "find: bad expression", 10, 0
-e_noexec    db "find: -exec needs a terminating ; or +", 10, 0
-e_loop      db ": Too many levels of symbolic links", 10, 0
-e_noent     db ": No such file or directory", 10, 0
-e_toomany   db "find: expression too large", 10, 0
+    e_pre       db "find: ", 0
+    e_needarg   db ": needs an argument", 10, 0
+    e_badexpr   db "find: bad expression", 10, 0
+    e_noexec    db "find: -exec needs a terminating ; or +", 10, 0
+    e_loop      db ": Too many levels of symbolic links", 10, 0
+    e_noent     db ": No such file or directory", 10, 0
+    e_toomany   db "find: expression too large", 10, 0
 
 section .text
 global _start
@@ -1583,7 +1583,7 @@ copy_lower:
     and     rcx, 0xF8
     cmp     rcx, 0xF0
     je      .four
-jmp     .have                       ;not a lead byte: pass it through
+    jmp     .have                       ;not a lead byte: pass it through
 .two:
     and     rax, 0x1F
     mov     rbx, 2
@@ -1604,7 +1604,7 @@ jmp     .have                       ;not a lead byte: pass it through
     mov     r8, rdx
     and     r8, 0xC0
     cmp     r8, 0x80
-jne     .raw                        ;truncated sequence: copy it verbatim
+    jne     .raw                        ;truncated sequence: copy it verbatim
     shl     rax, 6
     and     rdx, 0x3F
     or      rax, rdx
@@ -2164,7 +2164,7 @@ stash_path:
     je      .append
     test    rax, rax
     jz      .start
-call    flush_exec                  ;a different command: run the old one
+    call    flush_exec                  ;a different command: run the old one
 .start:
     mov     [execnode], rbx
     mov     qword [batchcount], 0
@@ -2343,7 +2343,7 @@ exec_path:
     je      .out
     mov     rdi, execpath
     mov     rbx, rdi
-cmp     al, ':'
+    cmp     al, ':'
     jne     .copydir
     mov     byte [rbx], '.'
     inc     rbx
@@ -2352,7 +2352,7 @@ cmp     al, ':'
     mov     al, [r12]
     test    al, al
     je      .enddir
-cmp     al, ':'
+    cmp     al, ':'
     je      .enddir
     mov     [rbx], al
     inc     rbx
@@ -2396,7 +2396,7 @@ cmp     al, ':'
     syscall
 .nextdir:
     mov     al, [r12]
-cmp     al, ':'
+    cmp     al, ':'
     jne     .dir
     inc     r12
     jmp     .dir
@@ -2672,7 +2672,7 @@ passwd_uid:
     cmp     r11, r10
     jae     .none
     movzx   eax, byte [pwbuf + r11]
-cmp     al, ':'
+    cmp     al, ':'
     je      .checkname
     cmp     al, WHITESPACE_NL
     je      .nextline
@@ -2691,7 +2691,7 @@ cmp     al, ':'
     jae     .none
     movzx   eax, byte [pwbuf + r11]
     inc     r11
-cmp     al, ':'
+    cmp     al, ':'
     jne     .skippw
     xor     rax, rax
     xor     rbx, rbx

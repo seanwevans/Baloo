@@ -107,7 +107,7 @@ section .bss
     sd_tmp      resq 1
 
 section .data
-chkmsg      db "sort: Check line "
+    chkmsg      db "sort: Check line "
     chkmsg_len  equ $ - chkmsg
     ten         dq 0x4024000000000000
     tenth       dq 0x3FB999999999999A
@@ -313,7 +313,7 @@ after_parse:
 .nou:
     cmp     qword [nkeys], 0
     jne     .haskeys
-mov     qword [k_r0], 1             ;default: whole-line key
+    mov     qword [k_r0], 1             ;default: whole-line key
     mov     qword [k_r1], 0
     mov     qword [k_r2], 0
     mov     qword [k_r3], 0
@@ -361,7 +361,7 @@ mov     qword [k_r0], 1             ;default: whole-line key
     mov     [inlen], r15
     cmp     qword [slurp_ptr], 0
     jne     .havebuf
-xor     rdi, rdi                    ;no readable input: an empty buffer
+    xor     rdi, rdi                    ;no readable input: an empty buffer
     call    xalloc
     mov     [slurp_ptr], rax
 .havebuf:
@@ -504,7 +504,7 @@ out_put:
     pop     rdx
     pop     rsi
     cmp     rdx, OBUFCAP
-jae     out_write                   ;too big to buffer: write it directly
+    jae     out_write                   ;too big to buffer: write it directly
 .copy:
     lea     rdi, [obuf]
     add     rdi, [olen]

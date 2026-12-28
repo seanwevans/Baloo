@@ -18,9 +18,9 @@ section .bss
     numbuf      resb 24
 
 section .data
-usage_msg   db "Usage: stty size", 10
+    usage_msg   db "Usage: stty size", 10
     usage_len   equ $ - usage_msg
-notty_msg   db "stty: 'standard input': Inappropriate ioctl for device", 10
+    notty_msg   db "stty: 'standard input': Inappropriate ioctl for device", 10
     notty_len   equ $ - notty_msg
     sizecmd     db "size", 0
     space       db ' '

@@ -26,9 +26,9 @@ section .bss
 
 section .data
     digits db "0123456789abcdef"
-usage_msg db "Usage: stat -c FORMAT FILE...", 10
+    usage_msg db "Usage: stat -c FORMAT FILE...", 10
     usage_len equ $ - usage_msg
-err_stat db "stat: cannot stat file", 10
+    err_stat db "stat: cannot stat file", 10
     err_stat_len equ $ - err_stat
     str_reg db "regular file", 0
     str_reg_empty db "regular empty file", 0
@@ -473,7 +473,7 @@ emit_datetime:
     mov     r10, rdx                    ;remaining seconds
     mov     rsi, 2
     call    emit_padded
-mov     al, ':'
+    mov     al, ':'
     call    out_char
 ;minute = (tod%3600)/60, second = tod%60
     mov     rax, r10
@@ -484,7 +484,7 @@ mov     al, ':'
     mov     r10, rdx                    ;second
     mov     rsi, 2
     call    emit_padded
-mov     al, ':'
+    mov     al, ':'
     call    out_char
     mov     rdi, r10                    ;second
     mov     rsi, 2

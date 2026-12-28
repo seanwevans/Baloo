@@ -20,16 +20,16 @@ section .bss
     b_secs      resq 1
 
 section .data
-time_str    db " 00:00:00 "         ; Buffer for current time
+    time_str    db " 00:00:00 "         ;Buffer for current time
     up_str      db "up "                ;Up string
     days_str    db " days, "            ;Days string
     day_str     db " day, "             ;Day string (singular)
     min_str     db " min"               ;Minutes string for short format
     users_str   db ",  1 user,  "       ;User count string
-load_str    db "load average: "     ; Load average prefix
+    load_str    db "load average: "     ;Load average prefix
     comma_space db ", "                 ;Comma and space
     space       db " "                  ;Space
-colon       db ":"                  ; Colon
+    colon       db ":"                  ;Colon
     dot         db "."                  ;Dot
     newline     db WHITESPACE_NL
     digits      db "0123456789"         ;Digits for conversion
@@ -289,11 +289,11 @@ do_boot:
     mov         rax, [b_hour]
     lea         rdi, [output_buf + 11]
     call        put2
-mov         byte [output_buf + 13], ':'
+    mov         byte [output_buf + 13], ':'
     mov         rax, [b_min]
     lea         rdi, [output_buf + 14]
     call        put2
-mov         byte [output_buf + 16], ':'
+    mov         byte [output_buf + 16], ':'
     mov         rax, [b_sec]
     lea         rdi, [output_buf + 17]
     call        put2
@@ -407,7 +407,7 @@ format_current_time:
     mov         byte [time_str+8], dl
 
 .seconds_done:
-pop         rbp                     ; Fixed: removed invalid 'mov' before 'pop rbp'
+    pop         rbp                     ;Fixed: removed invalid 'mov' before 'pop rbp'
     ret
 
 format_uptime:

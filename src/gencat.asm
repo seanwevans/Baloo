@@ -8,7 +8,7 @@ section .bss
     buffer      resb BUFFER_SIZE
 
 section .data
-usage_msg   db "Usage: gencat CATFILE [FILES...]", 10
+    usage_msg   db "Usage: gencat CATFILE [FILES...]", 10
     usage_len   equ $ - usage_msg
 
 section .text

@@ -116,7 +116,7 @@ after_parse:
     mov     [inlen], r15
     cmp     qword [slurp_ptr], 0
     jne     .havebuf
-xor     rdi, rdi                    ;nothing was readable: empty input
+    xor     rdi, rdi                    ;nothing was readable: empty input
     call    xalloc
     mov     [slurp_ptr], rax
 .havebuf:

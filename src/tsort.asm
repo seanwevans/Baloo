@@ -19,7 +19,7 @@ section .bss
 
 section .data
     newline         db WHITESPACE_NL
-cycle_msg       db "tsort: cycle detected", WHITESPACE_NL
+    cycle_msg       db "tsort: cycle detected", WHITESPACE_NL
     cycle_len       equ $ - cycle_msg
 
 section .text

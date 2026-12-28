@@ -19,7 +19,7 @@ section .data
     error_msg_write db "Error writing file", 10
     error_msg_write_len equ $ - error_msg_write
     __path_prefix db "PATH=", 0
-__default_path db "/usr/bin:/bin", 0
+    __default_path db "/usr/bin:/bin", 0
     __shell_prefix db "SHELL=", 0
     __default_shell db "/bin/sh", 0
 

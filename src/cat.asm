@@ -7,9 +7,9 @@ section .bss
     buffer_size equ 4096                ;Size of the buffer
 
 section .data
-errpre      db "cat: "
+    errpre      db "cat: "
     errpre_len  equ $ - errpre
-errsuf      db ": No such file or directory", WHITESPACE_NL
+    errsuf      db ": No such file or directory", WHITESPACE_NL
     errsuf_len  equ $ - errsuf
 
 section .text

@@ -8,9 +8,9 @@ section .bss
 section .data
     utmp_run        db "/run/utmp", 0
     utmp_file       db "/var/run/utmp", 0
-errmsg_open     db "who: cannot open utmp file", 10
+    errmsg_open     db "who: cannot open utmp file", 10
     errmsg_open_len equ $ - errmsg_open
-errmsg_read     db "who: cannot read utmp file", 10
+    errmsg_read     db "who: cannot read utmp file", 10
     errmsg_read_len equ $ - errmsg_read
     newline         db WHITESPACE_NL
     tab             db 9
@@ -165,7 +165,7 @@ print_uint32_dec:
     jmp             .print_number
 
 .conversion_loop:
-xor             edx, edx            ; Clear edx for 32-bit division (edx:eax / ebx)
+    xor             edx, edx            ;Clear edx for 32-bit division (edx:eax / ebx)
     div             ebx                 ;eax = quotient, edx = remainder
     add             dl, '0'             ;Convert remainder (0-9) to ASCII ('0'-'9')
     dec             rdi                 ;Move buffer pointer back

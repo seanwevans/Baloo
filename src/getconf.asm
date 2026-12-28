@@ -7,7 +7,7 @@ section .bss
     numbuf      resb 16
 
 section .data
-usage_msg   db "Usage: getconf VARIABLE", 10
+    usage_msg   db "Usage: getconf VARIABLE", 10
     usage_len   equ $ - usage_msg
     pagesize_str db "PAGESIZE", 0
     page_size_str db "PAGE_SIZE", 0

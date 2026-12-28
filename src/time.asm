@@ -11,9 +11,9 @@ section .bss
     num_buf     resb 32
 
 section .data
-usage_msg   db "Usage: time command [args...]", 10
+    usage_msg   db "Usage: time command [args...]", 10
     usage_len   equ $ - usage_msg
-exec_err    db "time: exec failed", 10
+    exec_err    db "time: exec failed", 10
     exec_err_len equ $ - exec_err
     real_str    db "real ",0
     user_str    db "user ",0

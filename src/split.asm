@@ -29,9 +29,9 @@ section .bss
 
 section .data
     def_x       db "x", 0
-err_exh     db "split: suffixes exhausted", WHITESPACE_NL
+    err_exh     db "split: suffixes exhausted", WHITESPACE_NL
     err_exh_len equ $ - err_exh
-err_in      db "split: cannot open input", WHITESPACE_NL
+    err_in      db "split: cannot open input", WHITESPACE_NL
     err_in_len  equ $ - err_in
 
 section .text
@@ -118,7 +118,7 @@ optval:
     mov     rsi, [r13]
 .here:
     mov     rdi, rsi
-jmp     atou                        ;tail call: returns to parse
+    jmp     atou                        ;tail call: returns to parse
 
 after_parse:
     mov     rdi, [prefix_ptr]
@@ -232,7 +232,7 @@ do_chunks:
     mov     rdx, r15                    ;full chunk
     jmp     .have
 .last:
-mov     rdx, [inlen]                ;last chunk: remainder to end
+    mov     rdx, [inlen]                ;last chunk: remainder to end
     sub     rdx, r13
 .have:
     lea     rsi, [rbp + r13]

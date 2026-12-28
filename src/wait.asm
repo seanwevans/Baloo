@@ -8,7 +8,7 @@ section .bss
     status  resd 1
 
 section .data
-usage_msg db "Usage: wait [pid]", 10
+    usage_msg db "Usage: wait [pid]", 10
     usage_len equ $ - usage_msg
 
 section .text

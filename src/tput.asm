@@ -46,15 +46,15 @@ section .data
     dir_etc         db "/etc/terminfo", 0
     dir_usr         db "/usr/share/terminfo", 0
     dir_lib         db "/lib/terminfo", 0
-usage_msg       db "Usage: tput [options] [command]", 10
+    usage_msg       db "Usage: tput [options] [command]", 10
     usage_len       equ $ - usage_msg
-noterm_msg      db "tput: No value for $TERM and no -T specified", 10
+    noterm_msg      db "tput: No value for $TERM and no -T specified", 10
     noterm_len      equ $ - noterm_msg
-err_unk_pre     db 'tput: unknown terminal "'
+    err_unk_pre     db 'tput: unknown terminal "'
     err_unk_pre_len equ $ - err_unk_pre
     err_unk_post    db '"', 10
     err_unk_post_len equ $ - err_unk_post
-err_cap_pre     db "tput: unknown terminfo capability '"
+    err_cap_pre     db "tput: unknown terminfo capability '"
     err_cap_pre_len equ $ - err_cap_pre
     err_cap_post    db "'", 10
     err_cap_post_len equ $ - err_cap_post

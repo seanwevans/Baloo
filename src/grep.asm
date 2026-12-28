@@ -259,15 +259,15 @@ section .data
     c_grey      db 27, "[m", 0
     c_empty     db 0
 
-e_usage     db "usage: grep [-abcEFHhIiLlnoqrsvwxZz] [-ABC NUM] [-m MAX] [-e REGEX]... [-f REGFILE]... [FILE]...", 10
+    e_usage     db "usage: grep [-abcEFHhIiLlnoqrsvwxZz] [-ABC NUM] [-m MAX] [-e REGEX]... [-f REGFILE]... [FILE]...", 10
     e_usage_len equ $ - e_usage
-e_prefix    db "grep: "
+    e_prefix    db "grep: "
     e_prefix_l  equ $ - e_prefix
-e_noregex   db "grep: no REGEX", 10
+    e_noregex   db "grep: no REGEX", 10
     e_noregex_l equ $ - e_noregex
-e_badregex  db "grep: bad regular expression", 10
+    e_badregex  db "grep: bad regular expression", 10
     e_badregex_l equ $ - e_badregex
-e_nofile    db ": No such file or directory", 10
+    e_nofile    db ": No such file or directory", 10
     e_nofile_l  equ $ - e_nofile
 
 section .text
@@ -1665,7 +1665,7 @@ rx_bracket:
     cmp     al, '['
     jne     .plain
     movzx   eax, byte [rbx + 1]
-cmp     al, ':'
+    cmp     al, ':'
     je      .named
     cmp     al, '='
     je      .bracketed
@@ -1798,7 +1798,7 @@ class_add_named:
     xor     r13, r13
 .len:
     movzx   eax, byte [r12 + r13]
-cmp     al, ':'
+    cmp     al, ':'
     je      .named
     test    al, al
     jz      bad_regex
@@ -1821,7 +1821,7 @@ cmp     al, ':'
     inc     r14
     jmp     .byte
 .done:
-lea     rax, [r13 + 4]              ;"[:" name ":]"
+    lea     rax, [r13 + 4]              ;"[:" name ":]"
     pop     r14
     pop     r13
     pop     r12
@@ -3131,7 +3131,7 @@ do_grep:
     mov     rdi, [g_line]
     add     rdi, [g_start]
     add     rdi, [g_mso]
-mov     sil, ':'
+    mov     sil, ':'
     mov     rdx, [curname]
     mov     rcx, [g_lcount]
     mov     r8, r13
@@ -3148,7 +3148,7 @@ mov     sil, ':'
     je      .haveline
     xor     rdi, rdi
 .haveline:
-mov     sil, ':'
+    mov     sil, ':'
     mov     rdx, [curname]
     mov     rcx, [g_lcount]
     mov     r8, r13
@@ -3286,7 +3286,7 @@ mov     sil, ':'
     cmp     byte [opt_c], 0
     je      .out
     xor     rdi, rdi
-mov     sil, ':'
+    mov     sil, ':'
     mov     rdx, [curname]
     mov     rcx, [g_mcount]
     xor     r8, r8

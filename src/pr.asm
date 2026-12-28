@@ -28,7 +28,7 @@
 section .bss
     inbuf       resb 1048576            ;slurped input
     statbuf     resb 144
-date_buf    resb 16                 ;YYYY-MM-DD HH:MM
+    date_buf    resb 16                 ;YYYY-MM-DD HH:MM
     hdr_line    resb 1024               ;assembled header line
     page_text   resb 32                 ;"Page N"
     numtmp      resb 32
@@ -49,7 +49,7 @@ date_buf    resb 16                 ;YYYY-MM-DD HH:MM
 section .data
     page_word   db "Page "
     empty_str   db 0
-error_open  db "pr: cannot open input file", 10
+    error_open  db "pr: cannot open input file", 10
     error_open_len equ $ - error_open
     nlbuf       times 256 db 10
 
@@ -599,7 +599,7 @@ format_date:
     sub     rcx, rax
     inc     rcx                         ;rcx = day
 
-mov     rax, rbx                    ;m = mp < 10 ? mp+3 : mp-9
+    mov     rax, rbx                    ;m = mp < 10 ? mp+3 : mp-9
     cmp     rax, 10
     jb      .m_lt
     sub     rax, 9

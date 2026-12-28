@@ -11,9 +11,9 @@ section .bss
     adjust      resq 1
 
 section .data
-usage_msg       db "Usage: nice [-n adjustment] command [args...]", 10
+    usage_msg       db "Usage: nice [-n adjustment] command [args...]", 10
     usage_len       equ $ - usage_msg
-exec_err_msg    db "Error: execve failed", 10
+    exec_err_msg    db "Error: execve failed", 10
     exec_err_len    equ $ - exec_err_msg
 
 section .text

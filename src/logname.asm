@@ -10,7 +10,7 @@ section .bss
 section .data
     passwd_file db "/etc/passwd", 0
     newline     db WHITESPACE_NL
-colon       db ":"
+    colon       db ":"
 
 section .text
 global      _start
@@ -81,10 +81,10 @@ _start:
 
 .parse_username:
     cmp         rdx, rsi
-jge         .parse_error        ; ':' not found before UID field starts? error/skip
+    jge         .parse_error            ;':' not found before UID field starts? error/skip
 
     mov         al, [rdx]
-cmp         al, ':'
+    cmp         al, ':'
     je          .found_user_delim
 
     mov         [rdi], al
@@ -94,30 +94,30 @@ cmp         al, ':'
 
 .found_user_delim:
     mov         byte [rdi], 0           ;Null terminate username in buffer
-inc         rdx                 ; Skip ':'
+    inc         rdx                     ;Skip ':'
 
 .skip_password:
     cmp         rdx, rsi
     jge         .parse_error
-cmp         byte [rdx], ':'
+    cmp         byte [rdx], ':'
     je          .found_pass_delim
     inc         rdx
     jmp         .skip_password
 
 .found_pass_delim:
-inc         rdx                 ; Skip ':'
+    inc         rdx                     ;Skip ':'
 
 .compare_uid:
     mov         rdi, r13                ;Our target UID string pointer
 
 .uid_compare_loop:
     cmp         rdx, rsi                ;Check end of line segment
-jge         .parse_error        ; Reached end before finding ':'
+    jge         .parse_error            ;Reached end before finding ':'
 
     cmp         byte [rdi], 0           ;Check end of our target UID string
-je          .check_uid_delim    ; End of our UID string? Check if next char is ':'
+    je          .check_uid_delim        ;End of our UID string? Check if next char is ':'
 
-cmp         byte [rdx], ':'     ; Found end of UID field in file?
+    cmp         byte [rdx], ':'         ;Found end of UID field in file?
     je          .uid_mismatch           ;If our UID wasn't finished, it's a mismatch
 
     mov         al, [rdx]               ;Compare chars
@@ -129,7 +129,7 @@ cmp         byte [rdx], ':'     ; Found end of UID field in file?
     jmp         .uid_compare_loop
 
 .check_uid_delim:
-cmp         byte [rdx], ':'     ; Does the field in the file end here?
+    cmp         byte [rdx], ':'         ;Does the field in the file end here?
     jne         .uid_mismatch           ;No, longer UID in file or different char
     jmp         .found_match
 

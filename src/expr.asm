@@ -78,7 +78,7 @@ section .data
     s_mul       db "*", 0
     s_div       db "/", 0
     s_mod       db "%", 0
-s_colon     db ":", 0
+    s_colon     db ":", 0
     s_lparen    db "(", 0
     s_rparen    db ")", 0
     s_dashdash  db "--", 0
@@ -86,11 +86,11 @@ s_colon     db ":", 0
     str_one     db "1", 0
     str_empty   db 0
 
-syntax_msg  db "expr: syntax error", 10
+    syntax_msg  db "expr: syntax error", 10
     syntax_len  equ $ - syntax_msg
-nonint_msg  db "expr: non-integer argument", 10
+    nonint_msg  db "expr: non-integer argument", 10
     nonint_len  equ $ - nonint_msg
-divzero_msg db "expr: division by zero", 10
+    divzero_msg db "expr: division by zero", 10
     divzero_len equ $ - divzero_msg
     newline     db WHITESPACE_NL
 

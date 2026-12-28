@@ -26,9 +26,9 @@ section .bss
     symbuf      resb 16
 
 section .data
-usage_msg   db "Usage: chmod [-Rcvf] MODE FILE...", WHITESPACE_NL
+    usage_msg   db "Usage: chmod [-Rcvf] MODE FILE...", WHITESPACE_NL
     usage_len   equ $ - usage_msg
-err_msg     db "chmod: cannot access file", WHITESPACE_NL
+    err_msg     db "chmod: cannot access file", WHITESPACE_NL
     err_len     equ $ - err_msg
     m_mode_of   db "mode of '"
     m_mode_of_len equ $ - m_mode_of

@@ -6,9 +6,9 @@ section .bss
     pathbuf     resb 4096               ;mutable copy of a path for -p walking
 
 section .data
-usage_msg   db "Usage: rmdir [-p] directory...", 10
+    usage_msg   db "Usage: rmdir [-p] directory...", 10
     usage_len   equ $ - usage_msg
-error_msg   db "rmdir: failed to remove directory", 10
+    error_msg   db "rmdir: failed to remove directory", 10
     error_len   equ $ - error_msg
 
 section .text
@@ -108,7 +108,7 @@ remove_with_parents:
     jns         .climb
 ;removal failed
     test        r11, r11
-jz          .out                    ;a parent was non-empty: stop silently
+    jz          .out                    ;a parent was non-empty: stop silently
     write       STDERR_FILENO, error_msg, error_len
     mov         r14, 1
     jmp         .out

@@ -33,7 +33,7 @@ section .bss
 section .data
     def_tab     db 9, 0
     dash        db "-", 0
-err_msg     db "paste: cannot open file", WHITESPACE_NL
+    err_msg     db "paste: cannot open file", WHITESPACE_NL
     err_len     equ $ - err_msg
 
 zw_ranges:
@@ -338,7 +338,7 @@ emit_one_delim:
     mov     qword [d_len], 0
     mov     rsi, [dstr]
     cmp     byte [rsi], 0
-je      .wrap                       ;empty list: emit nothing
+    je      .wrap                       ;empty list: emit nothing
     mov     rsi, [dpos]
     mov     [d_start], rsi
     movzx   eax, byte [rsi]
@@ -353,9 +353,9 @@ je      .wrap                       ;empty list: emit nothing
     mov     rdi, rdx
     call    wcwidth
     test    rax, rax
-jz      .utf                        ;zero width: accumulate combining marks
-jns     .utf_end                    ;positive width: this char ends the unit
-mov     rax, [d_start]              ;control: unit is one byte
+    jz      .utf                        ;zero width: accumulate combining marks
+    jns     .utf_end                    ;positive width: this char ends the unit
+    mov     rax, [d_start]              ;control: unit is one byte
     inc     rax
     mov     [dpos], rax
 .utf_end:
@@ -383,7 +383,7 @@ mov     rax, [d_start]              ;control: unit is one byte
     inc     qword [dpos]
     jmp     .wrap
 .esc_literal:
-mov     qword [d_len], 1            ;unknown escape: emit the backslash
+    mov     qword [d_len], 1            ;unknown escape: emit the backslash
 .wrap:
     mov     rax, [dpos]
     cmp     byte [rax], 0

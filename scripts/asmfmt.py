@@ -7,6 +7,10 @@ from pathlib import Path
 DEFAULT_INDENT = 4
 DEFAULT_COMMENT_COL = 40
 
+# A label is an identifier followed directly by a colon. Colons elsewhere, as in
+# a string, a character constant or a comment, do not make a line a label.
+LABEL = re.compile(r"[A-Za-z_.?@$%][\w.?@$#~%]*:")
+
 
 def normalize_whitespace_prefix(line: str) -> str:
     """Normalize leading whitespace to spaces only."""
@@ -52,7 +56,7 @@ def format_line(line: str, indent: int, comment_col: int) -> str:
         return stripped
 
     # Keep labels and top-level directives at column 0
-    if re.match(r"^[^\s].*:", stripped):
+    if LABEL.match(stripped):
         return stripped
     if stripped.startswith(('section', 'global', 'extern')):
         return stripped

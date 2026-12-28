@@ -288,7 +288,7 @@ do_unary:
     mov     r9, 0o140000
     jmp     type_is
 .u_lnk:
-mov     r8, 1                       ;lstat: do not follow
+    mov     r8, 1                       ;lstat: do not follow
     mov     r9, 0o120000
     jmp     type_is
 .u_size:

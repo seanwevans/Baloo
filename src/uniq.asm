@@ -15,10 +15,10 @@ section .bss
     buffer_pos      resq 1              ;Current position in input buffer
     current_line_len  resq 1            ;Length of current line
     previous_line_len resq 1            ;Length of previous line
-has_prev_line   resb 1                  ; Flag: do we have a previous line?
+    has_prev_line   resb 1              ;Flag: do we have a previous line?
 
 section .data
-error_msg       db "Error: Could not open file", 10, 0
+    error_msg       db "Error: Could not open file", 10, 0
     error_len       equ $ - error_msg
 
 section .text
