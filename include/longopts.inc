@@ -132,9 +132,13 @@ long_args:
     mov     byte [rbx + 2], 0
     jmp     .this
 .valued:
-    cmp     byte [r15], 0
-    je      .short
     mov     rsi, long_empty
+    cmp     byte [r15], 0
+    jne     .attached
+    cmp     qword [r12 + 8], 0
+    je      .error
+    jmp     .short
+.attached:
     cmp     byte [r15 + 1], 0
     je      .error
     mov     byte [r15 - 1], '-'         ;"-", the character, and the value
