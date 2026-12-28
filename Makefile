@@ -26,6 +26,8 @@ build bin:
 build/%.o: src/%.asm $(INC) | build
 	nasm -f elf64 $< -o $@
 
+build/dircolors.o: include/dircolors.txt
+
 bin/%: build/%.o | bin
 	ld -o $@ $<
 
