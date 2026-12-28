@@ -20,13 +20,14 @@ section .rodata
     prefix      db "alias: ", 0
     unknown     db ": not found", 10, 0
     quoted      db "'\''"
+    no_options  db 0
 
 section .text
 global _start
 
 _start:
     args_init
-    xor     edi, edi
+    mov     rdi, no_options
     call    getopt                      ;there are none, but "--" may be there
     test    al, al
     jnz     .usage

@@ -25,6 +25,7 @@ section .rodata
     m_invalid   db "' is not a valid number", 10, 0
     m_large     db "' is too large", 10, 0
     dash        db "-", 0
+    no_options  db 0
     bases       db 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37
     bases_len   equ $ - bases
 
@@ -33,7 +34,7 @@ global _start
 
 _start:
     args_init
-    xor     edi, edi
+    mov     rdi, no_options
     call    getopt
     test    al, al
     jnz     .usage
