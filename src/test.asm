@@ -1,645 +1,737 @@
-; src/test.asm -- test(1): evaluate a conditional expression, exit 0 if true.
-; Implements the POSIX 0..4-argument rules plus leading '!' stacking, with
-; string, integer, file-type and file-comparison operators.
+; src/test.asm -- test(1): evaluate an expression.
+; Usage: test [EXPRESSION]
+;   Files    -b -c -d -e -f -g -G -h -k -L -N -O -p -r -s -S -u -w -x FILE
+;            FILE1 -ef FILE2, FILE1 -nt FILE2, FILE1 -ot FILE2
+;   Strings  STRING, -n STRING, -z STRING, S1 = S2, S1 == S2, S1 != S2,
+;            S1 < S2, S1 > S2
+;   Numbers  N1 -eq N2, and -ne -lt -le -gt -ge
+;   Other    -t FD (a terminal), ! EXPR, EXPR -a EXPR, EXPR -o EXPR, ( EXPR )
+;
+; The exit status is 0 for true, 1 for false, and 2 for an error.
+;
+; Up to four arguments are taken as POSIX lays down by their number, so that
+; an operand which looks like an operator does no harm. With more, or where
+; that does not settle it, ! binds tighter than -a, and -a than -o.
 
     %include "include/sysdefs.inc"
 
+    %define PROG "test"
+
+    %include "include/util.inc"
+
     %define SYS_LSTAT 6
+    %define SYS_IOCTL_ID 16
+    %define SYS_FACCESSAT2 439
+    %define SYS_ACCESS_ID 21
+    %define AT_EACCESS 0x200
     %define TCGETS 0x5401
-    %define S_IFMT 0o170000
+    %define ST_DEV 0
+    %define ST_INO 8
+    %define ST_MODE 24
+    %define ST_UID 28
+    %define ST_GID 32
+    %define ST_SIZE 48
+    %define ST_ATIME 72
+    %define ST_MTIME 88
 
 section .bss
-    statbuf     resb 160
-    statbuf2    resb 160
-    tcbuf       resb 64
-    argvp       resq 1
+    stat1       resb 144
+    stat2       resb 144
+    terminal    resb 64
 
-section .data
-    str_bang    db "!", 0
-    str_lparen  db "(", 0
-    str_rparen  db ")", 0
-    unary_ops   db "-n",0,"-z",0,"-e",0,"-f",0,"-d",0,"-b",0,"-c",0,"-p",0
-    db "-S",0,"-h",0,"-L",0,"-s",0,"-t",0,"-r",0,"-w",0,"-x",0
-    db "-g",0,"-u",0,"-k",0,"-O",0,"-G",0,"-N",0,0
-    binary_ops  db "=",0,"==",0,"!=",0,"<",0,">",0,"-eq",0,"-ne",0,"-gt",0
-    db "-ge",0,"-lt",0,"-le",0,"-ef",0,"-nt",0,"-ot",0,0
+; operators, padded to eight bytes
+    %macro operator 2
+    dq %1, %2
+    %endmacro
+
+section .rodata
+binary_ops:
+    operator "=", equal
+    operator "==", equal
+    operator "!=", unequal
+    operator "<", before
+    operator ">", behind
+    operator "-eq", int_eq
+    operator "-ne", int_ne
+    operator "-lt", int_lt
+    operator "-le", int_le
+    operator "-gt", int_gt
+    operator "-ge", int_ge
+    operator "-ef", same_file
+    operator "-nt", newer
+    operator "-ot", older
+    operator 0, 0
 
 section .text
 global _start
 
+; r12 = position in the arguments, r13 = number of them, r14 = the arguments.
+; Everything that evaluates something returns al = 1 or 0.
 _start:
-    mov     rax, [rsp]                  ;argc
-    lea     rcx, [rsp + 16]             ;&argv[1]
-    mov     [argvp], rcx
-    dec     rax                         ;operand count
-    xor     rdi, rdi                    ;i = 0
-    mov     rsi, rax                    ;n
-    call    eval
-    test    rax, rax
+    args_init
+    mov     r12d, 1
+    mov     r13, [opt_argc]
+    mov     r14, [opt_argv]
+    mov     rdi, r13
+    dec     rdi
     jz      .false
-    xor     rdi, rdi
-    jmp     .exit
+    call    by_count
+    cmp     r12, r13
+    jne     .extra
+    xor     al, 1
+    movzx   edi, al
+    jmp     finish_rdi
 .false:
-    mov     rdi, 1
-.exit:
-    mov     rax, SYS_EXIT
-    syscall
+    finish  1
+.extra:
+    die     2, "extra argument"
 
-; eval: rdi = start index, rsi = token count -> rax = 1 (true) / 0 (false)
-eval:
-    push    r12
-    push    r13
-    push    r14
-    mov     r12, rdi                    ;i
-    mov     r13, rsi                    ;n
-    mov     r14, [argvp]                ;base of the operand vector
-    cmp     r13, 0
-    je      .false
-    cmp     r13, 1
-    je      .n1
-    cmp     r13, 2
-    je      .n2
-    cmp     r13, 3
-    je      .n3
-    cmp     r13, 4
-    je      .n4
-;n >= 5: only a leading '!' is supported
-    mov     rdi, [r14 + r12*8]
-    lea     rsi, [str_bang]
-    call    streq
-    jne     syntax_error
-    lea     rdi, [r12 + 1]
-    mov     rsi, r13
-    dec     rsi
-    call    eval
-    xor     rax, 1
-    jmp     .ret
-.false:
-    xor     rax, rax
-    jmp     .ret
-.n1:
-    mov     rdi, [r14 + r12*8]
-    call    nonempty
-    jmp     .ret
-.n2:
-    mov     rdi, [r14 + r12*8]
-    lea     rsi, [str_bang]
-    call    streq
-    je      .n2_bang
-    mov     rdi, [r14 + r12*8]
-    lea     rsi, [unary_ops]
-    call    in_set
-    test    rax, rax
-    jz      syntax_error
-    mov     rdi, [r14 + r12*8]
-    mov     rsi, [r14 + r12*8 + 8]
-    call    do_unary
-    jmp     .ret
-.n2_bang:
-    lea     rdi, [r12 + 1]
-    mov     rsi, 1
-    call    eval
-    xor     rax, 1
-    jmp     .ret
-.n3:
-    mov     rdi, [r14 + r12*8 + 8]      ;op
-    lea     rsi, [binary_ops]
-    call    in_set
-    test    rax, rax
-    jnz     .n3_bin
-    mov     rdi, [r14 + r12*8]
-    lea     rsi, [str_bang]
-    call    streq
-    je      .n3_bang
-    mov     rdi, [r14 + r12*8]
-    lea     rsi, [str_lparen]
-    call    streq
-    jne     syntax_error
-    mov     rdi, [r14 + r12*8 + 16]
-    lea     rsi, [str_rparen]
-    call    streq
-    jne     syntax_error
-    lea     rdi, [r12 + 1]
-    mov     rsi, 1
-    call    eval
-    jmp     .ret
-.n3_bin:
-    mov     rdi, [r14 + r12*8]
-    mov     rsi, [r14 + r12*8 + 8]
-    mov     rdx, [r14 + r12*8 + 16]
-    call    do_binary
-    jmp     .ret
-.n3_bang:
-    lea     rdi, [r12 + 1]
-    mov     rsi, 2
-    call    eval
-    xor     rax, 1
-    jmp     .ret
-.n4:
-    mov     rdi, [r14 + r12*8]
-    lea     rsi, [str_bang]
-    call    streq
-    jne     .n4_paren
-    lea     rdi, [r12 + 1]
-    mov     rsi, 3
-    call    eval
-    xor     rax, 1
-    jmp     .ret
-.n4_paren:
-    mov     rdi, [r14 + r12*8]
-    lea     rsi, [str_lparen]
-    call    streq
-    jne     syntax_error
-    mov     rdi, [r14 + r12*8 + 24]
-    lea     rsi, [str_rparen]
-    call    streq
-    jne     syntax_error
-    lea     rdi, [r12 + 1]
-    mov     rsi, 2
-    call    eval
-.ret:
-    and     rax, 1
-    pop     r14
-    pop     r13
-    pop     r12
+; is: ZF set when argument r12 + rcx is the character dl
+is:
+    lea     rax, [r12 + rcx]
+    cmp     rax, r13
+    jae     .no
+    mov     rax, [r14 + rax*8]
+    xor     dh, dh
+    cmp     [rax], dx
     ret
-
-syntax_error:
-    mov     rdi, 2
-    mov     rax, SYS_EXIT
-    syscall
-
-; nonempty: rdi -> string; rax = 1 if the first byte is non-NUL
-nonempty:
-    cmp     byte [rdi], 0
-    je      .z
-    mov     rax, 1
-    ret
-.z:
-    xor     rax, rax
-    ret
-
-; do_unary: rdi = operator, rsi = operand -> rax = 1/0
-do_unary:
-    mov     al, [rdi + 1]
-    cmp     al, 'n'
-    je      .u_n
-    cmp     al, 'z'
-    je      .u_z
-    cmp     al, 't'
-    je      .u_t
-    cmp     al, 'r'
-    je      .u_r
-    cmp     al, 'w'
-    je      .u_w
-    cmp     al, 'x'
-    je      .u_x
-    mov     rdi, rsi                    ;path
-    cmp     al, 'e'
-    je      .u_e
-    cmp     al, 'f'
-    je      .u_f
-    cmp     al, 'd'
-    je      .u_d
-    cmp     al, 'b'
-    je      .u_b
-    cmp     al, 'c'
-    je      .u_c
-    cmp     al, 'p'
-    je      .u_p
-    cmp     al, 'S'
-    je      .u_sock
-    cmp     al, 'h'
-    je      .u_lnk
-    cmp     al, 'L'
-    je      .u_lnk
-    cmp     al, 's'
-    je      .u_size
-    cmp     al, 'g'
-    je      .u_sgid
-    cmp     al, 'u'
-    je      .u_suid
-    cmp     al, 'k'
-    je      .u_sticky
-    xor     rax, rax                    ;-O/-G/-N unsupported
-    ret
-.u_n:
-    mov     rdi, rsi
-    call    nonempty
-    ret
-.u_z:
-    cmp     byte [rsi], 0
-    je      .true1
-    jmp     .false1
-.u_t:
-    mov     rdi, rsi
-    call    atou
-    mov     rdi, rax
-    mov     rax, SYS_IOCTL
-    mov     rsi, TCGETS
-    mov     rdx, tcbuf
-    syscall
-    test    rax, rax
-    jz      .true1
-    jmp     .false1
-.u_r:
-    mov     rdi, rsi
-    mov     rsi, R_OK
-    jmp     .access
-.u_w:
-    mov     rdi, rsi
-    mov     rsi, W_OK
-    jmp     .access
-.u_x:
-    mov     rdi, rsi
-    mov     rsi, X_OK
-.access:
-    mov     rax, SYS_ACCESS
-    syscall
-    test    rax, rax
-    jz      .true1
-    jmp     .false1
-.u_e:
-    call    stat_path
-    jns     .true1
-    jmp     .false1
-.u_f:
-    xor     r8, r8
-    mov     r9, 0o100000
-    jmp     type_is
-.u_d:
-    xor     r8, r8
-    mov     r9, 0o040000
-    jmp     type_is
-.u_b:
-    xor     r8, r8
-    mov     r9, 0o060000
-    jmp     type_is
-.u_c:
-    xor     r8, r8
-    mov     r9, 0o020000
-    jmp     type_is
-.u_p:
-    xor     r8, r8
-    mov     r9, 0o010000
-    jmp     type_is
-.u_sock:
-    xor     r8, r8
-    mov     r9, 0o140000
-    jmp     type_is
-.u_lnk:
-    mov     r8, 1                       ;lstat: do not follow
-    mov     r9, 0o120000
-    jmp     type_is
-.u_size:
-    call    stat_path
-    js      .false1
-    mov     rax, [statbuf + 48]
-    test    rax, rax
-    jnz     .true1
-    jmp     .false1
-.u_sgid:
-    mov     r10, 0o2000
-    jmp     .bit
-.u_suid:
-    mov     r10, 0o4000
-    jmp     .bit
-.u_sticky:
-    mov     r10, 0o1000
-.bit:
-    call    stat_path
-    js      .false1
-    mov     eax, [statbuf + 24]
-    and     rax, r10
-    jnz     .true1
-    jmp     .false1
-.true1:
-    mov     rax, 1
-    ret
-.false1:
-    xor     rax, rax
-    ret
-
-; stat_path: rdi -> path; stat into statbuf; sign flag set on failure
-stat_path:
-    mov     rsi, statbuf
-    mov     rax, SYS_STAT
-    syscall
-    test    rax, rax
-    ret
-
-; type_is: rdi = path, r8 = follow(0)/lstat(1), r9 = target S_IFMT value
-type_is:
-    mov     rsi, statbuf
-    test    r8, r8
-    jnz     .lstat
-    mov     rax, SYS_STAT
-    jmp     .go
-.lstat:
-    mov     rax, SYS_LSTAT
-.go:
-    syscall
-    test    rax, rax
-    js      .no
-    mov     eax, [statbuf + 24]
-    and     eax, S_IFMT
-    cmp     rax, r9
-    je      .yes
 .no:
-    xor     rax, rax
-    ret
-.yes:
-    mov     rax, 1
+    or      eax, 1
     ret
 
-; do_binary: rdi = a, rsi = operator, rdx = b -> rax = 1/0
-do_binary:
-    cmp     byte [rsi], '-'
-    je      .dash
-    cmp     byte [rsi], '='
-    je      .b_eq
-    cmp     byte [rsi], '!'
-    je      .b_ne
-    cmp     byte [rsi], '<'
-    je      .b_lt
-    cmp     byte [rsi], '>'
-    je      .b_gt
-    jmp     syntax_error
-.b_eq:
-    mov     rsi, rdx
-    call    streq
-    je      .true2
-    jmp     .false2
-.b_ne:
-    mov     rsi, rdx
-    call    streq
-    jne     .true2
-    jmp     .false2
-.b_lt:
-    mov     rsi, rdx
-    call    strcmp_sign
-    cmp     rax, 0
-    jl      .true2
-    jmp     .false2
-.b_gt:
-    mov     rsi, rdx
-    call    strcmp_sign
-    cmp     rax, 0
-    jg      .true2
-    jmp     .false2
-.dash:
-    mov     al, [rsi + 1]
-    mov     bl, [rsi + 2]
-    cmp     al, 'e'
-    je      .d_e
-    cmp     al, 'n'
-    je      .d_n
-    cmp     al, 'g'
-    je      .d_g
-    cmp     al, 'l'
-    je      .d_l
-    cmp     al, 'o'
-    je      .d_o
-    jmp     syntax_error
-.d_e:
-    cmp     bl, 'q'
-    je      .int_eq
-    cmp     bl, 'f'
-    je      .file_ef
-    jmp     syntax_error
-.d_n:
-    cmp     bl, 'e'
-    je      .int_ne
-    cmp     bl, 't'
-    je      .file_nt
-    jmp     syntax_error
-.d_g:
-    cmp     bl, 't'
-    je      .int_gt
-    cmp     bl, 'e'
-    je      .int_ge
-    jmp     syntax_error
-.d_l:
-    cmp     bl, 't'
-    je      .int_lt
-    cmp     bl, 'e'
-    je      .int_le
-    jmp     syntax_error
-.d_o:
-    cmp     bl, 't'
-    je      .file_ot
-    jmp     syntax_error
-.int_eq:
-    call    int_pair
-    cmp     r8, r9
-    je      .true2
-    jmp     .false2
-.int_ne:
-    call    int_pair
-    cmp     r8, r9
-    jne     .true2
-    jmp     .false2
-.int_gt:
-    call    int_pair
-    cmp     r8, r9
-    jg      .true2
-    jmp     .false2
-.int_ge:
-    call    int_pair
-    cmp     r8, r9
-    jge     .true2
-    jmp     .false2
-.int_lt:
-    call    int_pair
-    cmp     r8, r9
-    jl      .true2
-    jmp     .false2
-.int_le:
-    call    int_pair
-    cmp     r8, r9
-    jle     .true2
-    jmp     .false2
-.file_ef:
-    call    stat_ab
-    test    r8, r8
-    jz      .false2
-    test    r9, r9
-    jz      .false2
-    mov     rax, [statbuf + 0]
-    cmp     rax, [statbuf2 + 0]
-    jne     .false2
-    mov     rax, [statbuf + 8]
-    cmp     rax, [statbuf2 + 8]
-    jne     .false2
-    jmp     .true2
-.file_nt:
-    call    stat_ab
-    test    r8, r8
-    jz      .false2
-    test    r9, r9
-    jz      .true2
-    mov     rax, [statbuf + 88]
-    cmp     rax, [statbuf2 + 88]
-    jg      .true2
-    jmp     .false2
-.file_ot:
-    call    stat_ab
-    test    r9, r9
-    jz      .false2
-    test    r8, r8
-    jz      .true2
-    mov     rax, [statbuf + 88]
-    cmp     rax, [statbuf2 + 88]
-    jl      .true2
-    jmp     .false2
-.true2:
-    mov     rax, 1
+; by_count: evaluate the next rdi arguments
+by_count:
+    cmp     rdi, 1
+    je      one
+    cmp     rdi, 2
+    je      two
+    cmp     rdi, 3
+    je      three
+    cmp     rdi, 4
+    jne     disjunction
+    xor     ecx, ecx
+    mov     dl, '!'
+    call    is
+    jne     .parens
+    inc     r12
+    call    three
+    xor     al, 1
     ret
-.false2:
-    xor     rax, rax
+.parens:
+    mov     dl, '('
+    call    is
+    jne     disjunction
+    mov     ecx, 3
+    mov     dl, ')'
+    call    is
+    jne     disjunction
+    inc     r12
+    call    two
+    inc     r12
     ret
 
-; int_pair: rdi = a, rdx = b -> r8 = a value, r9 = b value
-int_pair:
-    mov     r10, rdx
-    call    parse_int
-    mov     r8, rax
-    mov     rdi, r10
-    call    parse_int
-    mov     r9, rax
+one:
+    mov     rax, [r14 + r12*8]
+    inc     r12
+    cmp     byte [rax], 0
+    setne   al
     ret
 
-; stat_ab: rdi = a, rdx = b; stat both; r8 = a exists, r9 = b exists
-stat_ab:
-    mov     r10, rdx
-    mov     rsi, statbuf
-    mov     rax, SYS_STAT
-    syscall
-    xor     r8, r8
-    test    rax, rax
-    js      .a_no
-    inc     r8
-.a_no:
-    mov     rdi, r10
-    mov     rsi, statbuf2
-    mov     rax, SYS_STAT
-    syscall
-    xor     r9, r9
-    test    rax, rax
-    js      .b_no
-    inc     r9
-.b_no:
+two:
+    xor     ecx, ecx
+    mov     dl, '!'
+    call    is
+    jne     .unary
+    inc     r12
+    call    one
+    xor     al, 1
+    ret
+.unary:
+    call    unary
+    jnc     .out
+    die     2, "unary operator expected"
+.out:
     ret
 
-; parse_int: rdi -> signed decimal, result in rax
-parse_int:
-    xor     rax, rax
-    xor     r11, r11
-    mov     dl, [rdi]
-    cmp     dl, '-'
-    jne     .p
-    mov     r11, 1
-    inc     rdi
-    jmp     .d
-.p:
-    cmp     dl, '+'
-    jne     .d
-    inc     rdi
-.d:
-    movzx   rdx, byte [rdi]
-    sub     dl, '0'
-    cmp     dl, 9
-    ja      .end
-    imul    rax, rax, 10
-    add     rax, rdx
-    inc     rdi
-    jmp     .d
+three:
+    mov     rdi, [r14 + r12*8 + 8]
+    call    find_binary
+    jnc     binary
+    xor     ecx, ecx
+    mov     dl, '!'
+    call    is
+    jne     .parens
+    inc     r12
+    call    two
+    xor     al, 1
+    ret
+.parens:
+    mov     dl, '('
+    call    is
+    jne     .junction
+    mov     ecx, 2
+    mov     dl, ')'
+    call    is
+    jne     .junction
+    inc     r12
+    call    one
+    inc     r12
+    ret
+.junction:
+    mov     rax, [r14 + r12*8 + 8]
+    call    is_junction
+    je      disjunction
+    die     2, "binary operator expected"
+
+; is_junction: ZF set when the string rax is -a or -o
+is_junction:
+    cmp     word [rax], "-a"
+    je      .end
+    cmp     word [rax], "-o"
+    jne     .out
 .end:
-    test    r11, r11
-    jz      .ret
-    neg     rax
-.ret:
+    cmp     byte [rax + 2], 0
+.out:
     ret
 
-; atou: rdi -> unsigned decimal, result in rax
-atou:
-    xor     rax, rax
-.l:
-    movzx   rdx, byte [rdi]
-    sub     dl, '0'
-    cmp     dl, 9
-    ja      .d
-    imul    rax, rax, 10
-    add     rax, rdx
-    inc     rdi
-    jmp     .l
-.d:
-    ret
-
-; streq: rdi, rsi -> ZF=1 if the strings are equal (preserves rdi/rsi)
-streq:
-    push    rdi
-    push    rsi
-.l:
-    mov     al, [rdi]
-    mov     dl, [rsi]
-    cmp     al, dl
-    jne     .done
-    test    al, al
-    jz      .done
-    inc     rdi
-    inc     rsi
-    jmp     .l
-.done:
-    pop     rsi
-    pop     rdi
-    ret
-
-; strcmp_sign: rdi, rsi -> rax = -1/0/1 by unsigned byte order
-strcmp_sign:
-    push    rcx
-    xor     rcx, rcx
-.l:
-    movzx   rax, byte [rdi + rcx]
-    movzx   rdx, byte [rsi + rcx]
-    cmp     rax, rdx
-    jb      .less
-    ja      .greater
-    test    rax, rax
-    jz      .equal
-    inc     rcx
-    jmp     .l
-.less:
-    mov     rax, -1
-    pop     rcx
-    ret
-.greater:
-    mov     rax, 1
-    pop     rcx
-    ret
-.equal:
-    xor     rax, rax
-    pop     rcx
-    ret
-
-; in_set: rdi -> string, rsi -> NUL-separated set (double NUL end); rax = 1/0
-in_set:
+; disjunction, conjunction, term: the grammar for longer expressions
+disjunction:
+    push    rbx
+    call    conjunction
+    mov     ebx, eax
 .next:
-    cmp     byte [rsi], 0
-    je      .no
-    call    streq
-    je      .yes
-.skip:
-    cmp     byte [rsi], 0
-    je      .skip_nul
-    inc     rsi
-    jmp     .skip
-.skip_nul:
-    inc     rsi
+    cmp     r12, r13
+    jae     .out
+    mov     rax, [r14 + r12*8]
+    cmp     word [rax], "-o"
+    jne     .out
+    cmp     byte [rax + 2], 0
+    jne     .out
+    inc     r12
+    call    conjunction
+    or      ebx, eax
     jmp     .next
-.yes:
-    mov     rax, 1
+.out:
+    mov     eax, ebx
+    pop     rbx
     ret
-.no:
-    xor     rax, rax
+
+conjunction:
+    push    rbx
+    call    term
+    mov     ebx, eax
+.next:
+    cmp     r12, r13
+    jae     .out
+    mov     rax, [r14 + r12*8]
+    cmp     word [rax], "-a"
+    jne     .out
+    cmp     byte [rax + 2], 0
+    jne     .out
+    inc     r12
+    call    term
+    and     ebx, eax
+    jmp     .next
+.out:
+    mov     eax, ebx
+    pop     rbx
+    ret
+
+term:
+    push    rbx
+    xor     ebx, ebx                    ;an odd number of "!"
+.bang:
+    xor     ecx, ecx
+    mov     dl, '!'
+    call    is
+    jne     .operand
+    inc     r12
+    xor     ebx, 1
+    jmp     .bang
+.operand:
+    cmp     r12, r13
+    jae     .missing
+    mov     dl, '('
+    call    is
+    jne     .simple
+    inc     r12
+    mov     edi, 1                      ;count what is inside
+.inside:
+    mov     ecx, edi
+    mov     dl, ')'
+    call    is
+    je      .counted
+    lea     rax, [r12 + rdi]
+    cmp     rax, r13
+    jae     .counted
+    inc     edi
+    cmp     edi, 4
+    jb      .inside
+    mov     rdi, r13                    ;too much to go by the number
+    sub     rdi, r12
+    cmp     rdi, 5
+    mov     eax, 5
+    cmovb   rdi, rax
+.counted:
+    cmp     r12, r13
+    jae     .missing
+    call    by_count
+    xor     ecx, ecx
+    mov     dl, ')'
+    push    rax
+    call    is
+    pop     rax
+    jne     .unclosed
+    inc     r12
+    jmp     .out
+.simple:
+    mov     rax, r13
+    sub     rax, r12
+    cmp     rax, 3
+    jb      .unary
+    mov     rdi, [r14 + r12*8 + 8]
+    call    find_binary
+    jc      .unary
+    call    binary
+    jmp     .out
+.unary:
+    mov     rax, r13
+    sub     rax, r12
+    cmp     rax, 2
+    jb      .string
+    call    unary
+    jnc     .out
+.string:
+    call    one
+.out:
+    xor     al, bl
+    movzx   eax, al
+    pop     rbx
+    ret
+.missing:
+    die     2, "argument expected"
+.unclosed:
+    die     2, "')' expected"
+
+; find_binary: rdi = string -> rsi = the function for that operator. CF set
+; when it is none.
+find_binary:
+    xor     eax, eax                    ;the string as eight bytes
+    xor     ecx, ecx
+.char:
+    movzx   edx, byte [rdi]
+    inc     rdi
+    test    edx, edx
+    jz      .search
+    shl     rdx, cl
+    or      rax, rdx
+    add     ecx, 8
+    cmp     ecx, 32
+    jb      .char
+    stc
+    ret
+.search:
+    test    rax, rax
+    jz      .none
+    mov     rcx, binary_ops
+.next:
+    mov     rsi, [rcx + 8]
+    cmp     rax, [rcx]
+    je      .out                        ;CF is clear
+    add     rcx, 16
+    cmp     qword [rcx], 0
+    jne     .next
+.none:
+    stc
+.out:
+    ret
+
+; binary: evaluate the next three arguments, the operator of which is rsi
+binary:
+    push    rbx
+    push    r15
+    mov     rbx, [r14 + r12*8]
+    mov     r15, [r14 + r12*8 + 16]
+    add     r12, 3
+    call    rsi
+    movzx   eax, al
+    pop     r15
+    pop     rbx
+    ret
+
+; The operators have their operands in rbx and r15.
+equal:
+    call    compare
+    sete    al
+    ret
+unequal:
+    call    compare
+    setne   al
+    ret
+before:
+    call    compare
+    setb    al
+    ret
+behind:
+    call    compare
+    seta    al
+    ret
+compare:
+    mov     rsi, rbx
+    mov     rdi, r15
+.char:
+    mov     al, [rsi]
+    cmp     al, [rdi]
+    jne     .out
+    inc     rsi
+    inc     rdi
+    test    al, al
+    jnz     .char
+.out:
+    ret
+
+int_eq:
+    call    integers
+    sete    al
+    ret
+int_ne:
+    call    integers
+    setne   al
+    ret
+int_lt:
+    call    integers
+    setl    al
+    ret
+int_le:
+    call    integers
+    setle   al
+    ret
+int_gt:
+    call    integers
+    setg    al
+    ret
+int_ge:
+    call    integers
+    setge   al
+    ret
+integers:
+    mov     rdi, rbx
+    call    integer
+    push    rax
+    mov     rdi, r15
+    call    integer
+    pop     rcx
+    cmp     rcx, rax
+    ret
+
+; integer: the number rdi, which can have blanks around it, -> rax. Exits when
+; it is not one.
+integer:
+    call    .blanks
+    xor     r8d, r8d
+    mov     al, [rdi]
+    cmp     al, '-'
+    sete    r8b
+    je      .sign
+    cmp     al, '+'
+    jne     .start
+.sign:
+    inc     rdi
+.start:
+    mov     rsi, rdi
+    xor     eax, eax                    ;negative, as that reaches further
+.digit:
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .end
+    imul    rax, 10
+    jo      .bad
+    sub     rax, rcx
+    jo      .bad
+    inc     rdi
+    jmp     .digit
+.end:
+    cmp     rdi, rsi
+    je      .bad
+    test    r8d, r8d
+    jnz     .signed
+    neg     rax
+    jo      .bad
+.signed:
+    push    rax
+    call    .blanks
+    pop     rax
+    cmp     byte [rdi], 0
+    jne     .bad
+    ret
+.bad:
+    die     2, "integer expected"
+.blank:
+    inc     rdi
+.blanks:
+    mov     al, [rdi]
+    cmp     al, ' '
+    je      .blank
+    sub     al, 9
+    cmp     al, 4
+    jbe     .blank
+    ret
+
+; both: stat rbx and r15; al, ah = 1 for each that exists
+both:
+    mov     rdi, rbx
+    mov     rsi, stat1
+    call    .stat
+    push    rax
+    mov     rdi, r15
+    mov     rsi, stat2
+    call    .stat
+    pop     rcx
+    mov     ah, al
+    mov     al, cl
+    ret
+.stat:
+    mov     eax, SYS_STAT
+    syscall
+    test    rax, rax
+    sete    al
+    ret
+
+same_file:
+    call    both
+    and     al, ah
+    jz      .out
+    mov     rcx, [stat1 + ST_INO]
+    cmp     rcx, [stat2 + ST_INO]
+    sete    al
+    mov     rcx, [stat1 + ST_DEV]
+    cmp     rcx, [stat2 + ST_DEV]
+    sete    cl
+    and     al, cl
+.out:
+    ret
+
+; newer, older: a file that exists is newer than one that does not
+newer:
+    call    both
+    cmp     ax, 0x0101
+    je      .times
+    cmp     al, ah
+    seta    al
+    ret
+.times:
+    call    file_times
+    setg    al
+    ret
+older:
+    call    both
+    cmp     ax, 0x0101
+    je      .times
+    cmp     al, ah
+    setb    al
+    ret
+.times:
+    call    file_times
+    setl    al
+    ret
+file_times:
+    mov     rcx, [stat1 + ST_MTIME]
+    cmp     rcx, [stat2 + ST_MTIME]
+    jne     .out
+    mov     rcx, [stat1 + ST_MTIME + 8]
+    cmp     rcx, [stat2 + ST_MTIME + 8]
+.out:
+    ret
+
+; unary: evaluate the next two arguments. CF set, and nothing used, when the
+; first is not an operator.
+unary:
+    push    rbx
+    mov     rbx, [r14 + r12*8 + 8]
+    mov     rax, [r14 + r12*8]
+    cmp     byte [rax], '-'
+    jne     .none
+    movzx   ecx, byte [rax + 1]
+    test    ecx, ecx
+    jz      .none
+    cmp     byte [rax + 2], 0
+    jne     .none
+    add     r12, 2
+    cmp     cl, 'n'
+    je      .nonempty
+    cmp     cl, 'z'
+    je      .empty
+    cmp     cl, 't'
+    je      .terminal
+    mov     edx, 4
+    cmp     cl, 'r'
+    je      .access
+    mov     edx, 2
+    cmp     cl, 'w'
+    je      .access
+    mov     edx, 1
+    cmp     cl, 'x'
+    je      .access
+    cmp     cl, 'h'
+    je      .link
+    cmp     cl, 'L'
+    je      .link
+    mov     edx, 0x8000                 ;file types
+    cmp     cl, 'f'
+    je      .type
+    mov     edx, 0x4000
+    cmp     cl, 'd'
+    je      .type
+    mov     edx, 0x6000
+    cmp     cl, 'b'
+    je      .type
+    mov     edx, 0x2000
+    cmp     cl, 'c'
+    je      .type
+    mov     edx, 0x1000
+    cmp     cl, 'p'
+    je      .type
+    mov     edx, 0xC000
+    cmp     cl, 'S'
+    je      .type
+    mov     edx, 0o4000                 ;mode bits
+    cmp     cl, 'u'
+    je      .bit
+    mov     edx, 0o2000
+    cmp     cl, 'g'
+    je      .bit
+    mov     edx, 0o1000
+    cmp     cl, 'k'
+    je      .bit
+    cmp     cl, 'e'
+    je      .exists
+    cmp     cl, 's'
+    je      .size
+    cmp     cl, 'O'
+    je      .owner
+    cmp     cl, 'G'
+    je      .group
+    cmp     cl, 'N'
+    je      .unread
+    sub     r12, 2
+.none:
+    stc
+    jmp     .out
+.nonempty:
+    cmp     byte [rbx], 0
+    setne   al
+    jmp     .done
+.empty:
+    cmp     byte [rbx], 0
+    sete    al
+    jmp     .done
+.terminal:
+    mov     rdi, rbx
+    call    integer
+    mov     rdi, rax
+    mov     ecx, eax
+    xor     eax, eax
+    cmp     rdi, rcx                    ;a descriptor has 32 bits
+    jne     .done
+    mov     eax, SYS_IOCTL_ID
+    mov     esi, TCGETS
+    mov     rdx, terminal
+    syscall
+    jmp     .zero
+.access:                                ;for the effective ids, if the kernel
+    push    rdx                         ;can do that
+    mov     eax, SYS_FACCESSAT2
+    mov     edi, AT_FDCWD
+    mov     rsi, rbx
+    mov     r10d, AT_EACCESS
+    syscall
+    pop     rsi
+    cmp     rax, -38                    ;ENOSYS
+    jne     .zero
+    mov     eax, SYS_ACCESS_ID
+    mov     rdi, rbx
+    syscall
+.zero:
+    test    rax, rax
+    sete    al
+    jmp     .done
+.link:
+    mov     eax, SYS_LSTAT
+    mov     edx, 0xA000
+    jmp     .stat_type
+.type:
+    mov     eax, SYS_STAT
+.stat_type:
+    call    .stat
+    jne     .false
+    mov     eax, [stat1 + ST_MODE]
+    and     eax, 0xF000
+    cmp     eax, edx
+    sete    al
+    jmp     .done
+.bit:
+    mov     eax, SYS_STAT
+    call    .stat
+    jne     .false
+    test    [stat1 + ST_MODE], edx
+    setnz   al
+    jmp     .done
+.exists:
+    mov     eax, SYS_STAT
+    call    .stat
+    sete    al
+    jmp     .done
+.size:
+    mov     eax, SYS_STAT
+    call    .stat
+    jne     .false
+    cmp     qword [stat1 + ST_SIZE], 0
+    setne   al
+    jmp     .done
+.owner:
+    mov     eax, SYS_STAT
+    call    .stat
+    jne     .false
+    mov     eax, 107                    ;geteuid
+    syscall
+    cmp     eax, [stat1 + ST_UID]
+    sete    al
+    jmp     .done
+.group:
+    mov     eax, SYS_STAT
+    call    .stat
+    jne     .false
+    mov     eax, 108                    ;getegid
+    syscall
+    cmp     eax, [stat1 + ST_GID]
+    sete    al
+    jmp     .done
+.unread:
+    mov     eax, SYS_STAT
+    call    .stat
+    jne     .false
+    mov     rcx, [stat1 + ST_MTIME]
+    cmp     rcx, [stat1 + ST_ATIME]
+    jne     .compared
+    mov     rcx, [stat1 + ST_MTIME + 8]
+    cmp     rcx, [stat1 + ST_ATIME + 8]
+.compared:
+    setg    al
+    jmp     .done
+.false:
+    xor     eax, eax
+.done:
+    movzx   eax, al
+    clc
+.out:
+    pop     rbx
+    ret
+.stat:                                  ;ZF set on success; preserves rdx
+    mov     rdi, rbx
+    mov     rsi, stat1
+    push    rdx
+    syscall
+    pop     rdx
+    test    rax, rax
     ret
