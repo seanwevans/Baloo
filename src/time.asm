@@ -1,133 +1,164 @@
-; src/time.asm
+; src/time.asm -- time(1): run a command and report how long it took.
+; Usage: time [-p] COMMAND [ARG...]
+;
+; The elapsed, user and system times go to standard error in seconds, in the
+; format POSIX gives for -p, which is the only one here. The exit status is the
+; command's own: 128 + N when signal N ended it, 127 when it was not found and
+; 126 when it could not be run.
 
     %include "include/sysdefs.inc"
 
-section .bss
-    start_ts    resq 2                  ;struct timespec for start
-    end_ts      resq 2                  ;struct timespec for end
-    rusage_buf  resb 144                ;struct rusage
-    argv_ptr    resq 1
-    env_ptr     resq 1
-    num_buf     resb 32
+    %define PROG "time"
 
-section .data
-    usage_msg   db "Usage: time command [args...]", 10
-    usage_len   equ $ - usage_msg
-    exec_err    db "time: exec failed", 10
-    exec_err_len equ $ - exec_err
-    real_str    db "real ",0
-    user_str    db "user ",0
-    sys_str     db "sys ",0
-    newline     db WHITESPACE_NL
+    %include "include/util.inc"
+
+    %define SIGINT 2
+    %define SIGQUIT 3
+
+section .bss
+    start       resq 2
+    stop        resq 2
+    rusage      resb 144
+    status      resd 1
+    sigact      resq 4                  ;struct kernel_sigaction
+    text        resb 32
+
+section .rodata
+    optstring   db "p", 0
+    real_str    db "real ", 0
+    user_str    db "user ", 0
+    sys_str     db "sys ", 0
 
 section .text
 global _start
 
 _start:
-    pop     rax                         ;argc
-    mov     rbx, rsp                    ;argv pointer
-    lea     r12, [rbx + rax*8 + 8]      ;env pointer
-    cmp     rax, 2
-    jl      .usage
-    add     rbx, 8                      ;argv[1]
-    mov     [argv_ptr], rbx
-    mov     [env_ptr], r12
-
-; get start time
-    mov     rax, SYS_CLOCK_GETTIME
-    mov     rdi, CLOCK_MONOTONIC
-    mov     rsi, start_ts
-    syscall
-
-; fork
-    mov     rax, SYS_FORK
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    cmp     al, 'p'
+    je      .options
+    test    al, al
+    jnz     .usage
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .usage
+    mov     rsi, start
+    call    now
+    mov     eax, SYS_FORK
     syscall
     test    rax, rax
-    je      .child
-    mov     r12, rax                    ;child pid
-
-; parent waits
-    mov     rax, SYS_WAIT4
-    mov     rdi, r12                    ;pid
-    xor     rsi, rsi                    ;status
-    xor     rdx, rdx                    ;options
-    mov     r10, rusage_buf
+    js      .fail
+    jnz     .parent
+    mov     rcx, [opt_idx]
+    mov     rax, [opt_argv]
+    lea     rdi, [rax + rcx*8]
+    jmp     exec_or_die
+.parent:
+    mov     rbx, rax
+    mov     qword [sigact], SIG_IGN     ;an interrupt is meant for the command
+    mov     edi, SIGINT
+    call    ignore
+    mov     edi, SIGQUIT
+    call    ignore
+.wait:
+    mov     eax, SYS_WAIT4
+    mov     rdi, rbx
+    mov     rsi, status
+    xor     edx, edx
+    mov     r10, rusage
     syscall
+    cmp     rax, -EINTR
+    je      .wait
+    test    rax, rax
+    js      .fail
+    mov     rsi, stop
+    call    now
 
-; end time
-    mov     rax, SYS_CLOCK_GETTIME
-    mov     rdi, CLOCK_MONOTONIC
-    mov     rsi, end_ts
-    syscall
-
-; compute and print
-    write   STDOUT_FILENO, real_str, 5
-    mov     rax, [end_ts]
-    sub     rax, [start_ts]
-    mov     rdi, rax
-    call    print_decimal
-    write   STDOUT_FILENO, newline, 1
-
-    write   STDOUT_FILENO, user_str, 5
-    mov     rdi, [rusage_buf]
-    call    print_decimal
-    write   STDOUT_FILENO, newline, 1
-
-    write   STDOUT_FILENO, sys_str, 4
-    mov     rdi, [rusage_buf+16]
-    call    print_decimal
-    write   STDOUT_FILENO, newline, 1
-
-    exit    0
-
-.child:
-    mov     rdi, [argv_ptr]
-    mov     rsi, [argv_ptr]
-    mov     rdx, [env_ptr]
-    mov     rdi, [rsi]                  ;command path
-    call    __path_execve
-
-    write   STDERR_FILENO, exec_err, exec_err_len
-    exit    1
-
-.usage:
-    write   STDERR_FILENO, usage_msg, usage_len
-    exit    1
-
-; print_decimal: prints rdi in decimal
-print_decimal:
-    push    rbx
-    cmp     rdi, 0
-    jne     .loop_start
-    mov     byte [num_buf+31], '0'
-    mov     rdx, 1
-    mov     rsi, num_buf+31
-    mov     rdi, STDOUT_FILENO
-    mov     rax, SYS_WRITE
-    syscall
-    pop     rbx
-    ret
-
-.loop_start:
-    mov     rsi, num_buf+32
-    xor     rcx, rcx
-    mov     rax, rdi
-    mov     r8, 10
-
-.loop:
-    xor     rdx, rdx
+    mov     rsi, real_str
+    call    err_str
+    mov     rax, [stop]
+    sub     rax, [start]
+    mov     rdx, [stop + 8]
+    sub     rdx, [start + 8]
+    jns     .elapsed
+    dec     rax
+    add     rdx, 1000000000
+.elapsed:
+    mov     rcx, rax
+    mov     rax, rdx
+    xor     edx, edx
+    mov     r8d, 10000000               ;hundredths of a second
     div     r8
-    add     rdx, '0'
-    dec     rsi
-    mov     [rsi], dl
-    inc     rcx
-    test    rax, rax
-    jnz     .loop
+    call    show
+    mov     rsi, user_str
+    call    err_str
+    mov     rdi, rusage
+    call    show_timeval
+    mov     rsi, sys_str
+    call    err_str
+    mov     rdi, rusage + 16
+    call    show_timeval
 
-    mov     rdi, STDOUT_FILENO
-    mov     rax, SYS_WRITE
-    mov     rdx, rcx
+    mov     eax, [status]
+    mov     edi, eax
+    shr     edi, 8
+    and     edi, 0xff
+    and     eax, 0x7f
+    jz      .exit
+    lea     edi, [rax + 128]
+.exit:
+    mov     eax, SYS_EXIT
     syscall
+.fail:
+    xor     edi, edi
+    call    warn_errno
+    finish  1
+.usage:
+    usage   2, "time [-p] COMMAND [ARG...]"
 
-    pop     rbx
+now:
+    mov     eax, SYS_CLOCK_GETTIME
+    mov     edi, CLOCK_MONOTONIC
+    syscall
     ret
+
+ignore:
+    mov     eax, SYS_RT_SIGACTION
+    mov     rsi, sigact
+    xor     edx, edx
+    mov     r10d, 8
+    syscall
+    ret
+
+show_timeval:
+    mov     rcx, [rdi]
+    mov     rax, [rdi + 8]
+    xor     edx, edx
+    mov     r8d, 10000
+    div     r8
+; show: rcx = seconds, rax = hundredths -> "S.HH" and a newline
+show:
+    mov     r8d, 10
+    xor     edx, edx
+    div     r8
+    add     al, '0'
+    add     dl, '0'
+    mov     rdi, text + 24
+    mov     byte [rdi], '.'
+    mov     [rdi + 1], al
+    mov     [rdi + 2], dl
+    mov     byte [rdi + 3], 10
+    mov     rax, rcx
+    call    fmt_uint
+    mov     rcx, rdx
+    mov     rdi, text + 24
+    sub     rdi, rcx
+    mov     r9, rdi
+    rep     movsb
+    mov     rsi, r9
+    mov     rdx, text + 28
+    sub     rdx, r9
+    mov     edi, STDERR_FILENO
+    jmp     write_all
