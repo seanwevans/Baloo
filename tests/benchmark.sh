@@ -34,7 +34,7 @@ head -c 1048576 </dev/urandom > "$TMPDIR/file"
 benchmark() {
   local name=$1
   shift
-  echo "\n== $name =="
+  printf '\n== %s ==\n' "$name"
   hyperfine --ignore-failure "$@"
 }
 

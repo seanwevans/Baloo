@@ -14,19 +14,19 @@ BINDIR ?= $(PREFIX)/bin
 INSTALL ?= install
 INSTALL_PROGRAM ?= $(INSTALL) -m 755
 
-.PHONY: all setup install uninstall clean test format lint-format update-readme check-readme check-readme-links
+.PHONY: all install uninstall clean test format lint-format update-readme check-readme check-readme-links
 
 .SECONDARY: $(OBJ)
 
-all: setup $(BIN)
+all: $(BIN)
 
-setup:
-	mkdir -p build bin
+build bin:
+	mkdir -p $@
 
-build/%.o: src/%.asm
+build/%.o: src/%.asm $(INC) | build
 	nasm -f elf64 $< -o $@
 
-bin/%: build/%.o
+bin/%: build/%.o | bin
 	ld -o $@ $<
 
 format:
