@@ -1,236 +1,300 @@
-; src/head.asm -- head(1): output the first part of files.
-; Options: -n NUM (lines), -c NUM (bytes), -NUM (lines), -v (headers),
-; -q (no headers), and "-"/no operand meaning stdin. The last of -n/-c wins.
-; Reads a byte at a time so a following consumer sees the untouched stream.
+; src/head.asm -- head(1): print the first part of files.
+; Usage: head [-qv] [-n [-]LINES | -c [-]BYTES | -LINES] [FILE...]
+;   -n, -c  how many lines (default 10) or bytes; with a "-", everything but
+;           that many at the end. The last of the two wins.
+;   -v, -q  always or never print headers (default: with several files)
+;
+; No more is taken from standard input than is printed, so that the command
+; after this one in a script gets the rest: input that can seek is moved back,
+; other input is read byte by byte.
 
     %include "include/sysdefs.inc"
 
-section .data
-    hdr1        db "==> "
-    hdr1_len    equ $ - hdr1
-    hdr2        db " <==", WHITESPACE_NL
-    hdr2_len    equ $ - hdr2
-    nl          db WHITESPACE_NL
-    stdin_name  db "standard input", 0
-    open_err    db "head: cannot open file", WHITESPACE_NL
-    open_err_len equ $ - open_err
+    %define PROG "head"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/size.inc"
+
+    %define BUFFER_SIZE 65536
+    %define SEEK_CUR 1
 
 section .bss
-    files       resq 128                ;file operand pointers
-    nfiles      resq 1
-    mode_bytes  resb 1                  ;0 = lines, 1 = bytes
+    buffer      resb BUFFER_SIZE
     count       resq 1
-    v_flag      resb 1
-    q_flag      resb 1
-    cur_fd      resq 1
-    onebyte     resb 1
-    exit_status resq 1
+    bytes       resb 1                  ;count bytes, not lines
+    but_last    resb 1
+    headers     resb 1
+    not_first   resb 1
+    status      resb 1
+
+section .rodata
+    optstring   db "0123456789c:n:qv", 0
+    dash        db "-", 0
+    stdin_name  db "standard input", 0
+    before      db "==> ", 0
+    after       db " <==", 10, 0
 
 section .text
-global          _start
+global _start
 
 _start:
-    mov         byte [mode_bytes], 0
-    mov         qword [count], 10
-    mov         byte [v_flag], 0
-    mov         byte [q_flag], 0
-    mov         qword [nfiles], 0
-    mov         qword [exit_status], 0
+    args_init
+    mov     qword [count], 10
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    test    al, al
+    jz      .parsed
+    mov     rdi, [opt_arg]
+    cmp     al, 'q'
+    je      .headers
+    cmp     al, 'v'
+    je      .headers
+    cmp     al, 'n'
+    je      .lines
+    cmp     al, 'c'
+    jne     .digits
+    mov     byte [bytes], 1
+    jmp     .count
+.lines:
+    mov     byte [bytes], 0
+.count:
+    mov     byte [but_last], 0
+    cmp     byte [rdi], '-'
+    jne     .size
+    mov     byte [but_last], 1
+    inc     rdi
+.size:
+    call    parse_size
+    jc      .badcount
+    mov     [count], rax
+    jmp     .options
+.digits:                                ;"-NUM": getopt gives the digits singly
+    movzx   eax, al
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .usage
+.digit:
+    mov     rsi, [opt_pos]
+    test    rsi, rsi
+    jz      .short
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .badcount
+    imul    rax, 10
+    jo      .badcount
+    add     rax, rcx
+    js      .badcount
+    inc     rsi
+    xor     edx, edx
+    cmp     byte [rsi], 0
+    cmove   rsi, rdx
+    mov     [opt_pos], rsi
+    jmp     .digit
+.short:
+    mov     [count], rax
+    mov     byte [bytes], 0
+    mov     byte [but_last], 0
+    jmp     .options
+.headers:
+    mov     [headers], al
+    jmp     .options
 
-    mov         r12, [rsp]              ;argc
-    lea         r13, [rsp + 16]         ;&argv[1]
-    dec         r12                     ;operand count
-
-parse:
-    cmp         r12, 0
-    je          run
-    mov         rdi, [r13]
-    add         r13, 8
-    dec         r12
-    cmp         byte [rdi], '-'
-    jne         .file
-    cmp         byte [rdi + 1], 0       ;lone "-" is a stdin operand
-    je          .file
-;it is an option argument
-    inc         rdi                     ;past '-'
-    movzx       eax, byte [rdi]
-    cmp         al, '0'
-    jb          .scan
-    cmp         al, '9'
-    ja          .scan
-;"-NUM" shorthand for -n NUM
-    call        atoi
-    mov         [count], rax
-    mov         byte [mode_bytes], 0
-    jmp         parse
-.scan:
-    movzx       eax, byte [rdi]
-    test        al, al
-    je          parse
-    cmp         al, 'v'
-    je          .set_v
-    cmp         al, 'q'
-    je          .set_q
-    cmp         al, 'n'
-    je          .set_n
-    cmp         al, 'c'
-    je          .set_c
-    inc         rdi                     ;ignore unknown option letters
-    jmp         .scan
-.set_v:
-    mov         byte [v_flag], 1
-    inc         rdi
-    jmp         .scan
-.set_q:
-    mov         byte [q_flag], 1
-    inc         rdi
-    jmp         .scan
-.set_n:
-    mov         byte [mode_bytes], 0
-    inc         rdi
-    call        take_number
-    jmp         parse
-.set_c:
-    mov         byte [mode_bytes], 1
-    inc         rdi
-    call        take_number
-    jmp         parse
+.parsed:
+    call    next_arg
+    mov     r12, rax                    ;current file
+    call    next_arg
+    mov     r13, rax                    ;the one after
+    test    r12, r12
+    jnz     .several
+    mov     r12, dash
+.several:
+    cmp     byte [headers], 0
+    jne     .file
+    test    r13, r13
+    setz    al
+    lea     eax, [rax + rax*4]          ;'q' for a single file, 'v' otherwise
+    mov     ecx, 'v'
+    sub     ecx, eax
+    mov     [headers], cl
 .file:
-    mov         rcx, [nfiles]
-    mov         [files + rcx*8], rdi
-    inc         rcx
-    mov         [nfiles], rcx
-    jmp         parse
-
-run:
-    mov         r15, [nfiles]
-    test        r15, r15
-    jnz         .have
-    mov         qword [files], stdin_name ;no operand -> stdin
-    mov         qword [nfiles], 1
-    mov         r15, 1
-.have:
-    xor         r14, r14                ;file index
-.loop:
-    cmp         r14, r15
-    jge         .done
-    mov         rbx, [files + r14*8]    ;current name
-
-;print a header when there are several files or -v was given
-    cmp         byte [q_flag], 1
-    je          .no_header
-    cmp         byte [v_flag], 1
-    je          .header
-    cmp         r15, 1
-    jle         .no_header
+    mov     rdi, r12
+    call    open_in
+    jc      .failed
+    mov     rbx, rax
+    cmp     byte [headers], 'v'
+    jne     .copy
+    cmp     byte [not_first], 0
+    je      .header
+    mov     al, 10
+    call    out_byte
 .header:
-    test        r14, r14
-    jz          .hdr_write
-    write       STDOUT_FILENO, nl, 1    ;blank line between file headers
-.hdr_write:
-    write       STDOUT_FILENO, hdr1, hdr1_len
-    mov         rsi, rbx
-    call        strlen                  ;rbx clobbered? sysdefs strlen -> rbx
-    mov         rax, SYS_WRITE
-    mov         rdi, STDOUT_FILENO
-    mov         rsi, [files + r14*8]
-    mov         rdx, rbx
-    syscall
-    write       STDOUT_FILENO, hdr2, hdr2_len
-.no_header:
-    mov         rdi, [files + r14*8]
-    call        head_one
-    inc         r14
-    jmp         .loop
-.done:
-    mov         rdi, [exit_status]
-    mov         rax, SYS_EXIT
-    syscall
-
-; head_one: rdi -> name; open (or stdin), emit the requested prefix, close
-head_one:
-    cmp         rdi, stdin_name
-    je          .stdin
-    cmp         byte [rdi], '-'
-    jne         .open
-    cmp         byte [rdi + 1], 0
-    jne         .open
-.stdin:
-    mov         qword [cur_fd], STDIN_FILENO
-    jmp         .emit
-.open:
-    mov         rax, SYS_OPEN
-    mov         rsi, O_RDONLY
-    xor         rdx, rdx
-    syscall
-    test        rax, rax
-    js          .open_fail
-    mov         [cur_fd], rax
-.emit:
-    mov         r10, [count]            ;remaining lines or bytes
-.byte_loop:
-    test        r10, r10
-    jz          .close
-    mov         rax, SYS_READ
-    mov         rdi, [cur_fd]
-    mov         rsi, onebyte
-    mov         rdx, 1
-    syscall
-    cmp         rax, 0
-    jle         .close                  ;EOF or error
-    mov         rax, SYS_WRITE
-    mov         rdi, STDOUT_FILENO
-    mov         rsi, onebyte
-    mov         rdx, 1
-    syscall
-    cmp         byte [mode_bytes], 1
-    je          .dec
-    cmp         byte [onebyte], WHITESPACE_NL
-    jne         .byte_loop
-.dec:
-    dec         r10
-    jmp         .byte_loop
+    mov     byte [not_first], 1
+    mov     rsi, before
+    call    out_str
+    mov     rsi, r12
+    cmp     word [r12], '-'
+    jne     .named
+    mov     rsi, stdin_name
+.named:
+    call    out_str
+    mov     rsi, after
+    call    out_str
+.copy:
+    cmp     byte [but_last], 0
+    jne     .shorten
+    call    copy_first
+    jmp     .copied
+.shorten:
+    call    copy_but_last
+.copied:
+    test    rax, rax
+    jns     .close
+    mov     rdi, r12
+    call    warn_errno
+    mov     byte [status], 1
 .close:
-    cmp         qword [cur_fd], STDIN_FILENO
-    je          .ret
-    mov         rax, SYS_CLOSE
-    mov         rdi, [cur_fd]
-    syscall
-.ret:
-    ret
-.open_fail:
-    write       STDERR_FILENO, open_err, open_err_len
-    mov         qword [exit_status], 1
-    ret
-
-; take_number: rdi -> either the rest of this option arg, or the next arg;
-; parse it as the count. Advances r13/r12 when it consumes the next arg.
-take_number:
-    cmp         byte [rdi], 0
-    jne         .here
-    mov         rdi, [r13]              ;value is the following argument
-    add         r13, 8
-    dec         r12
-.here:
-    call        atoi
-    mov         [count], rax
-;point rdi at the NUL so the option scan ends
-    ret
-
-; atoi: rdi -> decimal digits, result in rax; leaves rdi at first non-digit
-atoi:
-    xor         rax, rax
-.loop:
-    movzx       r9, byte [rdi]
-    cmp         r9b, '0'
-    jb          .done
-    cmp         r9b, '9'
-    ja          .done
-    imul        rax, rax, 10
-    sub         r9b, '0'
-    movzx       r9, r9b
-    add         rax, r9
-    inc         rdi
-    jmp         .loop
+    mov     rdi, rbx
+    call    close_in
+    jmp     .next
+.failed:
+    mov     byte [status], 1
+.next:
+    mov     r12, r13
+    test    r12, r12
+    jz      .done
+    call    next_arg
+    mov     r13, rax
+    jmp     .file
 .done:
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.badcount:
+    die     1, "invalid number"
+.usage:
+    usage   1, "head [-qv] [-n LINES | -c BYTES] [FILE...]"
+
+; copy_first: print the first [count] lines or bytes of rbx -> rax < 0 when
+; reading fails
+copy_first:
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, [count]
+    mov     eax, SYS_LSEEK
+    mov     rdi, rbx
+    xor     esi, esi
+    mov     edx, SEEK_CUR
+    syscall
+    mov     r13d, BUFFER_SIZE           ;how much to read at a time
+    test    rax, rax
+    jns     .read
+    cmp     byte [bytes], 0
+    jne     .read
+    mov     r13d, 1
+.read:
+    test    r12, r12
+    jz      .done
+    cmp     byte [bytes], 0
+    je      .sized
+    cmp     r13, r12
+    jbe     .sized
+    mov     r13, r12
+.sized:
+    xor     eax, eax
+    mov     rdi, rbx
+    mov     rsi, buffer
+    mov     rdx, r13
+    syscall
+    cmp     rax, -EINTR
+    je      .sized
+    test    rax, rax
+    jle     .out
+    mov     r14, rax
+    mov     rdx, rax
+    cmp     byte [bytes], 0
+    je      .scan
+    sub     r12, rax
+    jmp     .print
+.scan:                                  ;up to the last newline wanted
+    mov     rdi, buffer
+    mov     rcx, r14
+.line:
+    mov     al, 10
+    repne   scasb
+    jne     .print
+    dec     r12
+    jz      .enough
+    test    rcx, rcx
+    jnz     .line
+    jmp     .print
+.enough:
+    mov     rdx, rdi
+    sub     rdx, buffer
+.print:
+    push    rdx
+    mov     rsi, buffer
+    call    out_buf
+    pop     rdx
+    cmp     r13, 1
+    jne     .excess
+    cmp     byte [buffer], 10           ;input arriving slowly is shown by line
+    jne     .read
+    call    out_flush
+    jmp     .read
+.excess:
+    mov     rsi, rdx                    ;give back what was not printed
+    sub     rsi, r14
+    jz      .read
+    mov     eax, SYS_LSEEK
+    mov     rdi, rbx
+    mov     edx, SEEK_CUR
+    syscall
+    jmp     .read
+.done:
+    xor     eax, eax
+.out:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; copy_but_last: print rbx without its last [count] lines or bytes
+copy_but_last:
+    mov     rdi, rbx
+    call    slurp
+    mov     rsi, rax
+    mov     rcx, [count]
+    cmp     byte [bytes], 0
+    jne     .bytes
+    lea     rdi, [rax + rdx]            ;end of what is kept
+.line:
+    test    rcx, rcx
+    jz      .found
+    cmp     rdi, rsi
+    je      .found
+    dec     rdi                         ;the line's own newline, if any
+.back:
+    cmp     rdi, rsi
+    je      .counted
+    cmp     byte [rdi - 1], 10
+    je      .counted
+    dec     rdi
+    jmp     .back
+.counted:
+    dec     rcx
+    jmp     .line
+.found:
+    mov     rdx, rdi
+    sub     rdx, rsi
+    jmp     .print
+.bytes:
+    sub     rdx, rcx
+    jbe     .out
+.print:
+    call    out_buf
+.out:
+    mov     rax, [slurp_err]
     ret
