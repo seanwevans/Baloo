@@ -1048,7 +1048,12 @@ PO
 }
 
 @test "localedef — compiles a locale" {
-  skip "needs a charmap/input locale; prints usage and exits 1 in CI"
+  printf 'LC_NUMERIC\ndecimal_point ","\nthousands_sep ""\nEND LC_NUMERIC\n' >"$TMP/src"
+  # the other categories are missing, which is a warning; ASCII comes with the program
+  run "$BIN/localedef" -c -i "$TMP/src" "$TMP/out/"
+  assert_failure 1
+  run env LC_ALL=C grep -aqP ',\x00\x00' "$TMP/out/LC_NUMERIC"
+  assert_success
 }
 
 @test "lp — accepts input" {
