@@ -1,14 +1,28 @@
 ; src/m4.asm -- m4(1): a macro processor.
-; Usage: m4 [-D NAME[=TEXT]] [-U NAME] [-I DIR] [-P] [FILE...]
+; Usage: m4 [OPTION...] [FILE...]
 ;
-;   -D  define a macro
-;   -I  look for included files in DIR as well, before those in $M4PATH
-;   -P  put m4_ in front of the names of the builtins
-;   -U  undefine a macro
+;   -D NAME[=TEXT]  define a macro
+;   -d[FLAGS]       what to show about macros that are traced, see debugmode
+;   -E              messages make the exit status 1; twice: stop at the first
+;   -F FILE         write all definitions to a file at the end
+;   -G, -g          without what GNU m4 adds, or with it
+;   -I DIR          look for included files in DIR, before those in $M4PATH
+;   -L NUMBER       how deep macros can be nested
+;   -l NUMBER       show no more of an argument in a trace
+;   -o FILE         where traces go
+;   -P              put m4_ in front of the names of the builtins
+;   -Q              no warnings about the number of arguments
+;   -R FILE         begin with the definitions that -F has written
+;   -s              write #line lines for cc
+;   -t NAME         trace a macro
+;   -U NAME         undefine a macro
 ;
-; No FILE or "-" is standard input. Has the builtins of POSIX, and of those
-; that GNU m4 adds __file__, __line__, builtin, esyscmd and indir. Its others,
-; such as format, patsubst and regexp, are not implemented, and neither is -s.
+; The long names of GNU m4 are there as well; -B, -H, -i, -N, -S, -T and
+; --warn-macro-sequence are accepted and do nothing.
+; No FILE or "-" is standard input. Has all builtins of GNU m4 1.4 but
+; changeword, which that has only as an experiment, and the conversions a and A
+; of format. The others for floating point numbers work on the decimal number
+; that was given, not on the nearest binary one.
 ;
 ; What a macro stands for goes in front of the rest of the input, so that is a
 ; stack: files, and texts that are to be scanned again. All of the macros that
@@ -23,8 +37,10 @@
     %include "include/permute.inc"
     %include "include/slurp.inc"
     %include "include/msort.inc"
+    %include "include/longopts.inc"
+    %include "include/regex.inc"
+    %include "include/numformat.inc"
 
-    %define SYS_MUNMAP 11
     %define SYS_PIPE 22
     %define SYS_GETPID 39
     %define SYS_FORK 57
@@ -49,6 +65,26 @@
     %define K_FILE 1
     %define K_DEF 2                     ;a builtin, F_CUR is its number + 1
     %define K_BOTTOM 3
+    %define K_WRAP 4                    ;from m4wrap, F_NAME and F_LINE say where
+
+    %ifndef SYS_DUP
+    %define SYS_DUP 32
+    %endif
+; what debugmode, -d and traces show
+    %define DB_ARGS 1                   ;a
+    %define DB_CALL 2                   ;c
+    %define DB_EXPANSION 4              ;e
+    %define DB_FILE 8                   ;f
+    %define DB_INPUT 16                 ;i
+    %define DB_LINE 32                  ;l
+    %define DB_PATH 64                  ;p
+    %define DB_QUOTE 128                ;q
+    %define DB_ALL 256                  ;t
+    %define DB_ID 512                   ;x
+    %define DB_DEFAULT (DB_ARGS | DB_EXPANSION | DB_QUOTE)
+    %define DB_EVERY 1023
+
+    %define PATTERNS 64                 ;expressions that are kept, a power of 2
 
 ; what next_token finds
     %define T_EOF 0
@@ -112,12 +148,15 @@ section .bss
     rquote      resq 2
     lcomment    resq 2
     rcomment    resq 2
-    wraps       resq 1                  ;a list, last first: next, length, text
+    wraps       resq 1                  ;a list, last first: next, length, file, line, text
     collecting  resq 1                  ;not 0 while arguments are read
     depth       resq 1
     abase       resq 1                  ;arguments of the current macro
     argc        resq 1
     call_line   resq 1                  ;for messages
+    call_name   resq 1                  ;the file, for traces
+    pend_mem    resq 1                  ;a trace that waits for its result
+    pend_end    resq 1
     builtin_now resq 1
     sysval      resq 1
     dirs        resq 1                  ;entries of 8 bytes, for -I
@@ -132,13 +171,88 @@ section .bss
     wait_status resd 1
     pipe_fds    resd 2
     opt_P       resb 1
-    trace_all   resb 1
     status      resb 1
     found_name  resq 1
     path_mem    resb 8192
+    debug       resd 1                  ;DB_...
+    debug_fd    resq 1                  ;-1 for nowhere
+    debug_end   resq 1                  ;of what is to be written there
+    debug_mem   resq 1
+    arg_length  resq 1                  ;-l
+    call_id     resq 1
+    limit       resq 1                  ;-L
+    fatal_level resq 1                  ;-E
+    is_fatal    resb 1
+    opt_G       resb 1
+    opt_Q       resb 1
+    opt_s       resb 1
+    in_line     resb 1                  ;-s: not at the start of a line
+    warned_0    resb 1                  ;about "\0"
+    out_line    resq 1                  ;-s: the line that the output is in
+    freeze_to   resq 1
+    freeze_from resq 1
+    patterns    resq 4 * PATTERNS       ;groups, text, length, program
+    rx_now      resq 1
+    rx_now_groups resq 1
 
 section .rodata
-    optstring   db "D:EI:PQU:", 0
+    optstring   db "B:D:d:EeF:GgH:I:iL:l:N:o:PQR:S:sT:t:U:12:3", 0
+    long_names  db "define", 0, "D", "debug", 0, "d", "fatal-warnings", 0, "E"
+    db "interactive", 0, "i", "freeze-state", 0, "F"
+    db "traditional", 0, "G", "gnu", 0, "g", "hashsize", 0, "H"
+    db "include", 0, "I", "nesting-limit", 0, "L", "arglength", 0, "l"
+    db "error-output", 0, "o", "debugfile", 0, "o"
+    db "prefix-builtins", 0, "P", "quiet", 0, "Q", "silent", 0, "Q"
+    db "reload-state", 0, "R", "synclines", 0, "s", "trace", 0, "t"
+    db "undefine", 0, "U", "warn-macro-sequence", 0, "1", "help", 0, "3", 0
+    debug_flags db "acefilpqtx"         ;the bits in the order of DB_...
+    s_help      db "Usage: m4 [OPTION...] [FILE...]", 10
+    db "Expand the macros in the files, or in standard input.", 10, 10
+    db "  -D, --define=NAME[=TEXT]    define a macro", 10
+    db "  -d, --debug[=FLAGS]         what traces show: a, c, e, f, i, l, p, q, t, x, V", 10
+    db "  -E, --fatal-warnings        messages are errors; twice: stop at the first", 10
+    db "  -F, --freeze-state=FILE     write all definitions to FILE at the end", 10
+    db "  -G, --traditional           without the GNU extensions; -g, --gnu: with them", 10
+    db "  -I, --include=DIR           look for included files in DIR", 10
+    db "  -L, --nesting-limit=NUMBER  how deep macros can be nested", 10
+    db "  -l, --arglength=NUMBER      show no more of an argument in traces", 10
+    db "  -o, --debugfile[=FILE]      where traces go", 10
+    db "  -P, --prefix-builtins       put m4_ in front of all builtins", 10
+    db "  -Q, --quiet, --silent       no warnings about the number of arguments", 10
+    db "  -R, --reload-state=FILE     begin with what -F has written", 10
+    db "  -s, --synclines             write #line lines", 10
+    db "  -t, --trace=NAME            trace a macro", 10
+    db "  -U, --undefine=NAME         undefine a macro", 10
+    db "  -i, -B, -H, -N, -S, -T, --warn-macro-sequence  do nothing", 10, 0
+    s_gnu       db "__gnu__"
+    s_program   db "m4", 0
+    s_line      db "#line ", 0
+    s_dots      db "...", 0
+    s_arrow     db " -> ", 0
+    s_unknown   db "???", 0
+    s_args      db "(...)", 0
+    s_id        db "id ", 0
+    s_comma     db ", ", 0
+    msg_debug   db "m4debug:", 0
+    msg_from    db "input read from ", 0
+    msg_back    db "input reverted to ", 0
+    msg_at_line db ", line ", 0
+    msg_ended   db "input exhausted", 0
+    msg_search  db "path search for `", 0
+    msg_found   db "' found `", 0
+    msg_flags   db "Debugmode: bad debug flags: `", 0
+    msg_trace_to db "cannot set debug file `", 0
+    msg_limit1  db "recursion limit of ", 0
+    msg_limit2  db " exceeded, use -L<N> to change it", 0
+    msg_regex   db "bad regular expression: `", 0
+    msg_regex2  db "': ", 0
+    msg_zero    db "Warning: \0 will disappear, use \& instead in replacements", 0
+    msg_sub     db "Warning: sub-expression ", 0
+    msg_sub2    db " not present", 0
+    msg_trail   db "Warning: trailing \ ignored in replacement", 0
+    msg_spec    db "Warning: unrecognized specifier in `", 0
+    f_head      db "# This is a frozen state file generated by Baloo m4", 10, "V1", 10, 0
+    f_tail      db "# End of frozen state file", 10, 0
     dash        db "-", 0
     s_stdin     db "stdin", 0
     s_m4path    db "M4PATH=", 0
@@ -187,7 +301,8 @@ section .rodata
     msg_gt      db ">", 0
 
 ; builtin NAME, HANDLER, MIN, MAX, BLIND: the numbers of arguments count the
-; name; 0 is any maximum. When BLIND is 1 the name alone is just text.
+; name; 0 is any maximum. With 1 in BLIND the name alone is just text, and with 2
+; it is not there with -G.
     %macro builtin 5
     [section .rodata]
 %%name:
@@ -209,11 +324,14 @@ section .rodata
 section .data
     align 8
 builtins:
-    builtin "__file__", do_file, 1, 1, 0
-    builtin "__line__", do_line, 1, 1, 0
-    builtin "builtin", do_builtin, 2, 0, 1
+    builtin "__file__", do_file, 1, 1, 2
+    builtin "__program__", do_program, 1, 1, 2
+    builtin "__line__", do_line, 1, 1, 2
+    builtin "builtin", do_builtin, 2, 0, 3
     builtin "changecom", do_changecom, 1, 3, 0
     builtin "changequote", do_changequote, 1, 3, 0
+    builtin "debugfile", do_debugfile, 1, 2, 2
+    builtin "debugmode", do_debugmode, 1, 2, 2
     builtin "decr", do_decr, 2, 2, 1
     builtin "define", do_define, 2, 3, 1
     builtin "defn", do_defn, 2, 0, 1
@@ -222,21 +340,24 @@ builtins:
     builtin "dnl", do_dnl, 1, 1, 0
     builtin "dumpdef", do_dumpdef, 1, 0, 0
     builtin "errprint", do_errprint, 2, 0, 1
-    builtin "esyscmd", do_esyscmd, 2, 2, 1
+    builtin "esyscmd", do_esyscmd, 2, 2, 3
     builtin "eval", do_eval, 2, 4, 1
+    builtin "format", do_format, 2, 0, 3
     builtin "ifdef", do_ifdef, 3, 4, 1
     builtin "ifelse", do_ifelse, 1, 0, 1
     builtin "include", do_include, 2, 2, 1
     builtin "incr", do_incr, 2, 2, 1
     builtin "index", do_index, 2, 3, 1
-    builtin "indir", do_indir, 2, 0, 1
+    builtin "indir", do_indir, 2, 0, 3
     builtin "len", do_len, 2, 2, 1
     builtin "m4exit", do_m4exit, 1, 2, 0
     builtin "m4wrap", do_m4wrap, 2, 0, 1
     builtin "maketemp", do_mkstemp, 2, 2, 1
     builtin "mkstemp", do_mkstemp, 2, 2, 1
+    builtin "patsubst", do_patsubst, 2, 4, 3
     builtin "popdef", do_popdef, 2, 0, 1
     builtin "pushdef", do_pushdef, 2, 3, 1
+    builtin "regexp", do_regexp, 2, 4, 3
     builtin "shift", do_shift, 1, 0, 1
     builtin "sinclude", do_sinclude, 2, 2, 1
     builtin "substr", do_substr, 2, 4, 1
@@ -261,6 +382,20 @@ global _start
 
 _start:
     args_init
+    mov     rdi, optstring
+    mov     rsi, long_names
+    xor     edx, edx
+    mov     ecx, 1
+    call    fix_debug_option
+    call    long_args
+    mov     qword [debug_fd], STDERR_FILENO
+    mov     qword [out_line], -1
+    call    arena
+    mov     [debug_mem], rax
+    mov     [debug_end], rax
+    call    arena
+    mov     [pend_mem], rax
+    mov     [pend_end], rax
     call    arena
     mov     [frames], rax
     mov     r15, rax
@@ -292,27 +427,105 @@ _start:
     mov     edx, 1
     call    set_delimiter
 
-; -P has to be known before the others
+; some have to be known before the others
 .first:
     mov     rdi, optstring
     call    getopt_any
+    mov     rsi, [opt_arg]
+    test    al, al
+    jz      .install
     cmp     al, '?'
     je      .usage
+    cmp     al, '3'
+    je      .help
     cmp     al, 'P'
-    jne     .not_p
-    mov     byte [opt_P], 1
-.not_p:
+    je      .prefix
     cmp     al, 'I'
-    jne     .not_i
+    je      .directory
+    cmp     al, 'E'
+    je      .fatal
+    cmp     al, 'F'
+    je      .freeze
+    cmp     al, 'R'
+    je      .reload
+    cmp     al, 'G'
+    je      .traditional
+    cmp     al, 'g'
+    je      .gnu
+    cmp     al, 'L'
+    je      .limit
+    cmp     al, 'l'
+    je      .arg_length
+    cmp     al, 'Q'
+    je      .quiet
+    cmp     al, 's'
+    je      .synclines
+    cmp     al, 'd'
+    jne     .first
+    call    debug_bits
+    jc      .bad_flags
+    mov     [debug], eax
+    jmp     .first
+.bad_flags:
+    die     1, "bad debug flags"
+.help:
+    mov     rsi, s_help
+    call    out_str
+    finish  0
+.prefix:
+    mov     byte [opt_P], 1
+    jmp     .first
+.fatal:
+    inc     qword [fatal_level]
+    jmp     .first
+.freeze:
+    mov     [freeze_to], rsi
+    jmp     .first
+.reload:
+    mov     [freeze_from], rsi
+    jmp     .first
+.traditional:
+    mov     byte [opt_G], 1
+    jmp     .first
+.gnu:
+    mov     byte [opt_G], 0
+    jmp     .first
+.quiet:
+    mov     byte [opt_Q], 1
+    jmp     .first
+.synclines:
+    mov     byte [opt_s], 1
+    jmp     .first
+.limit:
+    mov     rdi, rsi
+    call    parse_uint
+    jc      .usage
+    mov     [limit], rax
+    jmp     .first
+.arg_length:
+    mov     rdi, rsi
+    call    parse_uint
+    jc      .usage
+    mov     [arg_length], rax
+    jmp     .first
+.directory:
     mov     rcx, [dir_count]
     mov     rdx, [dirs]
-    mov     rsi, [opt_arg]
     mov     [rdx + rcx*8], rsi
     inc     qword [dir_count]
-.not_i:
-    test    al, al
-    jnz     .first
+    jmp     .first
+.install:
+    mov     rsi, s_m4path
+    call    getenv
+    mov     [m4path], rax
+    mov     rsi, [freeze_from]
+    test    rsi, rsi
+    jz      .builtins
+    call    reload_state
+    jmp     .reloaded
+.builtins:
     call    install_builtins
+.reloaded:
 
 ; options have been moved to the front by now, so go over them once more
     mov     r12, [opt_idx]
@@ -331,6 +544,10 @@ _start:
     je      .define
     cmp     al, 'U'
     je      .undefine
+    cmp     al, 't'
+    je      .trace
+    cmp     al, 'o'
+    je      .debug_file
     test    al, al
     jnz     .second
     jmp     .files
@@ -360,6 +577,20 @@ _start:
     xor     ecx, ecx
     call    define
     jmp     .second
+.trace:
+    mov     rsi, [opt_arg]
+    call    length
+    call    symbol
+    mov     dword [rax + S_TRACED], 1
+    jmp     .second
+.debug_file:
+    mov     rsi, [opt_arg]
+    call    set_debug_file
+    jnc     .second
+    mov     rdi, [opt_arg]
+    call    warn_errno
+    mov     byte [status], 1
+    jmp     .second
 .undefine:
     mov     rsi, [opt_arg]
     call    length
@@ -372,9 +603,6 @@ _start:
 
 .files:
     mov     [opt_idx], r12
-    mov     rsi, s_m4path
-    call    getenv
-    mov     [m4path], rax
     call    next_arg
     test    rax, rax
     jnz     .file
@@ -414,25 +642,45 @@ _start:
     test    rbx, rbx
     jz      .end
     mov     qword [wraps], 0
-    mov     qword [last_name], 0
-    call    result_begin
-.wrap:
-    lea     rsi, [rbx + 16]
-    mov     rdx, [rbx + 8]
-    call    result_buf
-    mov     rbx, [rbx]
+    xor     ebp, ebp                    ;turn the list around, as the one that is
+.turn:                                  ;pushed last is read first
+    mov     rax, [rbx]
+    mov     [rbx], rbp
+    mov     rbp, rbx
+    mov     rbx, rax
     test    rbx, rbx
+    jnz     .turn
+.wrap:
+    mov     rsi, [texts_end]            ;where pop_input puts it
+    mov     eax, K_WRAP
+    call    push_input
+    lea     rax, [rbp + 32]
+    mov     [r15 + F_CUR], rax
+    add     rax, [rbp + 8]
+    mov     [r15 + F_END], rax
+    mov     rax, [rbp + 16]
+    mov     [r15 + F_NAME], rax
+    mov     rax, [rbp + 24]
+    mov     [r15 + F_LINE], rax
+    mov     rbp, [rbp]
+    test    rbp, rbp
     jnz     .wrap
-    call    result_push
     call    expand_all
     jmp     .wrapped
 .end:
+    cmp     qword [freeze_to], 0
+    je      .no_freeze
+    call    write_state
+    jmp     .done
+.no_freeze:
     mov     qword [div_now], 0
+    mov     qword [out_line], -1
     call    undivert_all
+.done:
     movzx   edi, byte [status]
     jmp     finish_rdi
 .usage:
-    usage   1, "m4 [-D NAME[=TEXT]] [-U NAME] [-I DIR] [-P] [FILE...]"
+    usage   1, "m4 [-EeGgiPQs] [-D NAME[=TEXT]] [-d[FLAGS]] [-F FILE] [-I DIR] [-L N] [-l N] [-o FILE] [-R FILE] [-t NAME] [-U NAME] [FILE...]"
 
 ; ---------------------------------------------------------------------------
 ; Memory
@@ -686,6 +934,11 @@ install_builtins:
 .each:
     lea     r12, [rbx + rbx*2 - 3]
     lea     r12, [builtins + r12*8]     ;BI_SIZE is 24
+    cmp     byte [opt_G], 0
+    je      .wanted
+    test    word [r12 + BI_BLIND], 2
+    jnz     .skip
+.wanted:
     mov     rdi, path_mem
     cmp     byte [opt_P], 0
     je      .plain
@@ -704,11 +957,24 @@ install_builtins:
     xor     edx, edx
     mov     ecx, ebx
     call    push_definition
+.skip:
     inc     ebx
     cmp     ebx, builtins_n
     jbe     .each
+    mov     rsi, s_unix + 2             ;unix
+    mov     edx, 4
+    cmp     byte [opt_G], 0
+    jne     .system
+    mov     rsi, s_gnu
+    mov     edx, 7
+    call    symbol
+    mov     rdi, rax
+    xor     edx, edx
+    xor     ecx, ecx
+    call    push_definition
     mov     rsi, s_unix
     mov     edx, 8
+.system:
     call    symbol
     mov     rdi, rax
     xor     edx, edx
@@ -756,6 +1022,8 @@ getc:
 .out:
     ret
 .newline:
+    cmp     qword [r15 + F_KIND], K_FILE
+    jne     .out
     inc     qword [r15 + F_LINE]
     ret
 
@@ -772,6 +1040,11 @@ pop_input:
     mov     rsi, [r15 + F_MAPPED]
     mov     eax, SYS_MUNMAP
     syscall
+    test    dword [debug], DB_INPUT
+    jz      .popped
+    call    input_ended
+.popped:
+    mov     qword [out_line], -1
     sub     r15, F_SIZE
     ret
 
@@ -786,7 +1059,8 @@ push_input:
     mov     [r15 + F_END], rdx
     mov     [r15 + F_KIND], rax
     mov     [r15 + F_BASE], rsi
-    mov     qword [r15 + F_LINE], 1
+    mov     rax, [call_line]            ;what a macro gives is all in its line
+    mov     [r15 + F_LINE], rax
     ret
 
 ; push_file: put the contents of the descriptor rdi, called rsi, in front
@@ -803,6 +1077,10 @@ push_file:
     mov     rdi, r12
     syscall
 .read:
+    test    dword [debug], DB_INPUT
+    jz      .quiet
+    call    input_begun
+.quiet:
     mov     rax, [slurp_err]
     test    rax, rax
     jz      .push
@@ -818,6 +1096,8 @@ push_file:
     mov     rax, [slurp_cap]
     mov     [r15 + F_MAPPED], rax
     mov     [r15 + F_NAME], rbx
+    mov     qword [r15 + F_LINE], 1
+    mov     qword [out_line], -1
     pop     r12
     pop     rbx
     ret
@@ -1045,8 +1325,8 @@ next_token:
     mov     qword [token_len], 0
     call    peek
     mov     rcx, [r15 + F_LINE]
-    cmp     qword [r15 + F_KIND], K_FILE
-    jne     .line_known
+    cmp     qword [r15 + F_KIND], K_BOTTOM
+    je      .line_known
     mov     [token_line], rcx
 .line_known:
     cmp     eax, 256
@@ -1179,6 +1459,9 @@ put:
 
 ; emit: the rdx bytes at rsi go to the current diversion
 emit:
+    cmp     byte [opt_s], 0
+    jne     emit_lines
+emit_plain:
     cmp     qword [div_now], 0
     je      out_buf
     jl      .out
@@ -1231,6 +1514,99 @@ emit:
     pop     rsi
     jmp     .copy
 
+; emit_lines: the same with -s. A #line line goes in front of a line that is not
+; the one after the last line.
+emit_lines:
+    push    rbx
+    push    r12
+    mov     rbx, rsi
+    lea     r12, [rsi + rdx]
+    cmp     qword [div_now], 0
+    jl      .out
+    cmp     byte [in_line], 0
+    jne     .part
+    mov     byte [in_line], 1
+    inc     qword [out_line]
+    mov     rax, [out_line]
+    cmp     rax, [token_line]
+    je      .part
+    mov     rsi, s_line
+    mov     edx, 6
+    call    emit_plain
+    mov     rax, [token_line]
+    call    itoa
+    call    emit_plain
+    cmp     qword [out_line], 1
+    jge     .known
+    call    input_name
+    test    rsi, rsi
+    jz      .known
+    push    rsi
+    mov     rsi, .open
+    mov     edx, 2
+    call    emit_plain
+    pop     rsi
+    call    length
+    call    emit_plain
+    mov     rsi, .open + 1
+    mov     edx, 1
+    call    emit_plain
+.known:
+    mov     rsi, d_newline
+    mov     edx, 1
+    call    emit_plain
+    mov     rax, [token_line]
+    mov     [out_line], rax
+.part:                                  ;one line of the text
+    cmp     rbx, r12
+    jae     .out
+    cmp     byte [in_line], 0
+    jne     .find
+    mov     byte [in_line], 1
+    inc     qword [out_line]
+.find:
+    mov     rdi, rbx
+    mov     rcx, r12
+    sub     rcx, rbx
+    mov     al, 10
+    repne   scasb
+    jne     .print
+    mov     byte [in_line], 0
+.print:
+    mov     rsi, rbx
+    mov     rdx, rdi
+    sub     rdx, rbx
+    mov     rbx, rdi
+    call    emit_plain
+    jmp     .part
+.out:
+    pop     r12
+    pop     rbx
+    ret
+section .rodata
+.open:
+    db      ' "'
+section .text
+
+; input_name: rsi = the file that is read, or 0
+input_name:
+    mov     rax, r15
+.entry:
+    cmp     qword [rax + F_KIND], K_FILE
+    je      .found
+    cmp     qword [rax + F_KIND], K_WRAP
+    je      .found
+    cmp     qword [rax + F_KIND], K_BOTTOM
+    je      .none
+    sub     rax, F_SIZE
+    jmp     .entry
+.found:
+    mov     rsi, [rax + F_NAME]
+    ret
+.none:
+    mov     rsi, [last_name]
+    ret
+
 ; find_diversion: rax = the entry of diversion rdi, or CF set and the one that
 ; it would be in front of
 find_diversion:
@@ -1264,8 +1640,9 @@ undivert:
     mov     rsi, [rdi + V_TEXT]
     mov     rdx, [rdi + V_LEN]
     mov     qword [rdi + V_LEN], 0
+    mov     qword [out_line], -1
     test    rdx, rdx
-    jnz     emit
+    jnz     emit_plain
 .out:
     ret
 
@@ -1294,12 +1671,18 @@ undivert_all:
 ; where: "m4:FILE:LINE: "
 where:
     call    out_flush
+    cmp     qword [fatal_level], 0
+    je      .harmless
+    mov     byte [status], 1
+.harmless:
     mov     rsi, msg_m4
     call    err_str
     mov     rbx, r15
 .file:
     mov     rax, [rbx + F_KIND]
     cmp     eax, K_FILE
+    je      .found
+    cmp     eax, K_WRAP
     je      .found
     cmp     eax, K_BOTTOM
     je      .bottom
@@ -1338,6 +1721,13 @@ fatal:
 
 ; complain: message rsi about the current builtin
 complain:
+    cmp     byte [opt_Q], 0
+    je      .wanted
+    cmp     rsi, msg_few
+    je      unwanted
+    cmp     rsi, msg_many
+    je      unwanted
+.wanted:
     push    rbx
     push    rsi
     call    where
@@ -1358,6 +1748,14 @@ complain:
     call    err_str
     pop     rsi
     pop     rbx
+warned:                                 ;after a message
+    cmp     qword [fatal_level], 2
+    jae     .stop
+    ret
+.stop:
+    finish  1
+
+unwanted:
     ret
 
 ; complain_of: message rsi, the string rdx, and rcx
@@ -1376,7 +1774,7 @@ complain_of:
     mov     rsi, msg_nl
     call    err_str
     pop     rbx
-    ret
+    jmp     warned
 
 ; err_buf: the rdx bytes at rsi to standard error
 err_buf:
@@ -1414,8 +1812,8 @@ expand:
     test    rcx, rcx
     jz      .call
     lea     rcx, [rcx + rcx*2 - 3]
-    cmp     word [builtins + rcx*8 + BI_BLIND], 0
-    je      .call
+    test    word [builtins + rcx*8 + BI_BLIND], 1
+    jz      .call
     push    rax
     call    peek
     cmp     eax, '('
@@ -1440,6 +1838,7 @@ call_macro:
     push    r13
     push    r14
     push    qword [call_line]
+    push    qword [call_name]
     push    qword [abase]
     push    qword [argc]
     mov     rbx, rdi
@@ -1449,11 +1848,30 @@ call_macro:
     mov     r14, [arg_end]
     mov     rax, [token_line]
     mov     [call_line], rax
+    call    input_name
+    mov     [call_name], rsi
     inc     qword [depth]
     cmp     qword [depth], MAX_DEPTH
     mov     rsi, msg_deep
     ja      fatal
-
+    mov     rax, [limit]
+    test    rax, rax
+    jz      .unlimited
+    cmp     [depth], rax
+    ja      too_deep
+.unlimited:
+    inc     qword [call_id]
+    push    qword [call_id]
+    mov     eax, [rbx + S_TRACED]
+    mov     ebp, [debug]
+    and     ebp, DB_ALL
+    or      ebp, eax                    ;not 0 when it is traced
+    jz      .untraced
+    test    dword [debug], DB_CALL
+    jz      .untraced
+    mov     rdi, [rsp]
+    call    trace_before
+.untraced:
     lea     rax, [rbx + S_NAME]
     mov     [r13 + A_TEXT], rax
     mov     rax, [rbx + S_LEN]
@@ -1478,21 +1896,29 @@ call_macro:
     mov     ecx, A_SIZE
     div     rcx
     mov     [argc], rax
-    mov     eax, [rbx + S_TRACED]
-    or      al, [trace_all]
+    test    ebp, ebp
     jz      .run
-    call    trace
+    mov     rdi, [rsp]
+    call    trace_call
 .run:
     push    r12
     push    r13
     push    r14
     call    result_begin
+    push    rbp
     mov     rdi, r12
     call    run_definition
+    pop     rbp
+    test    ebp, ebp
+    jz      .push
+    mov     rdi, [rsp + 24]
+    call    trace_after
+.push:
     call    result_push
     pop     r14
     pop     r13
     pop     r12
+    add     rsp, 8                      ;its number
     mov     [arg_next], r13
     mov     [arg_end], r14
     dec     qword [depth]
@@ -1505,6 +1931,7 @@ call_macro:
 .out:
     pop     qword [argc]
     pop     qword [abase]
+    pop     qword [call_name]
     pop     qword [call_line]
     pop     r14
     pop     r13
@@ -1513,22 +1940,435 @@ call_macro:
     pop     rbx
     ret
 
-trace:
-    push    rbx
-    mov     rsi, msg_trace
+too_deep:
+    push    rax
+    call    where
+    mov     rsi, msg_limit1
     call    err_str
-    mov     rax, [depth]
+    pop     rax
     call    itoa
     call    err_str
-    mov     rsi, msg_trace2
+    mov     rsi, msg_limit2
     call    err_str
-    lea     rsi, [rbx + S_NAME]
-    mov     rdx, [rbx + S_LEN]
-    call    err_buf
     mov     rsi, msg_nl
     call    err_str
-    pop     rbx
+    finish  1
+
+; ---------------------------------------------------------------------------
+; Traces
+; ---------------------------------------------------------------------------
+
+; debug_str, debug_buf: add the string rsi, or the rdx bytes there, to the trace
+debug_str:
+    call    length
+debug_buf:
+    mov     rdi, [debug_end]
+    mov     rcx, [debug_mem]
+    add     rcx, ARENA
+    sub     rcx, rdi
+    cmp     rdx, rcx
+    ja      slurp_oom
+    mov     rcx, rdx
+    rep     movsb
+    mov     [debug_end], rdi
     ret
+
+; debug_write: end the line and write it
+debug_write:
+    mov     rsi, d_newline
+    mov     edx, 1
+    call    debug_buf
+debug_flush:
+    call    out_flush
+    mov     rsi, [debug_mem]
+    mov     rdx, [debug_end]
+    mov     [debug_end], rsi
+    sub     rdx, rsi
+    mov     rdi, [debug_fd]
+    test    rdi, rdi
+    js      .out
+    jmp     write_all
+.out:
+    ret
+
+; debug_head: string rsi, and with the flags f and l the place
+debug_head:
+    call    debug_str
+    mov     rsi, [call_name]
+    test    rsi, rsi
+    jz      .out
+    test    dword [debug], DB_FILE
+    jz      .line
+    call    debug_str
+    mov     rsi, msg_colon
+    call    debug_str
+.line:
+    test    dword [debug], DB_LINE
+    jz      .out
+    mov     rax, [call_line]
+    call    itoa
+    call    debug_buf
+    mov     rsi, msg_colon
+    call    debug_str
+.out:
+    ret
+
+; debug_text: the rdx bytes at rsi with quotes, as the flags and -l say
+debug_text:
+    push    rsi
+    push    rdx
+    test    dword [debug], DB_QUOTE
+    jz      .plain
+    mov     rsi, [lquote]
+    mov     rdx, [lquote + 8]
+    call    debug_buf
+.plain:
+    mov     rdx, [rsp]
+    mov     rsi, [rsp + 8]
+    mov     rax, [arg_length]
+    test    rax, rax
+    jz      .whole
+    cmp     rdx, rax
+    jb      .whole
+    mov     rdx, rax
+    call    debug_buf
+    mov     rsi, s_dots
+    call    debug_str
+    jmp     .close
+.whole:
+    call    debug_buf
+.close:
+    test    dword [debug], DB_QUOTE
+    jz      .out
+    mov     rsi, [rquote]
+    mov     rdx, [rquote + 8]
+    call    debug_buf
+.out:
+    pop     rdx
+    pop     rsi
+    ret
+
+; trace_head: "m4trace: -1- id 5: name" with rdi = its number, rbx = name
+trace_head:
+    push    rdi
+    mov     rsi, .name
+    call    debug_head
+    mov     rsi, .open
+    call    debug_str
+    mov     rax, [depth]
+    call    itoa
+    call    debug_buf
+    mov     rsi, msg_trace2
+    call    debug_str
+    test    dword [debug], DB_ID
+    jz      .no_id
+    mov     rsi, s_id
+    call    debug_str
+    mov     rax, [rsp]
+    call    itoa
+    call    debug_buf
+    mov     rsi, msg_space
+    call    debug_str
+.no_id:
+    pop     rdi
+    lea     rsi, [rbx + S_NAME]
+    mov     rdx, [rbx + S_LEN]
+    jmp     debug_buf
+section .rodata
+.name:
+    db      "m4trace:", 0
+.open:
+    db      " -", 0
+section .text
+
+trace_before:
+    call    trace_head
+    mov     rsi, .dots
+    call    debug_str
+    jmp     debug_write
+section .rodata
+.dots:
+    db      " ...", 0
+section .text
+
+trace_call:
+    push    r12
+    call    trace_head
+    test    dword [debug], DB_ARGS
+    jz      .no_args
+    cmp     qword [argc], 1
+    jbe     .no_args
+    mov     rsi, .open
+    call    debug_str
+    mov     r12d, 1
+.arg:
+    mov     edi, r12d
+    call    get_arg
+    test    rcx, rcx
+    jnz     .builtin
+    call    debug_text
+    jmp     .next
+.builtin:
+    lea     rcx, [rcx + rcx*2 - 3]
+    push    qword [builtins + rcx*8 + BI_NAME]
+    mov     rsi, msg_lt
+    call    debug_str
+    pop     rsi
+    call    debug_str
+    mov     rsi, msg_gt
+    call    debug_str
+.next:
+    inc     r12
+    cmp     r12, [argc]
+    jae     .close
+    mov     rsi, s_comma
+    call    debug_str
+    jmp     .arg
+.close:
+    mov     rsi, .open + 2
+    call    debug_str
+.no_args:
+    pop     r12
+    test    dword [debug], DB_CALL
+    jz      .out
+    mov     rsi, s_arrow
+    call    debug_str
+    mov     rsi, s_unknown
+    call    debug_str
+    jmp     debug_write
+.out:                                   ;the rest comes with the result
+    jmp     debug_swap
+section .rodata
+.open:
+    db      "(", 0, ")", 0
+section .text
+
+; debug_swap: put the trace that waits away, or get it back
+debug_swap:
+    mov     rax, [debug_mem]
+    xchg    rax, [pend_mem]
+    mov     [debug_mem], rax
+    mov     rax, [debug_end]
+    xchg    rax, [pend_end]
+    mov     [debug_end], rax
+    ret
+
+trace_after:
+    mov     rax, [pend_end]
+    cmp     rax, [pend_mem]
+    je      .no_wait
+    push    rdi
+    call    debug_swap
+    pop     rdi
+.no_wait:
+    test    dword [debug], DB_CALL
+    jz      .expansion
+    mov     rax, [debug_mem]            ;debugmode has only now set it
+    mov     [debug_end], rax
+    call    trace_head
+    cmp     qword [argc], 1
+    jbe     .expansion
+    mov     rsi, s_args
+    call    debug_str
+.expansion:
+    test    dword [debug], DB_EXPANSION
+    jz      .end
+    mov     rsi, [texts_end]
+    mov     rdx, [result]
+    sub     rdx, rsi
+    jbe     .end
+    push    rsi
+    push    rdx
+    mov     rsi, s_arrow
+    call    debug_str
+    pop     rdx
+    pop     rsi
+    call    debug_text
+.end:
+    jmp     debug_write
+
+; input_begun, input_ended: the messages for the flag i; rbx = the new file
+input_begun:
+    push    qword [call_name]
+    call    input_name
+    mov     [call_name], rsi
+    mov     rsi, msg_debug
+    call    debug_head
+    mov     rsi, msg_blank
+    call    debug_str
+    mov     rsi, msg_from
+    call    debug_str
+    mov     rsi, rbx
+    call    debug_str
+    pop     qword [call_name]
+    jmp     debug_write
+input_ended:
+    push    qword [call_name]
+    mov     rsi, [r15 + F_NAME]
+    mov     [call_name], rsi
+    push    rbx
+    push    qword [call_line]
+    mov     rax, [r15 + F_LINE]
+    mov     [call_line], rax
+    mov     rsi, msg_debug
+    call    debug_head
+    mov     rsi, msg_blank
+    call    debug_str
+    lea     rbx, [r15 - F_SIZE]
+.entry:
+    cmp     qword [rbx + F_KIND], K_BOTTOM
+    je      .none
+    cmp     qword [rbx + F_KIND], K_FILE
+    je      .file
+    sub     rbx, F_SIZE
+    jmp     .entry
+.none:
+    mov     rsi, msg_ended
+    call    debug_str
+    jmp     .end
+.file:
+    mov     rsi, msg_back
+    call    debug_str
+    mov     rsi, [rbx + F_NAME]
+    call    debug_str
+    mov     rsi, msg_at_line
+    call    debug_str
+    mov     rax, [rbx + F_LINE]
+    call    itoa
+    call    debug_buf
+.end:
+    pop     qword [call_line]
+    pop     rbx
+    pop     qword [call_name]
+    jmp     debug_write
+
+; debug_bits: eax = the flags in the string rsi; CF set when one is unknown
+debug_bits:
+    mov     eax, DB_DEFAULT
+    cmp     byte [rsi], 0
+    je      .good
+    xor     eax, eax
+.next:
+    mov     dl, [rsi]
+    inc     rsi
+    test    dl, dl
+    jz      .good
+    cmp     dl, 'V'
+    je      .every
+    xor     ecx, ecx
+.look:
+    cmp     dl, [debug_flags + rcx]
+    je      .found
+    inc     ecx
+    cmp     ecx, 10
+    jb      .look
+    stc
+    ret
+.found:
+    bts     eax, ecx
+    jmp     .next
+.every:
+    mov     eax, DB_EVERY
+    jmp     .next
+.good:
+    clc
+    ret
+
+; set_debug_file: traces go to the file rsi, or nowhere when it is ""; CF set and
+; rax = -errno when that fails
+set_debug_file:
+    push    rsi
+    mov     rdi, [debug_fd]
+    cmp     rdi, STDERR_FILENO
+    jbe     .closed
+    mov     eax, SYS_CLOSE
+    syscall
+.closed:
+    pop     rdi
+    mov     qword [debug_fd], -1
+    cmp     byte [rdi], 0
+    je      .good
+    mov     eax, SYS_OPEN
+    mov     esi, O_WRONLY | O_CREAT | O_APPEND
+    mov     edx, 0o666
+    syscall
+    test    rax, rax
+    js      .failed
+    mov     [debug_fd], rax
+.good:
+    clc
+    ret
+.failed:
+    mov     qword [debug_fd], STDERR_FILENO
+    stc
+    ret
+
+; fix_debug_option: "-d" and "--debug" alone are "-daeq", and "--debugfile" is
+; "-o/dev/stderr", as getopt has no options with a value that can be missing.
+; Preserves rsi, rdi, edx and ecx.
+fix_debug_option:
+    push    rsi
+    push    rdi
+    push    rdx
+    push    rcx
+    mov     rcx, [opt_argv]
+.next:
+    add     rcx, 8
+    mov     rdi, [rcx]
+    test    rdi, rdi
+    jz      .out
+    cmp     word [rdi], '--'
+    jne     .short
+    cmp     byte [rdi + 2], 0
+    je      .out
+    mov     rsi, .debugfile
+    push    rcx
+    call    streq
+    pop     rcx
+    mov     rax, .stderr
+    je      .set
+    mov     rsi, .debug
+    push    rcx
+    call    streq
+    pop     rcx
+    mov     rax, .flags
+    je      .set
+    mov     rsi, .warn
+    push    rcx
+    call    streq
+    pop     rcx
+    mov     rax, .quiet
+    je      .set
+    jmp     .next
+.short:
+    cmp     word [rdi], '-d'
+    jne     .next
+    cmp     byte [rdi + 2], 0
+    jne     .next
+    mov     rax, .flags
+.set:
+    mov     [rcx], rax
+    jmp     .next
+.out:
+    pop     rcx
+    pop     rdx
+    pop     rdi
+    pop     rsi
+    ret
+section .rodata
+.debugfile:
+    db      "--debugfile", 0
+.debug:
+    db      "--debug", 0
+.warn:
+    db      "--warn-macro-sequence", 0
+.stderr:
+    db      "-o/dev/stderr", 0
+.flags:
+    db      "-daeq", 0
+.quiet:
+    db      "-1", 0
+section .text
 
 ; read_argument: add an argument to the table; al = what ended it, "," or ")"
 read_argument:
@@ -1682,6 +2522,8 @@ run_definition:
     mov     rdi, 1 << 30
 .small:
     inc     rbx
+    cmp     byte [opt_G], 0             ;then $10 is $1 and a 0
+    jne     .numbered
     cmp     rbx, r12
     jae     .numbered
     movzx   eax, byte [rbx]
@@ -1776,6 +2618,8 @@ do_file:
 .entry:
     cmp     qword [rax + F_KIND], K_FILE
     je      .found
+    cmp     qword [rax + F_KIND], K_WRAP
+    je      .found
     cmp     qword [rax + F_KIND], K_BOTTOM
     je      .none
     sub     rax, F_SIZE
@@ -1788,12 +2632,18 @@ do_file:
     xor     edx, edx
     jmp     result_quoted
 
+do_program:
+    mov     rsi, s_program
+    mov     edx, 2
+    jmp     result_quoted
+
 do_line:
     mov     rax, [call_line]
     jmp     result_int
 
-do_builtin:
-    arg     1
+; find_builtin: edi = the number of the builtin that the rdx bytes at rsi name, or
+; CF set
+find_builtin:
     mov     edi, 1
 .each:
     lea     rax, [rdi + rdi*2 - 3]
@@ -1812,6 +2662,16 @@ do_builtin:
     inc     edi
     cmp     edi, builtins_n
     jbe     .each
+    stc
+    ret
+.found:
+    clc
+    ret
+
+do_builtin:
+    arg     1
+    call    find_builtin
+    jnc     .found
     mov     rdx, rsi
     mov     rsi, msg_unknown
     mov     rcx, msg_quote
@@ -2033,6 +2893,9 @@ do_divert:
     call    int_arg
     jc      .out
 .number:
+    cmp     rax, [div_now]
+    je      .out
+    mov     qword [out_line], -1
     mov     [div_now], rax
     test    rax, rax
     jle     .out
@@ -2106,7 +2969,13 @@ do_undivert:
     mov     rdi, rax
     call    undivert
     jmp     .each
+.no_file:
+    mov     rsi, msg_number
+    call    complain
+    jmp     .each
 .file:                                  ;copied, not scanned
+    cmp     byte [opt_G], 0
+    jne     .no_file
     call    find_file
     jc      .each
     mov     rbp, rax
@@ -2118,7 +2987,7 @@ do_undivert:
     syscall
     mov     rsi, [slurp_ptr]
     mov     rdx, [slurp_len]
-    call    emit
+    call    emit_plain
     mov     eax, SYS_MUNMAP
     mov     rdi, [slurp_ptr]
     mov     rsi, [slurp_cap]
@@ -2220,37 +3089,38 @@ compare_names:
 .out:
     ret
 
-; dump: the name rdi and its definition to standard error
+; dump: the name rdi and its definition to where traces go
 dump:
     push    rbx
     mov     rbx, rdi
     lea     rsi, [rdi + S_NAME]
     mov     rdx, [rdi + S_LEN]
-    call    err_buf
+    call    debug_buf
     mov     rsi, msg_define
-    call    err_str
+    call    debug_str
     mov     rbx, [rbx + S_DEF]
     mov     rax, [rbx + D_BUILTIN]
     test    rax, rax
     jnz     .builtin
     lea     rsi, [rbx + D_TEXT]
     mov     rdx, [rbx + D_LEN]
-    call    err_buf
+    push    qword [arg_length]          ;all of it
+    mov     qword [arg_length], 0
+    call    debug_text
+    pop     qword [arg_length]
     jmp     .end
 .builtin:
     lea     rax, [rax + rax*2 - 3]
     lea     rbx, [builtins + rax*8]
     mov     rsi, msg_lt
-    call    err_str
+    call    debug_str
     mov     rsi, [rbx + BI_NAME]
-    call    err_str
+    call    debug_str
     mov     rsi, msg_gt
-    call    err_str
+    call    debug_str
 .end:
-    mov     rsi, msg_nl
-    call    err_str
     pop     rbx
-    ret
+    jmp     debug_write
 
 do_errprint:
     call    out_flush
@@ -2373,7 +3243,7 @@ find_file:
     push    rsi
     call    try_file
     pop     rsi
-    jnc     .out
+    jnc     .path
     push    rbx
     push    rax
     push    rsi
@@ -2390,6 +3260,32 @@ find_file:
     pop     rbx
     stc
 .out:
+    ret
+.path:
+    test    dword [debug], DB_PATH
+    jz      .good
+    cmp     [found_name], rsi
+    je      .good
+    push    rax
+    push    rsi
+    mov     rsi, msg_debug
+    call    debug_head
+    mov     rsi, msg_blank
+    call    debug_str
+    mov     rsi, msg_search
+    call    debug_str
+    pop     rsi
+    call    debug_str
+    mov     rsi, msg_found
+    call    debug_str
+    mov     rsi, [found_name]
+    call    debug_str
+    mov     rsi, msg_quote
+    call    debug_str
+    call    debug_write
+    pop     rax
+.good:
+    clc
     ret
 
 ; err_reason: why, from the -errno in rax
@@ -2706,13 +3602,17 @@ do_m4wrap:
     mov     rbx, [result]
     mov     [result], rbp
     sub     rbx, rbp
-    lea     rdi, [rbx + 16]
+    lea     rdi, [rbx + 32]
     call    alloc
+    mov     rcx, [call_name]
+    mov     [rax + 16], rcx
+    mov     rcx, [call_line]
+    mov     [rax + 24], rcx
     mov     rcx, [wraps]
     mov     [rax], rcx
     mov     [rax + 8], rbx
     mov     [wraps], rax
-    lea     rdi, [rax + 16]
+    lea     rdi, [rax + 32]
     mov     rsi, rbp
     mov     rcx, rbx
     rep     movsb
@@ -2931,15 +3831,18 @@ do_traceoff:
 .set:
     cmp     qword [argc], 1
     jne     .named
-    mov     [trace_all], r12b
-    test    r12d, r12d
-    jnz     .out
-    xor     ecx, ecx
+    xor     ecx, ecx                    ;all there are
 .every:
     mov     rax, [symbols + rcx*8]
     test    rax, rax
     jz      .none
-    mov     dword [rax + S_TRACED], 0
+    mov     edx, r12d
+    test    edx, edx
+    jz      .mark
+    cmp     qword [rax + S_DEF], 0
+    je      .none
+.mark:
+    mov     [rax + S_TRACED], edx
 .none:
     inc     ecx
     cmp     ecx, SYMBOLS
@@ -2957,6 +3860,1021 @@ do_traceoff:
     call    symbol
     mov     [rax + S_TRACED], r12d
     jmp     .each
+
+; do_debugmode: "FLAGS" sets them, "+FLAGS" and "-FLAGS" change some
+do_debugmode:
+    cmp     qword [argc], 1
+    je      .none
+    arg     1
+    mov     rbx, rsi
+    mov     r12b, [rsi]
+    cmp     r12b, '+'
+    je      .change
+    cmp     r12b, '-'
+    je      .change
+    call    debug_bits
+    jc      .bad
+    mov     [debug], eax
+    ret
+.none:
+    mov     dword [debug], 0
+    ret
+.change:
+    inc     rsi
+    call    debug_bits
+    jc      .bad
+    cmp     r12b, '-'
+    je      .remove
+    or      [debug], eax
+    ret
+.remove:
+    not     eax
+    and     [debug], eax
+    ret
+.bad:
+    mov     rdx, rbx
+    mov     rsi, msg_flags
+    mov     rcx, msg_quote
+    jmp     complain_of
+
+do_debugfile:
+    arg     1
+    cmp     qword [argc], 1
+    je      .standard
+    call    set_debug_file
+    jnc     .out
+    push    rax
+    call    where_keep
+    mov     rsi, msg_trace_to
+    call    err_str
+    arg     1
+    call    err_str
+    mov     rsi, msg_why
+    call    err_str
+    pop     rax
+    jmp     err_reason
+.standard:
+    mov     rdi, [debug_fd]
+    mov     qword [debug_fd], STDERR_FILENO
+    cmp     rdi, STDERR_FILENO
+    jle     .out
+    mov     eax, SYS_CLOSE
+    syscall
+.out:
+    ret
+
+; ---------------------------------------------------------------------------
+; Regular expressions
+; ---------------------------------------------------------------------------
+
+; pattern: rax = the program for the rdx bytes at rsi, which is kept for the next
+; time; CF set after a message
+pattern:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     eax, 5381
+    xor     ecx, ecx
+.hash:
+    cmp     rcx, rdx
+    jae     .hashed
+    movzx   edi, byte [rsi + rcx]
+    imul    eax, eax, 33
+    add     eax, edi
+    inc     rcx
+    jmp     .hash
+.hashed:
+    mov     ebx, eax
+    imul    ebx, ebx, 0x9E3779B1
+    shr     ebx, 26                     ;32 - 26 bits are PATTERNS
+    shl     ebx, 5
+    add     rbx, patterns
+    mov     rax, [rbx + 24]
+    test    rax, rax
+    jz      .new
+    cmp     [rbx + 16], r13
+    jne     .other
+    mov     rdi, [rbx + 8]
+    mov     rcx, r13
+    cmp     al, al
+    repe    cmpsb
+    jne     .other
+.found:
+    mov     rcx, [rbx]
+    mov     [rx_now_groups], rcx
+    clc
+    jmp     .out
+.other:                                 ;it takes the place of another one
+    mov     rdi, [rbx + 24]
+    mov     rsi, RX_MAX_STEPS * rx_step.size
+    mov     eax, SYS_MUNMAP
+    syscall
+    mov     qword [rbx + 24], 0
+    mov     rsi, [rbx + 8]
+    mov     rdi, [rbx + 16]
+    inc     rdi
+    call    release
+.new:
+    lea     rdi, [r13 + 1]
+    call    alloc
+    mov     [rbx + 8], rax
+    mov     [rbx + 16], r13
+    mov     rdi, rax
+    mov     rsi, r12
+    mov     rcx, r13
+    rep     movsb
+    mov     rsi, [rbx + 8]
+    mov     rdx, r13
+    mov     edi, RX_EMACS | RX_LINES
+    call    rx_compile
+    jc      .bad
+    mov     [rbx + 24], rax
+    mov     ecx, [rx_groups]
+    mov     [rbx], rcx
+    jmp     .found
+.bad:
+    push    rsi
+    call    where_keep
+    mov     rsi, msg_regex
+    call    err_str
+    mov     rsi, r12
+    call    err_str
+    mov     rsi, msg_regex2
+    call    err_str
+    pop     rsi
+    call    err_str
+    mov     rsi, msg_nl
+    call    err_str
+    stc
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; do_regexp: TEXT, EXPRESSION gives where it matches; with a REPLACEMENT that is
+; the result, with parts of the match in it
+do_regexp:
+    cmp     qword [argc], 2
+    je      .blank
+    arg     2
+    call    pattern
+    jc      .out
+    mov     [rx_now], rax
+    arg     1
+    mov     rdi, [rx_now]
+    xor     ecx, ecx
+    call    rx_search
+    jc      .none
+    cmp     qword [argc], 4
+    jae     .replace
+    mov     rax, [rx_caps]
+    jmp     result_int
+.replace:
+    arg     1
+    mov     rbx, rsi
+    jmp     substitute
+.none:
+    cmp     qword [argc], 4
+    jae     .out
+    mov     rax, -1
+    jmp     result_int
+.blank:
+    mov     rsi, msg_few
+    call    complain
+    xor     eax, eax
+    jmp     result_int
+.out:
+    ret
+
+; do_patsubst: TEXT, EXPRESSION, REPLACEMENT: all of the text with every match
+; replaced
+do_patsubst:
+    cmp     qword [argc], 2
+    je      .blank
+    arg     2
+    call    pattern
+    jc      .out
+    mov     [rx_now], rax
+    arg     1
+    mov     rbx, rsi                    ;the text
+    mov     r12, rdx                    ;its length
+    xor     r13d, r13d                  ;how far it is done
+.next:
+    cmp     r13, r12
+    ja      .out
+    mov     rdi, [rx_now]
+    mov     rsi, rbx
+    mov     rdx, r12
+    mov     rcx, r13
+    call    rx_search
+    jc      .remainder
+    lea     rsi, [rbx + r13]
+    mov     rdx, [rx_caps]
+    sub     rdx, r13
+    call    result_buf
+    call    substitute
+    mov     r13, [rx_caps + 8]
+    cmp     r13, [rx_caps]
+    jne     .next
+    cmp     r13, r12                    ;after an empty match, go on
+    jae     .out
+    mov     al, [rbx + r13]
+    call    result_byte
+    inc     r13
+    jmp     .next
+.remainder:
+    lea     rsi, [rbx + r13]
+    mov     rdx, r12
+    sub     rdx, r13
+    jmp     result_buf
+.blank:
+    mov     rsi, msg_few
+    call    complain
+    arg     1
+    jmp     result_buf
+.out:
+    ret
+
+; substitute: argument 3 with "\\1" and so on replaced by parts of the text rbx
+substitute:
+    push    r12
+    push    r13
+    arg     3
+    mov     r12, rsi
+    lea     r13, [rsi + rdx]
+.next:
+    mov     rsi, r12
+.byte:
+    cmp     r12, r13
+    jae     .last
+    cmp     byte [r12], 92
+    je      .escape
+    inc     r12
+    jmp     .byte
+.last:
+    mov     rdx, r12
+    sub     rdx, rsi
+    call    result_buf
+    pop     r13
+    pop     r12
+    ret
+.escape:
+    mov     rdx, r12
+    sub     rdx, rsi
+    call    result_buf
+    inc     r12
+    cmp     r12, r13
+    jae     .trailing
+    movzx   eax, byte [r12]
+    inc     r12
+    cmp     al, '&'
+    je      .whole
+    cmp     al, '0'
+    je      .zero
+    lea     ecx, [rax - '1']
+    cmp     ecx, 8
+    jbe     .group
+    call    result_byte
+    jmp     .next
+.zero:
+    cmp     byte [warned_0], 0
+    jne     .whole
+    mov     byte [warned_0], 1
+    mov     rsi, msg_zero
+    call    remark
+.whole:
+    xor     eax, eax
+    jmp     .part
+.group:
+    lea     eax, [rcx + 1]
+    cmp     eax, [rx_now_groups]
+    ja      .missing
+.part:
+    shl     eax, 4
+    mov     rsi, [rx_caps + rax]
+    mov     rdx, [rx_caps + rax + 8]
+    test    rsi, rsi
+    js      .next
+    sub     rdx, rsi
+    add     rsi, rbx
+    call    result_buf
+    jmp     .next
+.missing:
+    push    rax
+    call    where_keep
+    mov     rsi, msg_sub
+    call    err_str
+    pop     rax
+    call    itoa
+    call    err_buf
+    mov     rsi, msg_sub2
+    call    err_str
+    mov     rsi, msg_nl
+    call    err_str
+    call    warned
+    jmp     .next
+.trailing:
+    mov     rsi, msg_trail
+    call    remark
+    mov     rsi, r12
+    jmp     .last
+
+; remark: the message rsi, with the place
+remark:
+    push    rsi
+    call    where_keep
+    pop     rsi
+    call    err_str
+    mov     rsi, msg_nl
+    call    err_str
+    jmp     warned
+
+; ---------------------------------------------------------------------------
+; format: rbx = place in the format, r12 = its end, r13d = the next argument
+; ---------------------------------------------------------------------------
+do_format:
+    arg     1
+    mov     rbx, rsi
+    lea     r12, [rsi + rdx]
+    mov     r13d, 2
+.next:
+    mov     rsi, rbx
+.byte:
+    cmp     rbx, r12
+    jae     .last
+    cmp     byte [rbx], '%'
+    je      .percent
+    inc     rbx
+    jmp     .byte
+.last:
+    mov     rdx, rbx
+    sub     rdx, rsi
+    jmp     result_buf
+.percent:
+    mov     rdx, rbx
+    sub     rdx, rsi
+    call    result_buf
+    mov     r14, rbx                    ;where this one begins
+    inc     rbx
+    cmp     rbx, r12
+    jae     .literal
+    cmp     byte [rbx], '%'
+    jne     .convert
+    inc     rbx
+.literal:
+    mov     al, '%'
+    call    result_byte
+    jmp     .next
+.convert:
+    call    clear_field
+.flags:
+    mov     al, [rbx]
+    mov     rcx, f_left
+    cmp     al, '-'
+    je      .flag
+    mov     rcx, f_plus
+    cmp     al, '+'
+    je      .flag
+    mov     rcx, f_space
+    cmp     al, ' '
+    je      .flag
+    mov     rcx, f_alt
+    cmp     al, '#'
+    je      .flag
+    mov     rcx, f_zero
+    cmp     al, '0'
+    jne     .width
+.flag:
+    mov     byte [rcx], 1
+    inc     rbx
+    jmp     .flags
+.width:
+    call    .number
+    test    rax, rax
+    jns     .has_width
+    neg     rax
+    mov     byte [f_left], 1
+.has_width:
+    mov     [width], rax
+    cmp     byte [rbx], '.'
+    jne     .size
+    inc     rbx
+    call    .number
+    test    rax, rax
+    jns     .has_prec
+    mov     rax, PREC_NONE
+.has_prec:
+    mov     [prec], rax
+.size:
+    xor     ebp, ebp                    ;how large: h, hh, or l
+    mov     al, [rbx]
+    cmp     al, 'l'
+    je      .long
+    cmp     al, 'h'
+    jne     .kind
+    mov     ebp, 2
+    inc     rbx
+    cmp     byte [rbx], 'h'
+    jne     .kind
+    mov     ebp, 1
+.long_too:
+    inc     rbx
+    jmp     .kind
+.long:
+    mov     ebp, 8
+    jmp     .long_too
+.kind:
+    movzx   eax, byte [rbx]
+    inc     rbx
+    mov     [conversion], al
+    mov     byte [stop], 0
+    cmp     al, 's'
+    je      .string
+    cmp     al, 'c'
+    je      .character
+    cmp     al, 'd'
+    je      .signed
+    cmp     al, 'i'
+    je      .signed
+    cmp     al, 'u'
+    je      .unsigned
+    cmp     al, 'o'
+    je      .unsigned
+    or      al, 32
+    cmp     al, 'x'
+    je      .unsigned
+    sub     al, 'e'
+    cmp     al, 2
+    jbe     .floating
+    mov     rsi, msg_spec
+    arg     1
+    mov     rdx, rsi
+    mov     rsi, msg_spec
+    mov     rcx, msg_quote
+    call    complain_of
+    cmp     rbx, r12
+    jbe     .next
+    mov     rbx, r12
+    jmp     .next
+.argument:                              ;rsi, rdx = the next one
+    mov     edi, r13d
+    inc     r13d
+    jmp     get_arg
+.number:                                ;digits or "*" -> rax
+    cmp     byte [rbx], '*'
+    je      .star
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .numbered
+    lea     rax, [rax + rax*4]
+    lea     rax, [rcx + rax*2]
+    inc     rbx
+    cmp     rax, 1 << 28                ;there is no room for more
+    jb      .digit
+    jmp     slurp_oom
+.star:
+    inc     rbx
+    call    .integer
+    movsxd  rax, eax
+    mov     rcx, rax
+    neg     rcx
+    cmovs   rcx, rax
+    cmp     rcx, 1 << 28
+    jae     slurp_oom
+.numbered:
+    ret
+.string:
+    call    .argument
+    mov     [text], rsi
+    cmp     rdx, [prec]                 ;PREC_NONE is the largest there is
+    cmova   rdx, [prec]
+    mov     [text_len], rdx
+    call    text_field
+    jmp     .next
+.character:                             ;its argument is a number, too
+    call    .integer
+    mov     [numbuf], al
+    mov     qword [text], numbuf
+    cmp     al, 1
+    sbb     rdx, rdx
+    inc     rdx
+    mov     [text_len], rdx
+    call    text_field
+    jmp     .next
+.signed:
+    call    .integer
+    cmp     ebp, 8
+    je      .put_signed
+    movsxd  rcx, eax
+    cmp     ebp, 2
+    jne     .not_short
+    movsx   rcx, ax
+.not_short:
+    cmp     ebp, 1
+    jne     .not_char
+    movsx   rcx, al
+.not_char:
+    mov     rax, rcx
+.put_signed:
+    call    signed_field
+    jmp     .next
+.unsigned:
+    call    .integer
+    cmp     ebp, 8
+    je      .put_unsigned
+    mov     ecx, eax
+    cmp     ebp, 2
+    jne     .not_ushort
+    movzx   ecx, ax
+.not_ushort:
+    cmp     ebp, 1
+    jne     .not_uchar
+    movzx   ecx, al
+.not_uchar:
+    mov     rax, rcx
+.put_unsigned:
+    call    unsigned_field
+    jmp     .next
+.floating:
+    call    .argument
+    mov     rdi, rsi
+    test    rdx, rdx
+    jnz     .given
+    cmp     r13, [argc]
+    ja      .given_none
+    mov     rsi, msg_empty
+    call    complain
+.given_none:
+    mov     rdi, one_byte + 7
+    stc
+    jmp     .put_float
+.given:
+    clc
+.put_float:
+    call    floating_field
+    jmp     .next
+.integer:                               ;the next argument as a number -> rax
+    call    .argument
+    cmp     r13, [argc]
+    ja      .missing
+    mov     rdi, rsi
+    test    rdx, rdx
+    jnz     integer
+    mov     rsi, msg_empty
+    call    complain
+.missing:
+    xor     eax, eax
+    ret
+
+; for include/numformat.inc
+put_out:
+    jmp     result_byte
+bad_number:
+partly:
+    push    rax
+    mov     rsi, msg_number
+    call    complain
+    pop     rax
+too_large:
+    ret
+
+; integer: rax = the string rdi as strtol with base 10 or, after 0x, 16 reads it
+integer:
+    mov     r9, rdi
+    call    skip_blanks
+    xor     r8d, r8d
+    mov     al, [rdi]
+    cmp     al, '-'
+    sete    r8b
+    je      .sign
+    cmp     al, '+'
+    jne     .base
+.sign:
+    inc     rdi
+.base:
+    mov     r10d, 10
+    cmp     byte [conversion], 'e'
+    jb      .start
+    mov     al, [rdi + 1]
+    or      al, 32
+    cmp     byte [rdi], '0'
+    jne     .start
+    cmp     al, 'x'
+    jne     .start
+    mov     al, [conversion]
+    or      al, 32
+    sub     al, 'e'
+    cmp     al, 2
+    ja      .start
+    mov     r10d, 16
+    add     rdi, 2
+.start:
+    xor     eax, eax
+    mov     rsi, rdi
+.digit:
+    movzx   ecx, byte [rdi]
+    call    digit
+    cmp     ecx, r10d
+    jae     .end
+    imul    rax, r10
+    jo      .large
+    add     rax, rcx
+    jo      .large
+    inc     rdi
+    jmp     .digit
+.large:
+    mov     rax, 1 << 63
+    sub     rax, 1
+    add     rax, r8
+    test    r8d, r8d
+    jnz     .skip
+.skip:
+    inc     rdi
+    movzx   ecx, byte [rdi]
+    call    digit
+    cmp     ecx, r10d
+    jb      .skip
+.end:
+    test    r8d, r8d
+    jz      .checked
+    neg     rax
+.checked:
+    cmp     rdi, rsi
+    je      .bad
+    cmp     byte [rdi], 0
+    je      .out
+.bad:
+    mov     rdi, r9
+    jmp     bad_number
+.out:
+    ret
+
+; ---------------------------------------------------------------------------
+; Frozen state files: definitions, quotes and diversions, in the format of GNU m4
+; ---------------------------------------------------------------------------
+
+; frozen_pair: letter al, and the lengths rdi and rdx, to standard output
+frozen_pair:
+    push    rbx
+    push    r12
+    mov     rbx, rdi
+    mov     r12, rdx
+    call    out_byte
+    mov     rax, rbx
+    call    itoa
+    call    out_buf
+    mov     al, ','
+    call    out_byte
+    mov     rax, r12
+    call    itoa
+    call    out_buf
+    mov     al, 10
+    call    out_byte
+    pop     r12
+    pop     rbx
+    ret
+
+; frozen_texts: letter al, and the texts rsi, rdx and r8, r9
+frozen_texts:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    mov     rbx, rsi
+    mov     rbp, rdx
+    mov     r12, r8
+    mov     r13, r9
+    mov     rdi, rdx
+    mov     rdx, r9
+    call    frozen_pair
+    mov     rsi, rbx
+    mov     rdx, rbp
+    call    out_buf
+    mov     rsi, r12
+    mov     rdx, r13
+    call    out_buf
+    mov     al, 10
+    call    out_byte
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; write_state: standard output becomes the file for a moment
+write_state:
+    call    out_flush
+    mov     eax, SYS_DUP
+    mov     edi, STDOUT_FILENO
+    syscall
+    mov     r14, rax
+    mov     eax, SYS_OPEN
+    mov     rdi, [freeze_to]
+    mov     esi, O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 0o666
+    syscall
+    test    rax, rax
+    js      .failed
+    mov     rbx, rax
+    mov     rdi, rax
+    mov     esi, STDOUT_FILENO
+    mov     eax, SYS_DUP2
+    syscall
+    mov     eax, SYS_CLOSE
+    mov     rdi, rbx
+    syscall
+    mov     rsi, f_head
+    call    out_str
+    mov     al, 'Q'                     ;the quotes, if they were changed
+    mov     rdi, lquote
+    mov     rsi, d_lquote
+    mov     rbp, d_rquote
+    call    .delimiters
+    mov     al, 'C'
+    mov     rdi, lcomment
+    mov     rsi, d_comment
+    mov     rbp, d_newline
+    call    .delimiters
+    xor     r12d, r12d
+.symbol:
+    mov     rbx, [symbols + r12*8]
+    test    rbx, rbx
+    jz      .next
+    mov     rdi, [rbx + S_DEF]
+    test    rdi, rdi
+    jz      .next
+    call    .definitions
+.next:
+    inc     r12d
+    cmp     r12d, SYMBOLS
+    jb      .symbol
+    mov     rbx, [diversions]
+    mov     r12, [div_count]
+.diversion:
+    dec     r12
+    js      .diverted
+    mov     al, 'D'
+    mov     rdi, [rbx + V_NUMBER]
+    mov     rdx, [rbx + V_LEN]
+    call    frozen_pair
+    mov     rsi, [rbx + V_TEXT]
+    mov     rdx, [rbx + V_LEN]
+    call    out_buf
+    mov     al, 10
+    call    out_byte
+    add     rbx, V_SIZE
+    jmp     .diversion
+.diverted:
+    cmp     qword [div_now], 0          ;which one is the current one
+    je      .end
+    mov     al, 'D'
+    mov     rdi, [div_now]
+    xor     edx, edx
+    call    frozen_pair
+    mov     al, 10
+    call    out_byte
+.end:
+    mov     rsi, f_tail
+    call    out_str
+    call    out_flush
+    mov     eax, SYS_DUP2
+    mov     rdi, r14
+    mov     esi, STDOUT_FILENO
+    syscall
+    ret
+.failed:
+    mov     rdi, [freeze_to]
+    call    warn_errno
+    finish  1
+.definitions:                           ;the oldest first
+    push    rdi
+    mov     rdi, [rdi + D_PREV]
+    test    rdi, rdi
+    jz      .oldest
+    call    .definitions
+.oldest:
+    pop     rdi
+    lea     rsi, [rbx + S_NAME]
+    mov     rdx, [rbx + S_LEN]
+    lea     r8, [rdi + D_TEXT]
+    mov     r9, [rdi + D_LEN]
+    mov     al, 'T'
+    mov     rcx, [rdi + D_BUILTIN]
+    test    rcx, rcx
+    jz      frozen_texts
+    lea     rcx, [rcx + rcx*2 - 3]
+    mov     r8, [builtins + rcx*8 + BI_NAME]
+    movzx   r9d, word [builtins + rcx*8 + BI_LEN]
+    mov     al, 'F'
+    jmp     frozen_texts
+.delimiters:                            ;rdi = two of them, rsi and rbp = one
+    cmp     qword [rdi + 8], 1          ;byte each, as they are at first
+    jne     .changed
+    cmp     qword [rdi + 24], 1
+    jne     .changed
+    mov     rcx, [rdi]
+    mov     cl, [rcx]
+    cmp     cl, [rsi]
+    jne     .changed
+    mov     rcx, [rdi + 16]
+    mov     cl, [rcx]
+    cmp     cl, [rbp]
+    jne     .changed
+    ret
+.changed:
+    mov     rsi, [rdi]
+    mov     rdx, [rdi + 8]
+    mov     r8, [rdi + 16]
+    mov     r9, [rdi + 24]
+    jmp     frozen_texts
+
+; reload_state: read the file rsi. r12 = place in it, r13 = its end, rbx and rbp
+; = the two numbers
+reload_state:
+    push    r14
+    mov     r14, rsi
+    call    try_file
+    jc      .missing
+    mov     r12, rax
+    mov     qword [slurp_ptr], 0
+    mov     rdi, rax
+    call    slurp
+    mov     eax, SYS_CLOSE
+    mov     rdi, r12
+    syscall
+    mov     r12, [slurp_ptr]
+    mov     r13, r12
+    add     r13, [slurp_len]
+.next:
+    cmp     r12, r13
+    jae     .out
+    mov     al, [r12]
+    inc     r12
+    cmp     al, 10
+    je      .next
+    cmp     al, '#'
+    je      .comment
+    cmp     al, 'V'
+    je      .version
+    mov     r8b, al
+    call    .number
+    mov     rbx, rax
+    cmp     byte [r12], ','
+    jne     .bad
+    inc     r12
+    call    .number
+    mov     rbp, rax
+    cmp     byte [r12], 10
+    jne     .bad
+    inc     r12
+    cmp     r8b, 'D'
+    je      .diversion
+    mov     rcx, r13
+    sub     rcx, r12
+    cmp     rbx, rcx
+    ja      .bad
+    sub     rcx, rbx
+    cmp     rbp, rcx
+    ja      .bad
+    cmp     r8b, 'T'
+    je      .text
+    cmp     r8b, 'F'
+    je      .builtin
+    mov     rdi, lquote
+    cmp     r8b, 'Q'
+    je      .delimiters
+    mov     rdi, lcomment
+    cmp     r8b, 'C'
+    jne     .bad
+.delimiters:
+    push    rdi
+    mov     rsi, r12
+    mov     rdx, rbx
+    call    set_delimiter
+    pop     rdi
+    add     rdi, 16
+    lea     rsi, [r12 + rbx]
+    mov     rdx, rbp
+    call    set_delimiter
+    jmp     .skip
+.text:
+    mov     rsi, r12
+    mov     rdx, rbx
+    call    symbol
+    mov     rdi, rax
+    lea     rsi, [r12 + rbx]
+    mov     rdx, rbp
+    xor     ecx, ecx
+    call    push_definition
+.skip:
+    add     r12, rbx
+    add     r12, rbp
+    jmp     .next
+.builtin:
+    lea     rsi, [r12 + rbx]
+    mov     rdx, rbp
+    call    find_builtin
+    jc      .skip                       ;one that is not here is not used
+    push    rdi
+    mov     rsi, r12
+    mov     rdx, rbx
+    call    symbol
+    mov     rdi, rax
+    xor     edx, edx
+    pop     rcx
+    call    push_definition
+    jmp     .skip
+.diversion:
+    mov     rcx, r13
+    sub     rcx, r12
+    cmp     rbp, rcx
+    ja      .bad
+    mov     rax, rbx
+    mov     qword [div_now], 0
+    call    do_divert.number
+    test    rbp, rbp
+    jz      .no_text
+    mov     rsi, r12
+    mov     rdx, rbp
+    call    emit_plain
+.no_text:
+    add     r12, rbp
+    jmp     .next
+.comment:
+    mov     rdi, r12
+    mov     rcx, r13
+    sub     rcx, r12
+    mov     al, 10
+    repne   scasb
+    mov     r12, rdi
+    jmp     .next
+.version:
+    call    .number
+    cmp     rax, 1
+    je      .next
+    mov     rdi, r14
+    call    err_name
+    mov     rsi, .wrong
+    call    err_str
+    finish  63
+.bad:
+    mov     rdi, r14
+    call    err_name
+    mov     rsi, .damaged
+    call    err_str
+    finish  1
+.missing:
+    mov     rdi, r14
+    call    warn_errno
+    finish  1
+.out:
+    pop     r14
+    ret
+.number:                                ;rax, which can be negative
+    xor     eax, eax
+    xor     edx, edx
+    cmp     byte [r12], '-'
+    jne     .digit
+    inc     edx
+    inc     r12
+.digit:
+    movzx   ecx, byte [r12]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .numbered
+    lea     rax, [rax + rax*4]
+    lea     rax, [rcx + rax*2]
+    inc     r12
+    jmp     .digit
+.numbered:
+    test    edx, edx
+    jz      .positive
+    neg     rax
+.positive:
+    ret
+section .rodata
+.wrong:
+    db      "this frozen state file has another version", 10, 0
+.damaged:
+    db      "this is not a frozen state file", 10, 0
+section .text
+
+err_name:
+    push    rdi
+    mov     rsi, s_program
+    call    err_str
+    mov     rsi, msg_space
+    call    err_str
+    pop     rsi
+    call    err_str
+    mov     rsi, msg_space
+    jmp     err_str
 
 ; ---------------------------------------------------------------------------
 ; eval: numbers have 32 bits. r14 is the place in the expression, and values

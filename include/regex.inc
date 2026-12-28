@@ -357,10 +357,11 @@ rx_branch:
     call    rx_group
     jmp     .repeats
 .caret:
-    test    r15d, r15d
-    jnz     .is_bol
     test    ebp, RX_ERE
-    jz      .atom
+    jnz     .is_bol
+    cmp     r15d, 1
+    jne     .atom
+    inc     r15d                        ;a second one is a character
 .is_bol:
     inc     r12
     mov     eax, RXO_BOL
