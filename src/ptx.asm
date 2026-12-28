@@ -1,392 +1,580 @@
-; src/ptx.asm -- produce a permuted (KWIC) index of the input words.
-; Usage: ptx [FILE]   (reads stdin when no FILE is given)
+; src/ptx.asm -- ptx(1): a permuted index of the words of the input.
+; Usage: ptx [FILE...]   (no FILE or "-" = stdin)
 ;
-; Matches coreutils ptx's default fixed-width format (line width 72):
-; keywords are sorted; the preceding context is right-justified in a 36
-; column field, then a 3-space gap, then the keyword and following words.
-; Inputs whose context fits within the field are reproduced exactly;
-; truncation/line-wrap (the long-context "/" form) and ptx options are not
-; implemented.
+; There is a line for each word, which is a run of letters, in the order of
+; the words. The word begins in the second half of the 72 columns, after its
+; context: the sentence that it is in, as far as there is room. What does not
+; fit goes to the other end of the line, and a "/" shows where something is
+; missing.
+;
+; This is what GNU ptx does without options, in the C locale. Its options are
+; not implemented.
 
     %include "include/sysdefs.inc"
 
-    %define ARENA_SIZE 1048576
-    %define MAX_WORDS 131072
-    %define OUTBUF_SIZE 262144
-    %define HALF 36
+    %define PROG "ptx"
+
+    %include "include/util.inc"
+    %include "include/slurp.inc"
+    %include "include/msort.inc"
+
+    %define HALF 36                     ;half a line
     %define GAP 3
+    %define BEFORE_MAX (HALF - GAP - 2) ;room left for two "/"
+    %define AFTER_MAX (HALF - 2)
+
+; an occurrence of a word
+    %define OC_WORD 0                   ;address
+    %define OC_LEN 8
+    %define OC_LEFT 16                  ;where its context begins and ends
+    %define OC_RIGHT 24
+    %define OC_SIZE 32
 
 section .bss
-    arena    resb ARENA_SIZE
-    word_off resq MAX_WORDS
-    word_len resq MAX_WORDS
-    entry    resd MAX_WORDS
-    nwords   resq 1
-    inlen    resq 1
-    outbuf   resb OUTBUF_SIZE
-    outlen   resq 1
+    space       resb 256                ;1 for white space
+    letter      resb 256                ;1 for letters
+    occurs      resq 1
+    longest     resq 1                  ;length of the longest word
+    left        resq 1                  ;of the current one
+    right       resq 1
+    field_start resq 1
+    after_s     resq 1                  ;the parts of a line: word and what
+    after_e     resq 1                  ;follows it,
+    before_s    resq 1                  ;what is before it,
+    before_e    resq 1
+    tail_s      resq 1                  ;what follows but did not fit there,
+    tail_e      resq 1
+    head_s      resq 1                  ;and what is before but did not fit
+    head_e      resq 1
+    after_t     resb 1                  ;1 for a "/"
+    before_t    resb 1
+    tail_t      resb 1
+    head_t      resb 1
+    status      resb 1
+
+section .rodata
+    no_options  db 0
+    dash        db "-", 0
 
 section .text
 global _start
 
+; skip_white REG, END: past white space
+    %macro skip_white 2
+%%more:
+    cmp     %1, %2
+    jae     %%done
+    movzx   eax, byte [%1]
+    cmp     byte [space + rax], 0
+    je      %%done
+    inc     %1
+    jmp     %%more
+%%done:
+    %endmacro
+
+; back_white REG, START: the same backwards
+    %macro back_white 2
+%%more:
+    cmp     %1, %2
+    jbe     %%done
+    movzx   eax, byte [%1 - 1]
+    cmp     byte [space + rax], 0
+    je      %%done
+    dec     %1
+    jmp     %%more
+%%done:
+    %endmacro
+
 _start:
-    mov     qword [outlen], 0
-    pop     rax                         ;argc
-    pop     rdi                         ;argv[0] discarded
-    cmp     rax, 2
-    jl      .stdin
-    pop     rsi                         ;argv[1] = file name
-    mov     rax, SYS_OPEN
-    mov     rdi, rsi
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
+    args_init
+    mov     rdi, no_options
+    call    getopt
+    cmp     al, '?'
+    je      .usage
+    mov     dword [space + 9], 0x01010101
+    mov     byte [space + 13], 1
+    mov     byte [space + ' '], 1
+    mov     ecx, 25
+.letters:
+    mov     byte [letter + 'a' + rcx], 1
+    mov     byte [letter + 'A' + rcx], 1
+    dec     ecx
+    jns     .letters
+
+    call    next_arg
     test    rax, rax
-    js      .stdin
-    mov     r15, rax
-    jmp     .slurp
-.stdin:
-    xor     r15, r15
-.slurp:
-    xor     r14, r14
-.slurp_loop:
-    mov     rax, SYS_READ
-    mov     rdi, r15
-    lea     rsi, [arena + r14]
-    mov     rdx, ARENA_SIZE
-    sub     rdx, r14
-    syscall
-    test    rax, rax
-    jle     .slurp_done
-    add     r14, rax
-    jmp     .slurp_loop
-.slurp_done:
-    mov     [inlen], r14
-
-; tokenize into whitespace-separated words
-    xor     r12, r12                    ;word count
-    xor     rcx, rcx                    ;scan position
-.tok:
-    cmp     rcx, [inlen]
-    jge     .tok_done
-    mov     al, [arena + rcx]
-    call    is_space
-    jc      .skip_ws
-    cmp     r12, MAX_WORDS
-    jae     .tok_done
-    mov     [word_off + r12*8], rcx
-    mov     r13, rcx
-.word_end:
-    cmp     rcx, [inlen]
-    jge     .word_fin
-    mov     al, [arena + rcx]
-    call    is_space
-    jc      .word_fin
-    inc     rcx
-    jmp     .word_end
-.word_fin:
-    mov     rax, rcx
-    sub     rax, r13
-    mov     [word_len + r12*8], rax
-    mov     [entry + r12*4], r12d
-    inc     r12
-    jmp     .tok
-.skip_ws:
-    inc     rcx
-    jmp     .tok
-.tok_done:
-    mov     [nwords], r12
-
-    call    heapsort
-
-; emit one KWIC line per keyword (sorted)
-    xor     r12, r12                    ;output index k
-.out_loop:
-    cmp     r12, [nwords]
-    jge     .done
-    mov     r13d, [entry + r12*4]       ;i = keyword word index
-
-    xor     r10, r10                    ;before length
-    xor     r9, r9
-.blen:
-    cmp     r9, r13
-    jge     .blen_done
-    add     r10, [word_len + r9*8]
-    inc     r9
-    jmp     .blen
-.blen_done:
-    test    r13, r13
-    jz      .pad
-    add     r10, r13
-    dec     r10                         ;single spaces between the i words
-.pad:
-    mov     rax, HALF
-    sub     rax, r10
-    jns     .pad_ok
-    xor     rax, rax
-.pad_ok:
+    jnz     .file
+    mov     rax, dash
+.file:
+    mov     rbx, rax
     mov     rdi, rax
-    call    emit_spaces
+    call    open_in
+    jc      .failed
+    mov     r12, rax
+    mov     rdi, rax
+    call    slurp_append
+    mov     byte [rax + rdx], 0         ;contexts end with the file
+    inc     qword [slurp_len]
+    mov     rdi, r12
+    call    close_in
+    mov     rax, [slurp_err]
+    test    rax, rax
+    jz      .next
+    mov     rdi, rbx
+    call    warn_errno
+.failed:
+    mov     byte [status], 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
 
-    xor     r9, r9
-.bemit:
-    cmp     r9, r13
-    jge     .bemit_done
-    test    r9, r9
-    jz      .b_noskip
-    mov     al, ' '
-    call    out_char
-.b_noskip:
-    mov     rdi, r9
-    call    emit_word
-    inc     r9
-    jmp     .bemit
-.bemit_done:
-    mov     rdi, GAP
-    call    emit_spaces
-
-    mov     r9, r13
-.aemit:
-    cmp     r9, [nwords]
-    jge     .aemit_done
-    cmp     r9, r13
-    je      .a_noskip
-    mov     al, ' '
-    call    out_char
-.a_noskip:
-    mov     rdi, r9
-    call    emit_word
-    inc     r9
-    jmp     .aemit
-.aemit_done:
-    mov     al, 10
-    call    out_char
-    inc     r12
-    jmp     .out_loop
+    call    count_words
+    mov     rbx, rax
+    imul    rdi, rax, OC_SIZE
+    call    xalloc
+    mov     [occurs], rax
+    call    find_words
+    lea     rdi, [rbx * 8]
+    call    xalloc
+    mov     r12, rax
+    mov     rdx, [occurs]
+    xor     ecx, ecx
+.index:
+    cmp     rcx, rbx
+    jae     .sort
+    mov     [r12 + rcx*8], rdx
+    add     rdx, OC_SIZE
+    inc     rcx
+    jmp     .index
+.sort:
+    mov     rdi, r12
+    mov     rsi, rbx
+    mov     rdx, compare
+    call    msort
+    mov     r12, rax
+    xor     ebp, ebp
+.line:
+    cmp     rbp, rbx
+    jae     .done
+    mov     rdi, [r12 + rbp*8]
+    call    arrange
+    call    print
+    inc     rbp
+    jmp     .line
 .done:
-    call    out_flush
-    exit    0
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.usage:
+    usage   1, "ptx [FILE...]"
 
-; is_space: CF=1 if al is whitespace (space/tab/newline/CR), else CF=0
-is_space:
-    cmp     al, ' '
-    je      .yes
-    cmp     al, 9
-    je      .yes
-    cmp     al, 10
-    je      .yes
-    cmp     al, 13
-    je      .yes
-    clc
-    ret
-.yes:
-    stc
-    ret
-
-; emit_word: rdi = word index -> emit its bytes (register-safe)
-emit_word:
-    push    rax
-    push    rbx
-    push    rcx
-    push    rsi
-    mov     rsi, [word_off + rdi*8]
-    mov     rcx, [word_len + rdi*8]
-    xor     rbx, rbx
-.l:
-    cmp     rbx, rcx
-    jge     .d
-    mov     al, [arena + rsi + rbx]
-    call    out_char
-    inc     rbx
-    jmp     .l
-.d:
-    pop     rsi
-    pop     rcx
-    pop     rbx
-    pop     rax
-    ret
-
-; emit_spaces: rdi = count (register-safe)
-emit_spaces:
-    push    rax
-    push    rcx
-    mov     rcx, rdi
-    test    rcx, rcx
-    jle     .d
-.l:
-    mov     al, ' '
-    call    out_char
-    dec     rcx
-    jnz     .l
-.d:
-    pop     rcx
-    pop     rax
-    ret
-
-; word_cmp: rdi = word index a, rsi = word index b -> rax -1/0/1
-;   byte-wise; equal keywords break the tie by input order. preserves all
-;   registers except rax.
-word_cmp:
-    push    rbx
-    push    rcx
-    push    rdx
-    push    rsi
-    push    rdi
-    push    r8
-    push    r9
-    push    r10
-    push    r11
-    mov     r8, [word_off + rdi*8]
-    mov     rcx, [word_len + rdi*8]
-    mov     r9, [word_off + rsi*8]
-    mov     rdx, [word_len + rsi*8]
-    mov     rbx, rcx
-    cmp     rdx, rbx
-    jae     .have_min
-    mov     rbx, rdx
-.have_min:
-    xor     r10, r10
-.cmp_loop:
-    cmp     r10, rbx
-    jge     .prefix_eq
-    movzx   eax, byte [arena + r8 + r10]
-    movzx   r11d, byte [arena + r9 + r10]
-    cmp     eax, r11d
-    jb      .less
-    ja      .greater
-    inc     r10
-    jmp     .cmp_loop
-.prefix_eq:
+; compare: the words of occurrences rdi and rsi
+compare:
+    mov     rcx, [rdi + OC_LEN]
+    mov     rdx, [rsi + OC_LEN]
+    mov     r8, rcx
+    mov     r9, rdx
     cmp     rcx, rdx
-    jb      .less
-    ja      .greater
-    cmp     rdi, rsi
-    jb      .less
-    ja      .greater
-    xor     rax, rax
-    jmp     .ret
-.less:
-    mov     rax, -1
-    jmp     .ret
-.greater:
-    mov     rax, 1
-.ret:
-    pop     r11
-    pop     r10
-    pop     r9
-    pop     r8
-    pop     rdi
-    pop     rsi
-    pop     rdx
-    pop     rcx
-    pop     rbx
+    jbe     .shorter
+    mov     rcx, rdx
+.shorter:
+    mov     rdi, [rdi + OC_WORD]
+    mov     rsi, [rsi + OC_WORD]
+.byte:
+    mov     al, [rdi]
+    cmp     al, [rsi]
+    jne     .out
+    inc     rdi
+    inc     rsi
+    dec     rcx
+    jnz     .byte
+    cmp     r8, r9
+.out:
     ret
 
-; sift_down: rdi = root, rsi = heap size (max-heap on entry[] via word_cmp)
-sift_down:
+; count_words: rax = how many there are, and the length of the longest
+count_words:
+    xor     eax, eax
+    mov     rsi, [slurp_ptr]
+    mov     rdi, rsi
+    add     rdi, [slurp_len]
+.gap:
+    cmp     rsi, rdi
+    jae     .out
+    movzx   ecx, byte [rsi]
+    inc     rsi
+    cmp     byte [letter + rcx], 0
+    je      .gap
+    inc     rax
+    lea     rdx, [rsi - 1]
+.word:                                  ;the NUL at the end is none
+    movzx   ecx, byte [rsi]
+    inc     rsi
+    cmp     byte [letter + rcx], 0
+    jne     .word
+    lea     rcx, [rsi - 1]
+    sub     rcx, rdx
+    cmp     rcx, [longest]
+    jbe     .gap
+    mov     [longest], rcx
+    jmp     .gap
+.out:
+    ret
+
+; find_words: fill in the occurrences at rax
+find_words:
     push    rbx
     push    r12
     push    r13
     push    r14
-    mov     rbx, rdi
-    mov     r12, rsi
-.loop:
-    lea     r13, [rbx*2 + 1]
-    cmp     r13, r12
-    jge     .done
-    lea     r14, [r13 + 1]
-    cmp     r14, r12
-    jge     .have_child
-    mov     edi, [entry + r13*4]
-    mov     esi, [entry + r14*4]
-    call    word_cmp
-    test    rax, rax
-    jns     .have_child
-    mov     r13, r14
-.have_child:
-    mov     edi, [entry + rbx*4]
-    mov     esi, [entry + r13*4]
-    call    word_cmp
-    test    rax, rax
-    jns     .done
-    mov     edi, [entry + rbx*4]
-    mov     esi, [entry + r13*4]
-    mov     [entry + rbx*4], esi
-    mov     [entry + r13*4], edi
-    mov     rbx, r13
-    jmp     .loop
-.done:
+    mov     rbx, rax
+    mov     r12, [slurp_ptr]            ;context
+    mov     r13, r12
+    add     r13, [slurp_len]
+.context:
+    cmp     r12, r13
+    jae     .out
+    mov     rdi, r12
+    call    context_end                 ;rdi = start of the next one
+    mov     r14, rdi
+    mov     rdx, rdi
+    back_white rdx, r12
+    mov     rsi, r12
+.gap:
+    cmp     rsi, rdx
+    jae     .next
+    movzx   ecx, byte [rsi]
+    inc     rsi
+    cmp     byte [letter + rcx], 0
+    je      .gap
+    dec     rsi
+    mov     [rbx + OC_WORD], rsi
+    mov     [rbx + OC_LEFT], r12
+    mov     [rbx + OC_RIGHT], rdx
+.word:
+    inc     rsi
+    cmp     rsi, rdx
+    jae     .ended
+    movzx   ecx, byte [rsi]
+    cmp     byte [letter + rcx], 0
+    jne     .word
+.ended:
+    mov     rcx, rsi
+    sub     rcx, [rbx + OC_WORD]
+    mov     [rbx + OC_LEN], rcx
+    add     rbx, OC_SIZE
+    jmp     .gap
+.next:
+    mov     r12, r14
+    cmp     byte [r12], 0               ;the end of a file
+    jne     .context
+    inc     r12
+    jmp     .context
+.out:
     pop     r14
     pop     r13
     pop     r12
     pop     rbx
     ret
 
-heapsort:
-    mov     r15, [nwords]
-    cmp     r15, 1
-    jle     .done
-    mov     rbx, r15
-    shr     rbx, 1
-    dec     rbx
-.build:
+; context_end: rdi = after the sentence that begins at rdi and the white space
+; after it. One ends with one of ".?!", any of "]\"')}", and the end of the
+; line, a tab or two spaces.
+context_end:
+    mov     al, [rdi]
+    inc     rdi
+    test    al, al
+    jz      .file
+    cmp     al, '.'
+    je      .stop
+    cmp     al, '?'
+    je      .stop
+    cmp     al, '!'
+    jne     context_end
+.stop:
+    mov     rsi, rdi
+.closing:
+    mov     al, [rsi]
+    inc     rsi
+    cmp     al, ']'
+    je      .closing
+    cmp     al, '"'
+    je      .closing
+    cmp     al, "'"
+    je      .closing
+    cmp     al, ')'
+    je      .closing
+    cmp     al, '}'
+    je      .closing
+    dec     rsi
+    test    al, al
+    jz      .end
+    cmp     al, 10
+    je      .white
+    cmp     al, 9
+    je      .white
+    cmp     word [rsi], 0x2020
+    jne     context_end
+.white:
+    mov     al, [rsi]
+    inc     rsi
+    cmp     al, ' '
+    je      .white
+    cmp     al, 9
+    je      .white
+    cmp     al, 10
+    je      .white
+    dec     rsi
+.end:
+    mov     rdi, rsi
+    ret
+.file:
+    dec     rdi
+    ret
+
+; skip_some: rdi = after the word, or the one byte, at rdi; at most rsi
+skip_some:
+    movzx   eax, byte [rdi]
+    inc     rdi
+    cmp     byte [letter + rax], 0
+    je      .out
+.word:
+    cmp     rdi, rsi
+    jae     .out
+    movzx   eax, byte [rdi]
+    cmp     byte [letter + rax], 0
+    je      .out
+    inc     rdi
+    jmp     .word
+.out:
+    ret
+
+; arrange: work out the parts of the line for the occurrence rdi
+arrange:
+    push    rbx
+    push    r12
+    push    r13
+    xor     eax, eax
+    mov     [tail_s], rax
+    mov     [tail_e], rax
+    mov     [tail_t], al
+    mov     [head_s], rax
+    mov     [head_e], rax
+    mov     [head_t], al
+    mov     rax, [rdi + OC_LEFT]
+    mov     [left], rax
+    mov     rax, [rdi + OC_RIGHT]
+    mov     [right], rax
+
+; as many words as fit in the second half
+    mov     rbx, [rdi + OC_WORD]
+    mov     [after_s], rbx
+    lea     r12, [rbx + AFTER_MAX]
+    add     rbx, [rdi + OC_LEN]
+    mov     rdi, rbx                    ;rbx = what fits so far
+    mov     rsi, [right]
+.after:
+    cmp     rdi, r12
+    ja      .afterwards
+    mov     rbx, rdi
+    cmp     rdi, rsi
+    jae     .afterwards
+    call    skip_some
+    jmp     .after
+.afterwards:
+    cmp     rbx, rsi
+    setb    [after_t]
+    back_white rbx, [after_s]
+    mov     [after_e], rbx
+
+; no need to look at more of what is before
+    mov     rbx, [left]
+    mov     rsi, [after_s]
+    mov     rax, rsi
+    sub     rax, rbx
+    mov     rcx, [longest]
+    add     rcx, HALF
+    cmp     rax, rcx
+    jle     .field
+    mov     rdi, rsi
+    sub     rdi, rcx
+    call    skip_some
+    mov     rbx, rdi
+.field:
+    mov     [field_start], rbx
+
+    mov     r12, rsi
+    back_white r12, rbx
+    mov     [before_e], r12
     mov     rdi, rbx
-    mov     rsi, r15
-    call    sift_down
+    mov     rsi, r12
+.before:
+    lea     rax, [rdi + BEFORE_MAX]
+    cmp     rax, r12
+    jae     .found
+    call    skip_some
+    jmp     .before
+.found:
+    mov     rcx, rdi
+    back_white rcx, [left]
+    cmp     rcx, [left]
+    seta    [before_t]
+    mov     rdx, [after_s]
+    skip_white rdi, rdx
+    mov     [before_s], rdi
+
+; what follows, before that
+    mov     r13, BEFORE_MAX - GAP
+    sub     r13, r12
+    add     r13, rdi
+    jle     .notail
+    mov     rdi, [after_e]
+    mov     rsi, [right]
+    skip_white rdi, rsi
+    mov     [tail_s], rdi
+    mov     rbx, rdi
+    add     r13, rdi
+.tail:
+    cmp     rdi, r13
+    jae     .tailed
+    mov     rbx, rdi
+    cmp     rdi, rsi
+    jae     .tailed
+    call    skip_some
+    jmp     .tail
+.tailed:
+    cmp     rbx, [tail_s]
+    jbe     .tailend
+    mov     byte [after_t], 0
+    cmp     rbx, rsi
+    setb    [tail_t]
+.tailend:
+    back_white rbx, [tail_s]
+    mov     [tail_e], rbx
+.notail:
+
+; what comes before, after the rest
+    mov     r13, AFTER_MAX - GAP
+    sub     r13, [after_e]
+    add     r13, [after_s]
+    jle     .out
+    mov     rsi, [before_s]
+    back_white rsi, [left]
+    mov     [head_e], rsi
+    mov     rdi, [field_start]
+.head:
+    lea     rax, [rdi + r13]
+    cmp     rax, rsi
+    jae     .headed
+    call    skip_some
+    jmp     .head
+.headed:
+    cmp     rsi, rdi
+    jbe     .headstart
+    mov     byte [before_t], 0
+    cmp     rdi, [left]
+    seta    [head_t]
+.headstart:
+    skip_white rdi, rsi
+    mov     [head_s], rdi
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; print: the line that arrange has made
+print:
+    push    rbx
+    mov     ebx, GAP                    ;after the references that there are not
+    call    put_spaces
+    mov     rbx, HALF - GAP
+    sub     rbx, [before_e]
+    add     rbx, [before_s]
+    movzx   eax, byte [before_t]
+    sub     rbx, rax
+    mov     rsi, [tail_s]
+    mov     rdx, [tail_e]
+    cmp     rsi, rdx
+    jae     .indent
+    sub     rbx, rdx
+    add     rbx, rsi
+    call    put_field
+    movzx   eax, byte [tail_t]
+    sub     rbx, rax
+    call    put_mark
+.indent:
+    call    put_spaces
+    mov     al, [before_t]
+    call    put_mark
+    mov     rsi, [before_s]
+    mov     rdx, [before_e]
+    call    put_field
+    mov     ebx, GAP
+    call    put_spaces
+    mov     rsi, [after_s]
+    mov     rdx, [after_e]
+    call    put_field
+    mov     al, [after_t]
+    call    put_mark
+    mov     rsi, [head_s]
+    mov     rdx, [head_e]
+    cmp     rsi, rdx
+    jae     .end
+    mov     rbx, HALF
+    sub     rbx, [after_e]
+    add     rbx, [after_s]
+    movzx   eax, byte [after_t]
+    sub     rbx, rax
+    sub     rbx, rdx
+    add     rbx, rsi
+    movzx   eax, byte [head_t]
+    sub     rbx, rax
+    call    put_spaces
+    mov     al, [head_t]
+    call    put_mark
+    mov     rsi, [head_s]
+    mov     rdx, [head_e]
+    call    put_field
+.end:
+    mov     al, 10
+    call    out_byte
+    pop     rbx
+    ret
+
+put_spaces:
     test    rbx, rbx
-    jz      .build_done
+    jle     .out
+    mov     al, ' '
+    call    out_byte
     dec     rbx
-    jmp     .build
-.build_done:
-    mov     rbx, r15
-    dec     rbx
-.sort_loop:
-    mov     edi, [entry]
-    mov     esi, [entry + rbx*4]
-    mov     [entry], esi
-    mov     [entry + rbx*4], edi
-    xor     rdi, rdi
-    mov     rsi, rbx
-    call    sift_down
-    dec     rbx
-    jnz     .sort_loop
-.done:
+    jmp     put_spaces
+.out:
     ret
 
-out_char:
-    push    rdx
-    mov     rdx, [outlen]
-    cmp     rdx, OUTBUF_SIZE
-    jl      .store
-    call    out_flush
-    xor     rdx, rdx
-.store:
-    mov     [outbuf + rdx], al
-    inc     rdx
-    mov     [outlen], rdx
-    pop     rdx
+put_mark:
+    test    al, al
+    jz      .out
+    mov     al, '/'
+    jmp     out_byte
+.out:
     ret
 
-out_flush:
-    push    rax
-    push    rcx
-    push    rdx
+; put_field: from rsi to rdx, with a space for each white space
+put_field:
+    cmp     rsi, rdx
+    jae     .out
+    movzx   eax, byte [rsi]
+    inc     rsi
+    cmp     byte [space + rax], 0
+    je      .put
+    mov     al, ' '
+.put:
     push    rsi
-    push    rdi
-    push    r11
-    mov     rdx, [outlen]
-    test    rdx, rdx
-    jz      .empty
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rsi, outbuf
-    syscall
-    mov     qword [outlen], 0
-.empty:
-    pop     r11
-    pop     rdi
-    pop     rsi
+    push    rdx
+    call    out_byte
     pop     rdx
-    pop     rcx
-    pop     rax
+    pop     rsi
+    jmp     put_field
+.out:
     ret
