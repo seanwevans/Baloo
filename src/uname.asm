@@ -1,76 +1,93 @@
-; src/uname.asm
+; src/uname.asm -- uname(1): print system information.
+; Usage: uname [-amnoprsv]
+;
+; With no option the kernel name is printed, as with -s. The chosen fields are
+; printed on one line, always in the same order: kernel name, node name,
+; release, version, machine, processor, operating system.
 
     %include "include/sysdefs.inc"
 
-section .bss
-    uts         resb 390
-    sys_only    resb 1
+    %define PROG "uname"
 
-section .data
-    newline     db WHITESPACE_NL
-    usage_msg   db "Usage: uname [-s]", WHITESPACE_NL
-    usage_len   equ $ - usage_msg
+    %include "include/util.inc"
+
+    %define UTS_FIELD 65
+
+section .bss
+    uts         resb UTS_FIELD * 6
+    wanted      resb 8                  ;one flag per entry of letters
+
+section .rodata
+    letters     db "snrvmpo"
+    optstring   db "asnrvmpo", 0
+    os_name     db "GNU/Linux", 0
+    align 8
+    fields      dq uts, uts + UTS_FIELD, uts + UTS_FIELD * 2, uts + UTS_FIELD * 3
+    dq uts + UTS_FIELD * 4, uts + UTS_FIELD * 4, os_name
 
 section .text
-global      _start
+global _start
 
 _start:
-    pop         rcx                     ;argc
-    mov         byte [sys_only], 0
-    cmp         rcx, 1
-    je          .print_default
-    cmp         rcx, 2
-    jne         .usage
-
-    pop         rax                     ;skip argv[0]
-    pop         rdi                     ;argv[1]
-    cmp         byte [rdi], '-'
-    jne         .usage
-    cmp         byte [rdi + 1], 's'
-    jne         .usage
-    cmp         byte [rdi + 2], 0
-    jne         .usage
-
-    mov         byte [sys_only], 1
-    jmp         .do_uname
-
-.print_default:
-; default behavior: print full uname fields
-    jmp         .do_uname
-
-.do_uname:
-    mov         rax, SYS_UNAME
-    mov         rdi, uts
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    cmp     al, '?'
+    je      .usage
+    cmp     al, 'a'
+    je      .all
+    xor     ecx, ecx
+.find:
+    cmp     al, [letters + rcx]
+    je      .set
+    inc     ecx
+    jmp     .find
+.set:
+    mov     byte [wanted + rcx], 1
+    jmp     .options
+.all:                                   ;everything but the redundant -p
+    mov     rax, 0x01000101010101
+    or      [wanted], rax
+    jmp     .options
+.parsed:
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    cmp     qword [wanted], 0
+    jne     .query
+    mov     byte [wanted], 1
+.query:
+    mov     eax, SYS_UNAME
+    mov     rdi, uts
     syscall
-
-.print_sysname:
-    lea         rsi, [uts + 0]          ;sysname
-    call        print_line
-
-    cmp         byte [sys_only], 1
-    je          .exit_ok
-
-    lea         rsi, [uts + 65]         ;nodename
-    call        print_line
-
-    lea         rsi, [uts + 130]        ;release
-    call        print_line
-
-    lea         rsi, [uts + 195]        ;version
-    call        print_line
-
-    lea         rsi, [uts + 260]        ;machine
-    call        print_line
-
-.exit_ok:
-    exit        0
-
+    test    rax, rax
+    js      .fail
+    xor     ebx, ebx
+    xor     r12d, r12d                  ;set after the first field
+.print:
+    cmp     byte [wanted + rbx], 0
+    je      .next
+    test    r12d, r12d
+    jz      .value
+    mov     al, ' '
+    call    out_byte
+.value:
+    mov     r12d, 1
+    mov     rsi, [fields + rbx*8]
+    call    out_str
+.next:
+    inc     ebx
+    cmp     ebx, 7
+    jb      .print
+    mov     al, 10
+    call    out_byte
+    finish  0
+.fail:
+    xor     edi, edi
+    call    warn_errno
+    finish  1
 .usage:
-    write       STDERR_FILENO, usage_msg, usage_len
-    exit        1
-
-print_line:
-    call        strlen
-    write       1, rsi, rbx
-    write       1, newline, 1
-    ret
+    usage   1, "uname [-amnoprsv]"
