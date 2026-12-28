@@ -65,3 +65,62 @@ EOF
   assert_failure 1
   assert_output --partial "No such file or directory"
 }
+
+# a short text, and what GNU ptx 9.4 makes of it
+text() {
+  cd "$TMP"
+  printf 'one two. Three\nfour (five) x_y\n' >f
+}
+
+@test "ptx — references" {
+  text
+  run "$BIN/ptx" -A -w 40 f
+  assert_success
+  assert_line 'f:2:    Three four (   five) x_y      /.'
+  assert_line 'f:1:  four (/          one two. Three'
+  run "$BIN/ptx" -r -R -w 30 f
+  assert_line '        two.   Three             one'
+  assert_line '           (   five) x_y         four'
+}
+
+@test "ptx — for roff and TeX" {
+  text
+  run "$BIN/ptx" -O -M ab -A f
+  assert_line '.ab "" "one two. Three four (" "five) x_y" "" "f:2"'
+  run "$BIN/ptx" --format=tex f
+  assert_line '\xx {}{one two. Three four (five) x\_}{y}{}{}'
+  run "$BIN/ptx" -G f out
+  assert_output ""
+  run cat out
+  assert_line '.xx "" "four" "(five) x_y" ""'
+}
+
+@test "ptx — words, contexts and marks" {
+  text
+  printf 'two\nTHREE\n' >words
+  run "$BIN/ptx" -f -o words f
+  assert_equal "${#lines[@]}" 2
+  run "$BIN/ptx" -f -i words f
+  assert_equal "${#lines[@]}" 5
+  run "$BIN/ptx" -W '[a-z_]+' -S '\n' -F '\x2a' -w 20 f
+  assert_line '      *. T   hree'
+  assert_line '     five)   x_y     *('
+  printf ' \n.' >breaks
+  run "$BIN/ptx" -b breaks -g 1 -w 30 f
+  assert_line '    /two. Three four (five)/'
+}
+
+@test "ptx — mistakes" {
+  text
+  run "$BIN/ptx" -S 'x*' f
+  assert_failure 1
+  run "$BIN/ptx" -W 'o[' f
+  assert_failure 1
+  run "$BIN/ptx" -w 0 f
+  assert_failure 1
+  run "$BIN/ptx" -i nofile f
+  assert_failure 1
+  # GNU ptx does not end here
+  run "$BIN/ptx" -W '[a-z]*' f
+  assert_success
+}
