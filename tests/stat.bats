@@ -1,6 +1,8 @@
 #!/usr/bin/env bats
 load common
 
+export TZ=UTC
+
 @test "stat — prints owners, times and widths" {
   echo hello >"$TMP/f"
   chmod 640 "$TMP/f"
@@ -37,4 +39,29 @@ load common
   assert_failure 1
   assert_line --partial "nofile: No such file or directory"
   assert_line "$TMP/f"
+}
+
+@test "stat — times are local" {
+  touch -d "2020-07-01 12:00:00 UTC" "$TMP/f"
+  TZ=EST5EDT,M3.2.0,M11.1.0 run "$BIN/stat" -c '%y' "$TMP/f"
+  assert_output "2020-07-01 08:00:00.000000000 -0400"
+}
+
+@test "stat — -f describes the file system" {
+  run "$BIN/stat" -f -c '%n %T %t' /proc
+  assert_output "/proc proc 9fa0"
+  run "$BIN/stat" -f /proc
+  assert_success
+  assert_line '  File: "/proc"'
+  assert_line --regexp '^Block size: [0-9]+ +Fundamental block size: [0-9]+$'
+}
+
+@test "stat — --printf, -t, %m and standard input" {
+  run "$BIN/stat" --printf 'a\tb\x41\101\\%%\n%m\n' /proc/version
+  assert_output $'a\tbAA\\%\n/proc'
+  printf 12345 >"$TMP/f"
+  run "$BIN/stat" -t "$TMP/f"
+  assert_output --regexp "^$TMP/f 5 [0-9 a-f]+$"
+  run bash -c "'$BIN/stat' -c %s - <'$TMP/f'"
+  assert_output 5
 }
