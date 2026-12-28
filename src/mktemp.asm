@@ -1,429 +1,427 @@
 ; src/mktemp.asm -- mktemp(1): create a temporary file or directory.
-; Usage: mktemp [-dqtu] [-p DIR] [--tmpdir[=DIR]] [TEMPLATE]
+; Usage: mktemp [-dqtu] [-p DIR] [--tmpdir[=DIR]] [--suffix=TEXT] [TEMPLATE]
 ;
-; The directory is chosen from -p, $TMPDIR (preferred with -t), then /tmp; when
-; a TEMPLATE is given without -p/-t it is used verbatim. Trailing X's become
-; random characters. -u only prints the name, -d makes a directory, -q silences
-; the failure message.
+;   -d  make a directory
+;   -p  make it in DIR (--tmpdir=DIR is the same); without DIR, or when that is
+;       empty, in $TMPDIR or /tmp
+;   -q  do not say why it failed
+;   -t  make it in $TMPDIR, or else in the DIR of -p or /tmp
+;   -u  only print a name that is not in use
+;
+; The last three or more X's in a row in TEMPLATE become random characters.
+; Without -p and -t it is used as it is; without TEMPLATE it is tmp.XXXXXXXXXX
+; in $TMPDIR or /tmp.
 
     %include "include/sysdefs.inc"
 
-    %define O_RDWR 2
-    %define O_EXCL 128
+    %define PROG "mktemp"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+
+    %define SYS_LSTAT 6
+    %define TRIES 1000
 
 section .bss
-    finalpath   resb 4096
-    randbuf     resb 8
-    flen        resq 1
-    envp_base   resq 1
-    template    resq 1
-    p_ptr       resq 1
-    tmpdir_arg  resq 1
-    p_flag      resb 1
-    t_flag      resb 1
-    tmpdir_flag resb 1
-    u_flag      resb 1
-    q_flag      resb 1
-    d_flag      resb 1
+    opt_d       resb 1
+    opt_p       resb 1
+    opt_q       resb 1
+    opt_t       resb 1
+    opt_u       resb 1
+    in_dir      resb 1                  ;1 when a directory goes in front
+    dir         resq 1
+    suffix      resq 1
+    path        resq 1
+    random_at   resq 1                  ;the X's in it
+    random_len  resq 1
+    random      resb 16
+    st_path     resb 144
 
-section .data
-    tmpdir_name db "TMPDIR", 0
-    def_tmpl    db "tmp.XXXXXXXXXX", 0
-    def_tmp     db "/tmp", 0
-    long_tmpdir db "--tmpdir", 0
-    long_dir    db "--directory", 0
-    err_msg     db "mktemp: failed to create", WHITESPACE_NL
-    err_len     equ $ - err_msg
+section .rodata
+    optstring   db "dp:qtu", 0
+    l_directory db "--directory", 0
+    l_dry       db "--dry-run", 0
+    l_quiet     db "--quiet", 0
+    l_tmpdir    db "--tmpdir", 0
+    l_suffix    db "--suffix", 0
+    empty       db 0
+    tmpdir      db "TMPDIR=", 0
+    default_dir db "/tmp", 0
+    default_name db "tmp.XXXXXXXXXX", 0
+    letters     db "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 section .text
 global _start
 
 _start:
-    mov     byte [p_flag], 0
-    mov     byte [t_flag], 0
-    mov     byte [tmpdir_flag], 0
-    mov     byte [u_flag], 0
-    mov     byte [q_flag], 0
-    mov     byte [d_flag], 0
-    mov     qword [template], 0
-    mov     qword [p_ptr], 0
-    mov     qword [tmpdir_arg], 0
-
-    mov     rax, [rsp]                  ;argc
-    lea     rcx, [rsp + 16]
-    lea     rcx, [rcx + rax*8]          ;envp base = rsp+16+argc*8
-    mov     [envp_base], rcx
-
-    mov     r12, [rsp]
-    lea     r13, [rsp + 16]
-    dec     r12
-parse:
-    cmp     r12, 0
-    je      after_parse
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .tmpl
-    cmp     byte [rdi + 1], 0
-    je      .tmpl
-    cmp     byte [rdi + 1], '-'
-    je      .long
-    lea     rsi, [rdi + 1]
-.oc:
-    movzx   eax, byte [rsi]
+    args_init
+    mov     qword [suffix], empty
+    call    long_options
+.options:
+    mov     rdi, optstring
+    call    getopt_any
     test    al, al
-    jz      .nextarg
-    cmp     al, 'u'
-    je      .su
-    cmp     al, 'q'
-    je      .sq
+    jz      .parsed
     cmp     al, 'd'
-    je      .sd
-    cmp     al, 't'
-    je      .st
+    je      .d
     cmp     al, 'p'
-    je      .sp
-    inc     rsi
-    jmp     .oc
-.su:
-    mov     byte [u_flag], 1
-    inc     rsi
-    jmp     .oc
-.sq:
-    mov     byte [q_flag], 1
-    inc     rsi
-    jmp     .oc
-.sd:
-    mov     byte [d_flag], 1
-    inc     rsi
-    jmp     .oc
-.st:
-    mov     byte [t_flag], 1
-    inc     rsi
-    jmp     .oc
-.sp:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .p_here
-    add     r13, 8
-    dec     r12
-    mov     rsi, [r13]
-.p_here:
-    mov     [p_ptr], rsi
-    mov     byte [p_flag], 1
-    jmp     .nextarg
-.long:
-    mov     rsi, rdi
-    mov     rdi, long_dir
-    call    streq_c
-    test    rax, rax
-    jnz     .l_dir
-;--tmpdir[=DIR]
-    mov     rdi, long_tmpdir
-    mov     rcx, rsi                    ;save arg pointer
-    call    prefix_eq                   ;rax = ptr after "--tmpdir" or 0
-    test    rax, rax
-    jz      .nextarg
-    mov     byte [tmpdir_flag], 1
-    cmp     byte [rax], '='
-    jne     .nextarg
-    inc     rax
-    mov     [tmpdir_arg], rax
-    jmp     .nextarg
-.l_dir:
-    mov     byte [d_flag], 1
-    jmp     .nextarg
-.tmpl:
-    mov     [template], rdi
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
+    je      .p
+    cmp     al, 'q'
+    je      .q
+    cmp     al, 't'
+    je      .t
+    cmp     al, 'u'
+    jne     usage_error
+    mov     byte [opt_u], 1
+    jmp     .options
+.d:
+    mov     byte [opt_d], 1
+    jmp     .options
+.p:
+    mov     rax, [opt_arg]
+    mov     [dir], rax
+    mov     byte [opt_p], 1
+    jmp     .options
+.q:
+    mov     byte [opt_q], 1
+    jmp     .options
+.t:
+    mov     byte [opt_t], 1
+    jmp     .options
 
-after_parse:
-;--tmpdir promotes to -p when -p absent
-    cmp     byte [p_flag], 1
-    je      .have_p
-    cmp     byte [tmpdir_flag], 1
-    jne     .have_p
-    mov     rax, [tmpdir_arg]
+.parsed:
+    call    next_arg
+    mov     r12, rax
     test    rax, rax
-    jnz     .promote
-    lea     rax, [empty]
-.promote:
-    mov     [p_ptr], rax
-    mov     byte [p_flag], 1
-.have_p:
-;te = getenv(TMPDIR)
-    mov     rdi, tmpdir_name
-    call    getenv
-    mov     r15, rax                    ;te (or 0)
-
-;dir = p
-    mov     rbx, [p_ptr]                ;dir candidate
-;if !dir || !*dir || (t && te && *te): dir = te
-    test    rbx, rbx
-    jz      .use_te
-    cmp     byte [rbx], 0
-    je      .use_te
-    cmp     byte [t_flag], 1
-    jne     .dir_ready
-    test    r15, r15
-    jz      .dir_ready
-    cmp     byte [r15], 0
-    je      .dir_ready
-.use_te:
-    mov     rbx, r15
-.dir_ready:
-;if !dir || !*dir: dir = "/tmp"
-    test    rbx, rbx
-    jz      .use_tmp
-    cmp     byte [rbx], 0
-    jne     .have_dir
-.use_tmp:
-    mov     rbx, def_tmp
-.have_dir:
-;template
-    mov     r14, [template]
-    test    r14, r14
-    jnz     .have_tmpl
-    mov     r14, def_tmpl
-    jmp     .build
-.have_tmpl:
-;if template[0]=='/' && p && *p: error
-    cmp     byte [r14], '/'
-    jne     .tmpl_dir
-    mov     rax, [p_ptr]
+    jnz     .template
+    mov     r12, default_name
+    mov     byte [in_dir], 1
+.template:
+    call    next_arg
     test    rax, rax
-    jz      .tmpl_dir
+    jnz     .extra
+    mov     al, [opt_p]
+    or      al, [opt_t]
+    or      [in_dir], al
+    cmp     byte [in_dir], 0
+    mov     r13, empty
+    je      .build
+    cmp     byte [opt_p], 0
+    je      .choose
+    cmp     byte [r12], '/'
+    je      .absolute
+.choose:
+    mov     rdi, tmpdir
+    mov     rsi, [opt_envp]
+    call    __find_env
+    mov     r13, [dir]
+    test    r13, r13
+    jz      .environment
+    cmp     byte [r13], 0
+    je      .environment
+    cmp     byte [opt_t], 0
+    je      .build
+    test    rax, rax                    ;-t would rather have $TMPDIR
+    jz      .build
     cmp     byte [rax], 0
-    je      .tmpl_dir
-    jmp     fail
-.tmpl_dir:
-;if !p && !t: dir = NULL (use template as-is)
-    cmp     byte [p_flag], 1
     je      .build
-    cmp     byte [t_flag], 1
-    je      .build
-    xor     rbx, rbx                    ;no dir prefix
-.build:
-;final = dir ? dir/template : template
-    test    rbx, rbx
-    jz      .tmpl_only
-    mov     rsi, rbx
-    mov     rdi, finalpath
-    call    strcpy_c
-    mov     byte [finalpath + rax], '/'
-    lea     rdi, [finalpath + rax + 1]
-    mov     rsi, r14
-    call    strcpy_c
-    jmp     .validate
-.tmpl_only:
-    mov     rsi, r14
-    mov     rdi, finalpath
-    call    strcpy_c
-.validate:
-    mov     rdi, finalpath
-    call    strlen_c
-    mov     [flen], rax
-    cmp     rax, 3
-    jl      fail
-    mov     rcx, rax
-    cmp     byte [finalpath + rcx - 1], 'X'
-    jne     fail
-    cmp     byte [finalpath + rcx - 2], 'X'
-    jne     fail
-    cmp     byte [finalpath + rcx - 3], 'X'
-    jne     fail
+.environment:
+    mov     r13, rax
+    test    r13, r13
+    jz      .default
+    cmp     byte [r13], 0
+    jne     .build
+.default:
+    mov     r13, default_dir
 
-    cmp     byte [u_flag], 1
-    jne     create
-    call    fill_template
-    jmp     print
-
-create:
-    mov     r14, 200                    ;retry count
-.retry:
-    call    fill_template
-    cmp     byte [d_flag], 1
-    je      .mkdir
-    mov     rax, SYS_OPEN
-    mov     rdi, finalpath
-    mov     rsi, O_RDWR | O_CREAT | O_EXCL
-    mov     rdx, 0o600
-    syscall
-    test    rax, rax
-    jns     .ok_close
-    dec     r14
-    jnz     .retry
-    jmp     fail_create
-.ok_close:
+.build:                                 ;r13/r12, or r12 when r13 is empty
+    mov     rdi, r12
+    call    length
+    mov     r14, rax
+    mov     rdi, r13
+    call    length
+    lea     rbx, [rax + r14 + 2]
+    mov     rdi, [suffix]
+    call    length
+    lea     rdi, [rbx + rax]
+    call    xalloc
+    mov     [path], rax
     mov     rdi, rax
-    mov     rax, SYS_CLOSE
+    mov     rsi, r13
+    call    append
+    cmp     rdi, [path]
+    je      .name
+    cmp     byte [rdi - 1], '/'
+    je      .name
+    mov     byte [rdi], '/'
+    inc     rdi
+.name:
+    mov     rbx, rdi
+    mov     rsi, r12
+    call    append
+    mov     rcx, rdi                    ;find the X's from the end
+.find:
+    cmp     rcx, rbx
+    je      .few
+    cmp     byte [rcx - 1], 'X'
+    je      .found
+    cmp     byte [rcx - 1], '/'
+    je      .few
+    dec     rcx
+    jmp     .find
+.found:
+    mov     rdx, rcx
+.count:
+    cmp     rdx, rbx
+    je      .counted
+    cmp     byte [rdx - 1], 'X'
+    jne     .counted
+    dec     rdx
+    jmp     .count
+.counted:
+    sub     rcx, rdx
+    cmp     rcx, 3
+    jb      .few
+    mov     [random_at], rdx
+    mov     [random_len], rcx
+    mov     rsi, [suffix]
+    call    append
+
+    mov     ebx, TRIES
+.try:
+    call    fill
+    mov     rdi, [path]
+    cmp     byte [opt_u], 0
+    jne     .look
+    cmp     byte [opt_d], 0
+    jne     .mkdir
+    mov     eax, SYS_OPEN
+    mov     esi, O_RDWR | O_CREAT | O_EXCL
+    mov     edx, 0o600
     syscall
-    jmp     print
+    jmp     .tried
 .mkdir:
-    mov     rax, SYS_MKDIR
-    mov     rdi, finalpath
-    mov     rsi, 0o700
+    mov     eax, SYS_MKDIR
+    mov     esi, 0o700
+    syscall
+    jmp     .tried
+.look:
+    mov     eax, SYS_LSTAT
+    mov     rsi, st_path
     syscall
     test    rax, rax
-    jns     print
-    dec     r14
-    jnz     .retry
-    jmp     fail_create
-
-print:
-    mov     rdi, finalpath
-    call    strlen_c
-    mov     byte [finalpath + rax], WHITESPACE_NL
-    inc     rax
-    mov     rdx, rax
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rsi, finalpath
-    syscall
-    xor     rdi, rdi
-    mov     rax, SYS_EXIT
-    syscall
-
-fail_create:
-    cmp     byte [q_flag], 1
-    je      .quiet
-    write   STDERR_FILENO, err_msg, err_len
+    mov     rax, -EEXIST
+    jns     .tried
+    xor     eax, eax
+.tried:
+    test    rax, rax
+    jns     .made
+    cmp     rax, -EEXIST
+    jne     .fail
+    dec     ebx
+    jnz     .try
+.fail:
+    cmp     byte [opt_q], 0
+    jne     .quiet
+    mov     rdi, [path]
+    call    warn_errno
 .quiet:
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
-    syscall
+    finish  1
 
-fail:
-    write   STDERR_FILENO, err_msg, err_len
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
+.made:                                  ;nobody will know its name if this fails
+    mov     rdi, [path]
+    call    length
+    mov     rsi, [path]
+    mov     byte [rsi + rax], 10
+    lea     rdx, [rax + 1]
+    mov     rbx, rax
+    mov     edi, STDOUT_FILENO
+    call    write_all
+    jnc     .done
+    push    rax
+    mov     rdi, [path]
+    mov     byte [rdi + rbx], 0
+    cmp     byte [opt_u], 0
+    jne     .removed
+    mov     eax, SYS_UNLINK
+    cmp     byte [opt_d], 0
+    je      .remove
+    mov     eax, SYS_RMDIR
+.remove:
     syscall
-
-; fill_template: replace trailing X's of [finalpath] with random characters.
-fill_template:
-    mov     rax, SYS_GETRANDOM
-    mov     rdi, randbuf
-    mov     rsi, 8
-    xor     rdx, rdx
-    syscall
-    mov     r8, [randbuf]
-    mov     rcx, [flen]
-.l:
-    dec     rcx
-    cmp     rcx, 0
-    jle     .done
-    cmp     byte [finalpath + rcx], 'X'
-    jne     .done
-    mov     rax, r8
-    and     rax, 63
-    add     al, '-'
-    cmp     al, '.'
-    jle     .m1
-    inc     al
-.m1:
-    cmp     al, '9'
-    jle     .m2
-    add     al, 7
-.m2:
-    cmp     al, 'Z'
-    jle     .m3
-    add     al, 6
-.m3:
-    mov     [finalpath + rcx], al
-    shr     r8, 6
-    jmp     .l
+.removed:
+    pop     rax
+    xor     edi, edi
+    call    warn_errno
+    finish  1
 .done:
-    ret
+    finish  0
+.few:
+    die     1, "the template needs three X's or more in its last component"
+.absolute:
+    die     1, "with -p the template cannot be absolute"
+.extra:
+    die     1, "too many templates"
 
-; getenv: rdi = name -> rax = value pointer, or 0.
-getenv:
-    mov     r8, [envp_base]
-.l:
-    mov     rsi, [r8]
-    test    rsi, rsi
-    jz      .none
-    xor     rcx, rcx
-.cmp:
-    mov     al, [rdi + rcx]
-    test    al, al
-    jz      .checkeq
-    cmp     al, [rsi + rcx]
-    jne     .next
-    inc     rcx
-    jmp     .cmp
-.checkeq:
-    cmp     byte [rsi + rcx], '='
-    jne     .next
-    lea     rax, [rsi + rcx + 1]
-    ret
+usage_error:
+    usage   1, "mktemp [-dqtu] [-p DIR] [--tmpdir[=DIR]] [--suffix=TEXT] [TEMPLATE]"
+
+; long_options: take them out of the arguments
+long_options:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12d, 1                     ;the next argument
+    mov     r13d, 1                     ;where to keep it
 .next:
-    add     r8, 8
-    jmp     .l
-.none:
-    xor     rax, rax
+    cmp     r12, [opt_argc]
+    jge     .end
+    mov     rax, [opt_argv]
+    mov     rbx, [rax + r12*8]
+    inc     r12
+    cmp     word [rbx], '--'
+    jne     .keep
+    cmp     byte [rbx + 2], 0
+    je      .rest
+    mov     rsi, l_directory
+    mov     rcx, opt_d
+    call    .match
+    je      .flag
+    mov     rsi, l_dry
+    mov     rcx, opt_u
+    call    .match
+    je      .flag
+    mov     rsi, l_quiet
+    mov     rcx, opt_q
+    call    .match
+    je      .flag
+    mov     rsi, l_tmpdir
+    call    .match
+    je      .tmpdir
+    mov     rsi, l_suffix
+    call    .match
+    jne     usage_error
+    test    dl, dl
+    jz      usage_error
+    mov     [suffix], rax
+.slash:
+    mov     dl, [rax]
+    inc     rax
+    cmp     dl, '/'
+    je      usage_error
+    test    dl, dl
+    jnz     .slash
+    jmp     .next
+.tmpdir:
+    mov     byte [opt_p], 1
+    test    dl, dl
+    jz      .next
+    mov     [dir], rax
+    jmp     .next
+.flag:
+    test    dl, dl
+    jnz     usage_error
+    mov     byte [rcx], 1
+    jmp     .next
+.keep:
+    mov     rax, [opt_argv]
+    mov     [rax + r13*8], rbx
+    inc     r13
+    jmp     .next
+.rest:                                  ;only operands from here on
+    mov     rax, [opt_argv]
+    mov     [rax + r13*8], rbx
+    inc     r13
+    cmp     r12, [opt_argc]
+    jge     .end
+    mov     rbx, [rax + r12*8]
+    inc     r12
+    jmp     .rest
+.end:
+    mov     [opt_argc], r13
+    pop     r13
+    pop     r12
+    pop     rbx
     ret
 
-; streq_c: rax = 1 if rsi and rdi are equal strings.
-streq_c:
-    xor     rcx, rcx
-.l:
-    mov     al, [rsi + rcx]
-    cmp     al, [rdi + rcx]
-    jne     .no
-    test    al, al
-    jz      .yes
-    inc     rcx
-    jmp     .l
-.yes:
-    mov     rax, 1
-    ret
-.no:
-    xor     rax, rax
-    ret
-
-; prefix_eq: rax = pointer in rcx(string) after prefix rdi, or 0 if no match.
-prefix_eq:
-    xor     r9, r9
-.l:
-    mov     al, [rdi + r9]
-    test    al, al
-    jz      .match
-    cmp     al, [rcx + r9]
-    jne     .no
-    inc     r9
-    jmp     .l
+; ZF set when rbx is the option rsi; then dl = '=' and rax = its value, or
+; dl = 0
 .match:
-    lea     rax, [rcx + r9]
-    ret
+    mov     rax, rbx
+.char:
+    mov     dl, [rsi]
+    test    dl, dl
+    jz      .matched
+    cmp     dl, [rax]
+    jne     .no
+    inc     rsi
+    inc     rax
+    jmp     .char
+.matched:
+    mov     dl, [rax]
+    test    dl, dl
+    jz      .no
+    inc     rax
+    cmp     dl, '='
 .no:
-    xor     rax, rax
     ret
 
-; strcpy_c: rsi -> rdi, NUL-terminated; rax = length.
-strcpy_c:
-    xor     rax, rax
-.l:
-    mov     cl, [rsi + rax]
-    mov     [rdi + rax], cl
-    test    cl, cl
-    jz      .done
-    inc     rax
-    jmp     .l
-.done:
-    ret
-
-; strlen_c: rdi -> rax length.
-strlen_c:
-    xor     rax, rax
-.l:
+; length: rdi = string -> rax
+length:
+    xor     eax, eax
+.char:
     cmp     byte [rdi + rax], 0
-    je      .done
+    je      .out
     inc     rax
-    jmp     .l
-.done:
+    jmp     .char
+.out:
     ret
 
-section .bss
-    empty       resb 1
+; append: copy the string rsi to rdi, which is left at its end
+append:
+    mov     al, [rsi]
+    mov     [rdi], al
+    test    al, al
+    jz      .out
+    inc     rsi
+    inc     rdi
+    jmp     append
+.out:
+    ret
+
+; fill: put random characters where the X's are
+fill:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, [random_at]
+    mov     r12, [random_len]
+.more:
+    mov     eax, SYS_GETRANDOM
+    mov     rdi, random
+    mov     esi, 16
+    xor     edx, edx
+    syscall
+    cmp     rax, 16
+    jne     .more
+    xor     r13d, r13d
+.byte:
+    movzx   eax, byte [random + r13]
+    and     eax, 63
+    cmp     eax, 62                     ;so that each is as likely
+    jae     .skip
+    mov     al, [letters + rax]
+    mov     [rbx], al
+    inc     rbx
+    dec     r12
+    jz      .out
+.skip:
+    inc     r13d
+    cmp     r13d, 16
+    jb      .byte
+    jmp     .more
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
