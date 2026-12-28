@@ -1,106 +1,77 @@
-; src/cat.asm -- cat(1): concatenate files (and "-"/no args = stdin) to stdout
+; src/cat.asm -- cat(1): concatenate files ("-" or no operand is standard
+; input) to standard output.
+; Usage: cat [-u] [FILE...]
 
     %include "include/sysdefs.inc"
 
-section .bss
-    buffer      resb 4096               ;Buffer for reading data
-    buffer_size equ 4096                ;Size of the buffer
+    %define PROG "cat"
 
-section .data
-    errpre      db "cat: "
-    errpre_len  equ $ - errpre
-    errsuf      db ": No such file or directory", WHITESPACE_NL
-    errsuf_len  equ $ - errsuf
+    %include "include/util.inc"
+
+    %define BUFFER_SIZE 131072
+
+section .bss
+    buffer      resb BUFFER_SIZE
+
+section .rodata
+    optstring   db "u", 0               ;output is never buffered, so -u is moot
+    dash        db "-", 0
 
 section .text
-global      _start
+global _start
 
 _start:
-    mov         r12, [rsp]              ;argc
-    lea         r13, [rsp + 16]         ;&argv[1]
-    xor         r14, r14                ;exit status
-    dec         r12                     ;operand count
-    jz          stdin_only              ;no operands -> stdin
-
-process:
-    cmp         r12, 0
-    je          done
-    mov         rdi, [r13]
-    cmp         byte [rdi], '-'         ;"-" means stdin
-    jne         open_it
-    cmp         byte [rdi + 1], 0
-    jne         open_it
-    mov         rdi, STDIN_FILENO
-    call        cat_fd
-    jmp         next
-
-open_it:
-    mov         rax, SYS_OPEN
-    mov         rsi, O_RDONLY
-    xor         rdx, rdx
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    cmp     al, 'u'
+    je      .options
+    cmp     al, '?'
+    je      .usage
+    xor     r14d, r14d                  ;exit status
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
+.file:
+    mov     r12, rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
+    mov     rbx, rax
+.copy:
+    xor     eax, eax
+    mov     rdi, rbx
+    mov     rsi, buffer
+    mov     edx, BUFFER_SIZE
     syscall
-    test        rax, rax
-    js          open_err
-    mov         r15, rax                ;file descriptor
-    mov         rdi, r15
-    call        cat_fd
-    mov         rdi, r15
-    mov         rax, SYS_CLOSE
-    syscall
-    jmp         next
+    cmp     rax, -EINTR
+    je      .copy
+    test    rax, rax
+    jz      .eof
+    js      .unreadable
+    mov     edi, STDOUT_FILENO
+    mov     rsi, buffer
+    mov     rdx, rax
+    call    write_all
+    jc      out_failed
+    jmp     .copy
+.unreadable:
+    mov     rdi, r12
+    call    warn_errno
+    mov     r14d, 1
+.eof:
+    mov     rdi, rbx
+    call    close_in
+    jmp     .next
+.failed:
+    mov     r14d, 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    finish  r14
 
-open_err:
-    write       STDERR_FILENO, errpre, errpre_len
-    mov         rsi, [r13]              ;file name
-    call        strlen                  ;rbx = length (from include/sysdefs.inc)
-    mov         rax, SYS_WRITE
-    mov         rdi, STDERR_FILENO
-    mov         rsi, [r13]
-    mov         rdx, rbx
-    syscall
-    write       STDERR_FILENO, errsuf, errsuf_len
-    mov         r14, 1
-
-next:
-    add         r13, 8
-    dec         r12
-    jmp         process
-
-stdin_only:
-    mov         rdi, STDIN_FILENO
-    call        cat_fd
-
-done:
-    mov         rdi, r14
-    mov         rax, SYS_EXIT
-    syscall
-
-; cat_fd: copy everything from fd (rdi) to stdout. Sets r14=1 on write error.
-cat_fd:
-    mov         rbx, rdi                ;fd (survives syscalls; rcx/r11 do not)
-.read_loop:
-    mov         rax, SYS_READ
-    mov         rdi, rbx
-    mov         rsi, buffer
-    mov         rdx, buffer_size
-    syscall
-    cmp         rax, 0
-    jle         .done                   ;EOF or read error
-    mov         r10, rax                ;bytes remaining to write
-    mov         r9, buffer              ;current position
-.write_loop:
-    mov         rax, SYS_WRITE
-    mov         rdi, STDOUT_FILENO
-    mov         rsi, r9
-    mov         rdx, r10
-    syscall
-    test        rax, rax
-    js          .write_err
-    add         r9, rax
-    sub         r10, rax
-    jnz         .write_loop
-    jmp         .read_loop
-.write_err:
-    mov         r14, 1
-.done:
-    ret
+.usage:
+    usage   1, "cat [-u] [FILE...]"
