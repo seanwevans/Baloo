@@ -7,8 +7,6 @@
 ;   out_field  print the text at rsi, which ends with a NUL or after rdx bytes,
 ;              padded with spaces to r8 columns. Control characters are
 ;              printed as "?".
-;   out_time   print the time rax, in seconds since 1970, as in
-;              "2020-01-02 03:04", in UTC
 ;
 ; Needs include/util.inc and include/slurp.inc.
 
@@ -107,94 +105,5 @@ out_field:
     pop     r12
     pop     rbx
     ret
-
-out_time:
-    push    rbx
-    push    r12
-    xor     edx, edx
-    mov     ecx, 86400
-    div     rcx
-    mov     r12, rdx                    ;second of the day
-    mov     ebx, 1970
-.year:                                  ;rax = days left
-    mov     ecx, 365
-    test    bl, 3
-    jnz     .common
-    call    .is_leap
-    jc      .common
-    inc     ecx
-.common:
-    cmp     rax, rcx
-    jb      .this
-    sub     rax, rcx
-    inc     ebx
-    jmp     .year
-.this:
-    mov     rdx, .days
-    sub     ecx, 365 - 28               ;28 or 29 for February
-    xor     r8d, r8d
-.month:
-    movzx   r9d, byte [rdx + r8]
-    cmp     r8d, 1
-    cmove   r9d, ecx
-    cmp     rax, r9
-    jb      .found
-    sub     rax, r9
-    inc     r8d
-    jmp     .month
-.found:
-    push    rax
-    push    r8
-    mov     eax, ebx
-    call    out_uint
-    mov     al, '-'
-    call    out_byte
-    pop     rax
-    inc     eax
-    call    .two
-    mov     al, '-'
-    call    out_byte
-    pop     rax
-    inc     eax
-    call    .two
-    mov     al, ' '
-    call    out_byte
-    mov     eax, r12d
-    xor     edx, edx
-    mov     ecx, 3600
-    div     ecx
-    mov     r12d, edx
-    call    .two
-    mov     al, ':'
-    call    out_byte
-    mov     eax, r12d
-    xor     edx, edx
-    mov     ecx, 60
-    div     ecx
-    pop     r12
-    pop     rbx
-.two:
-    mov     r8d, 2
-    mov     r9b, '0'
-    jmp     out_uint_pad
-.is_leap:                               ;CF set when a multiple of 4 is not one
-    push    rax
-    mov     eax, ebx
-    xor     edx, edx
-    mov     r8d, 100
-    div     r8d
-    test    edx, edx
-    jnz     .leap
-    test    al, 3
-    jz      .leap
-    stc
-    pop     rax
-    ret
-.leap:
-    clc
-    pop     rax
-    ret
-.days:
-    db 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 
     %endif

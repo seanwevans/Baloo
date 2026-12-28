@@ -2,7 +2,7 @@
 ; Usage: pinky [-f] [USER...]
 ;   -f  leave out the line of headings
 ;
-; With names, only those users are shown. Times are in UTC, whatever TZ says.
+; With names, only those users are shown. Times are local, as TZ says.
 
     %include "include/sysdefs.inc"
 
@@ -11,6 +11,8 @@
     %include "include/util.inc"
     %include "include/slurp.inc"
     %include "include/utmp.inc"
+    %include "include/timezone.inc"
+    %include "include/datefmt.inc"
 
 section .bss
     opt_f       resb 1
@@ -19,6 +21,7 @@ section .bss
 
 section .rodata
     optstring   db "f", 0
+    s_when      db "%Y-%m-%d %H:%M", 0
     passwd      db "/etc/passwd", 0
     headings    db "Login    Name                 TTY          When             "
     db "Where", 10, 0
@@ -39,6 +42,8 @@ _start:
     mov     byte [opt_f], 1
     jmp     .options
 .parsed:
+    mov     rdi, [opt_envp]
+    call    tz_init
     xor     edi, edi
     call    utmp_load
     jc      .failed
@@ -87,8 +92,12 @@ _start:
     call    out_field
     mov     al, ' '
     call    out_byte
-    mov     eax, [r14 + UT_TV_OFF]
-    call    out_time
+    mov     edi, [r14 + UT_TV_OFF]
+    call    local_time
+    mov     rsi, s_when
+    call    date_text
+    mov     rsi, date_out
+    call    out_str
     cmp     byte [r14 + UT_HOST_OFF], 0
     je      .end
     mov     al, ' '
