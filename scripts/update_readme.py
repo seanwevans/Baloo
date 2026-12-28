@@ -32,6 +32,26 @@ def catalog_entry_line(entry: dict[str, object], src_dir: Path) -> str:
     return f"| {emoji} | {name_rendered} | {description} | {status} | {source_rendered} |"
 
 
+def missing_section(data: list[dict[str, object]]) -> list[str]:
+    missing = [f"- `{entry['name']}`: {entry['missing']}" for entry in data if entry.get("missing")]
+    if not missing:
+        return [
+            "Done does not mean that every option of the GNU program is there: the comment at the",
+            "top of each source file says what is.",
+            "",
+        ]
+    return [
+        "### What is missing",
+        "",
+        "These programs are partial: something is missing that POSIX asks for or, for",
+        "programs that are not in POSIX, that GNU has. The others can still lack less common",
+        "options. The comment at the top of each source file says what is there.",
+        "",
+        *missing,
+        "",
+    ]
+
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     json_path = repo_root / "Baloo.json"
@@ -76,14 +96,7 @@ def main() -> None:
         "| :---: | --- | --- | :---: | --- |",
         *[catalog_entry_line(entry, src_dir) for entry in data],
         "",
-        "### What is missing",
-        "",
-        "These programs are partial: something is missing that POSIX asks for or, for",
-        "programs that are not in POSIX, that GNU has. The others can still lack less common",
-        "options. The comment at the top of each source file says what is there.",
-        "",
-        *[f"- `{entry['name']}`: {entry['missing']}" for entry in data if entry.get("missing")],
-        "",
+        *missing_section(data),
     ]
 
     lines[start:end] = catalog_lines
