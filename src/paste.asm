@@ -10,31 +10,31 @@
 
     %include "include/sysdefs.inc"
 
-    %define LINECAP (1024 * 1024)
+    %define PROG "paste"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/lines.inc"
 
 section .bss
-    linebuf     resb LINECAP
-    files       resq 256
-    fds         resq 256
+    reader      resb LR_SIZE            ;standard input, or the file with -s
+    readers     resq 1                  ;one pointer for each FILE, 0 at its end
+    names       resq 1                  ;the operands
     nfiles      resq 1
     s_flag      resb 1
+    status      resb 1
     dstr        resq 1                  ;delimiter list pointer
     dpos        resq 1                  ;current position in the list
     d_start     resq 1                  ;start of the current delimiter unit
     d_len       resq 1                  ;byte length of the current unit
     d_is_esc    resq 1                  ;unit is a single unescaped char
     esc_char    resb 1
-    linelen     resq 1
-    seq_fd      resq 1
-    gl_fd       resq 1
-    fi          resq 1
-    nlbuf       resb 1
 
-section .data
+section .rodata
+    optstring   db "d:s", 0
     def_tab     db 9, 0
     dash        db "-", 0
-    err_msg     db "paste: cannot open file", WHITESPACE_NL
-    err_len     equ $ - err_msg
+    one_dash    dq dash
 
 zw_ranges:
     dq 0x0300, 0x036F
@@ -71,264 +71,190 @@ section .text
 global _start
 
 _start:
-    mov     qword [nfiles], 0
-    mov     byte [s_flag], 0
+    args_init
     mov     qword [dstr], def_tab
-
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-
-parse:
-    cmp     r12, 0
-    je      after_parse
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .file
-    cmp     byte [rdi + 1], 0
-    je      .file                       ;lone "-" operand
-    lea     rsi, [rdi + 1]
-.optc:
-    movzx   eax, byte [rsi]
+.options:
+    mov     rdi, optstring
+    call    getopt_any
     test    al, al
-    jz      .nextarg
+    jz      .parsed
+    cmp     al, '?'
+    je      .usage
     cmp     al, 's'
-    je      .set_s
-    cmp     al, 'd'
-    je      .set_d
-    inc     rsi
-    jmp     .optc
-.set_s:
+    je      .serially
+    mov     rax, [opt_arg]
+    mov     [dstr], rax
+    jmp     .options
+.serially:
     mov     byte [s_flag], 1
-    inc     rsi
-    jmp     .optc
-.set_d:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .d_here
-    add     r13, 8
-    dec     r12
-    mov     rsi, [r13]
-.d_here:
-    mov     [dstr], rsi
-    jmp     .nextarg
-.file:
-    mov     rcx, [nfiles]
-    mov     [files + rcx*8], rdi
-    inc     qword [nfiles]
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
+    jmp     .options
 
-after_parse:
-    cmp     qword [nfiles], 0
-    jne     .open
-    mov     qword [files], dash         ;default operand is stdin
-    mov     qword [nfiles], 1
+.parsed:
+    mov     rax, [opt_idx]
+    mov     rcx, [opt_argc]
+    mov     rdx, [opt_argv]
+    lea     rdx, [rdx + rax*8]
+    sub     rcx, rax
+    ja      .named
+    mov     rdx, one_dash
+    mov     ecx, 1
+.named:
+    mov     [names], rdx
+    mov     [nfiles], rcx
+    cmp     byte [s_flag], 0
+    jne     .serial
+
+    lea     rdi, [rcx*8]
+    call    xalloc
+    mov     [readers], rax
+    mov     rdi, [nfiles]
+    imul    rdi, rdi, LR_SIZE
+    call    xalloc
+    mov     r13, rax
+    xor     ebx, ebx
 .open:
-    mov     qword [fi], 0
-.oloop:
-    mov     rax, [fi]
-    cmp     rax, [nfiles]
-    jge     .run
-    mov     rcx, [fi]
-    mov     rdi, [files + rcx*8]
-    cmp     byte [rdi], '-'
-    jne     .openfile
-    cmp     byte [rdi + 1], 0
-    jne     .openfile
-    xor     rax, rax                    ;stdin
-    jmp     .storefd
-.openfile:
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
+    mov     rax, [names]
+    mov     rdi, [rax + rbx*8]
+    call    open_in
+    jc      .openfail
+    mov     rcx, [readers]
+    mov     rdx, reader                 ;each "-" takes turns with the others
     test    rax, rax
-    js      .openfail
-.storefd:
-    mov     rcx, [fi]
-    mov     [fds + rcx*8], rax
-    inc     qword [fi]
-    jmp     .oloop
-.openfail:
-    write   STDERR_FILENO, err_msg, err_len
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
-    syscall
-
-.run:
-    cmp     byte [s_flag], 1
-    jne     .parallel
-    mov     qword [fi], 0
-.sloop:
-    mov     rax, [fi]
-    cmp     rax, [nfiles]
-    jge     .exit
-    mov     rcx, [fi]
-    mov     rax, [fds + rcx*8]
-    mov     [seq_fd], rax
-    call    paste_seq
-    mov     byte [nlbuf], WHITESPACE_NL
-    mov     rsi, nlbuf
-    mov     rdx, 1
-    call    put_bytes
-    inc     qword [fi]
-    jmp     .sloop
-.parallel:
+    jz      .opened
+    mov     rdx, r13
+    mov     [rdx + LR_FD], rax
+    add     r13, LR_SIZE
+.opened:
+    mov     [rcx + rbx*8], rdx
+    inc     rbx
+    cmp     rbx, [nfiles]
+    jb      .open
     call    paste_parallel
-.exit:
-    xor     rdi, rdi
-    mov     rax, SYS_EXIT
-    syscall
+    jmp     .done
+.openfail:
+    finish  1
+
+.serial:
+    xor     ebx, ebx
+.file:
+    mov     rax, [names]
+    mov     rdi, [rax + rbx*8]
+    call    open_in
+    jc      .skip
+    mov     r12, reader                 ;start over, but keep its buffer
+    mov     [r12 + LR_FD], rax
+    xor     eax, eax
+    mov     [r12 + LR_POS], rax
+    mov     [r12 + LR_END], rax
+    mov     [r12 + LR_EOF], rax
+    mov     [r12 + LR_ERR], rax
+    call    paste_seq
+    mov     rdi, [r12 + LR_FD]
+    call    close_in
+    jmp     .next
+.skip:
+    mov     byte [status], 1
+.next:
+    inc     rbx
+    cmp     rbx, [nfiles]
+    jb      .file
+.done:
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.usage:
+    usage   1, "paste [-s] [-d LIST] [FILE...]"
+
+; line: the next one of reader number rbx, r12 -> rsi, rdx; CF set at the end
+line:
+    mov     rdi, r12
+    call    lr_next
+    jnc     .out
+    mov     rax, [r12 + LR_ERR]
+    test    rax, rax
+    jz      .end
+    mov     qword [r12 + LR_ERR], 0
+    mov     byte [status], 1
+    mov     rdi, [names]
+    mov     rdi, [rdi + rbx*8]
+    call    warn_errno
+.end:
+    stc
+.out:
+    ret
 
 ; paste_parallel: one line per file per row until all are exhausted.
 paste_parallel:
 .row:
     mov     rax, [dstr]
     mov     [dpos], rax                 ;reset the delimiter cycle
-    xor     r12, r12                    ;slot index
-    xor     r13, r13                    ;any output this row
+    xor     ebx, ebx                    ;file
+    xor     r13d, r13d                  ;any output this row
+    xor     r14d, r14d                  ;delimiters due
 .slot:
-    cmp     r12, [nfiles]
-    jge     .endrow
-    mov     rcx, r12
-    mov     rax, [fds + rcx*8]
-    cmp     rax, -1
-    je      .eofslot
-    mov     rdi, rax
-    call    getline
-    test    rax, rax
-    jg      .havedata
-    mov     rcx, r12
-    mov     rdi, [fds + rcx*8]
-    cmp     rdi, STDIN_FILENO
-    je      .marker
-    mov     rax, SYS_CLOSE
-    syscall
-.marker:
-    mov     rcx, r12
-    mov     qword [fds + rcx*8], -1
-    test    r13, r13
-    jz      .next
-    mov     qword [linelen], 0
-    jmp     .emit
-.eofslot:
-    test    r13, r13
-    jz      .next
-    mov     qword [linelen], 0
-    jmp     .emit
-.havedata:
-    mov     [linelen], rax
-.emit:
-    test    r13, r13
-    jz      .dc_i
-    mov     r14, 1
-    jmp     .dc_done
-.dc_i:
-    mov     r14, r12
-.dc_done:
-    mov     r13, 1
-.dloop:
+    mov     rax, [readers]
+    mov     r12, [rax + rbx*8]
+    test    r12, r12
+    jz      .empty
+    call    line
+    jnc     .field
+    mov     rdi, [r12 + LR_FD]
+    call    close_in
+    mov     rax, [readers]
+    mov     qword [rax + rbx*8], 0
+.empty:
+    test    r13d, r13d
+    jz      .next                       ;only if others still have a line
+    xor     edx, edx
+.field:
+    mov     r13d, 1
+    mov     rbp, rdx
+    mov     r12, rsi
+.delimiter:
     test    r14, r14
-    jz      .field
+    jz      .text
     call    emit_one_delim
     dec     r14
-    jmp     .dloop
-.field:
-    mov     rdx, [linelen]
-    test    rdx, rdx
-    jz      .next
-    mov     rax, rdx
-    dec     rax
-    cmp     byte [linebuf + rax], WHITESPACE_NL
-    jne     .nostrip
-    dec     rdx
-.nostrip:
-    mov     rsi, linebuf
-    call    put_bytes
+    jmp     .delimiter
+.text:
+    mov     rsi, r12
+    mov     rdx, rbp
+    call    out_buf
 .next:
-    inc     r12
-    jmp     .slot
-.endrow:
-    test    r13, r13
+    inc     r14
+    inc     rbx
+    cmp     rbx, [nfiles]
+    jb      .slot
+    test    r13d, r13d
     jz      .done
-    mov     byte [nlbuf], WHITESPACE_NL
-    mov     rsi, nlbuf
-    mov     rdx, 1
-    call    put_bytes
+    mov     al, 10
+    call    out_byte
     jmp     .row
 .done:
     ret
 
-; paste_seq: fold all lines of [seq_fd] onto one line (no trailing newline).
+; paste_seq: put all lines of the reader r12 on one line.
 paste_seq:
+    push    r13
+    push    r14
     mov     rax, [dstr]
     mov     [dpos], rax
-    xor     r13, r13                    ;any
-    xor     r12, r12                    ;field index
-.loop:
-    mov     rdi, [seq_fd]
-    call    getline
-    test    rax, rax
-    jg      .havedata
-    mov     rdi, [seq_fd]
-    cmp     rdi, STDIN_FILENO
-    je      .ret
-    mov     rax, SYS_CLOSE
-    syscall
-.ret:
-    ret
-.havedata:
-    mov     [linelen], rax
-    test    r13, r13
-    jz      .dc_i
-    mov     r14, 1
-    jmp     .dc_done
-.dc_i:
-    mov     r14, r12
-.dc_done:
-    mov     r13, 1
-.dloop:
-    test    r14, r14
-    jz      .field
+    call    line
+    jc      .done
+.line:
+    call    out_buf
+    call    line
+    jc      .done
+    mov     r13, rsi
+    mov     r14, rdx
     call    emit_one_delim
-    dec     r14
-    jmp     .dloop
-.field:
-    mov     rdx, [linelen]
-    mov     rax, rdx
-    dec     rax
-    cmp     byte [linebuf + rax], WHITESPACE_NL
-    jne     .nostrip
-    dec     rdx
-.nostrip:
-    mov     rsi, linebuf
-    call    put_bytes
-    inc     r12
-    jmp     .loop
-
-; getline: rdi = fd -> rax = line length in linebuf (with any trailing newline),
-; 0 at EOF. Reads a byte at a time so a shared stdin stops exactly at newline.
-getline:
-    mov     [gl_fd], rdi
-    xor     r10, r10                    ;count (survives syscalls)
-.l:
-    mov     rax, SYS_READ
-    mov     rdi, [gl_fd]
-    lea     rsi, [linebuf + r10]
-    mov     rdx, 1
-    syscall
-    test    rax, rax
-    jle     .done
-    inc     r10
-    cmp     byte [linebuf + r10 - 1], WHITESPACE_NL
-    je      .done
-    cmp     r10, LINECAP - 1
-    jl      .l
+    mov     rsi, r13
+    mov     rdx, r14
+    jmp     .line
 .done:
-    mov     rax, r10
+    mov     al, 10
+    call    out_byte
+    pop     r14
+    pop     r13
     ret
 
 ; emit_one_delim: output the next delimiter unit and advance [dpos]. Cycles the
@@ -397,12 +323,11 @@ emit_one_delim:
     jne     .emit_normal
     mov     rsi, esc_char
     mov     rdx, 1
-    call    put_bytes
-    ret
+    jmp     out_buf
 .emit_normal:
     mov     rsi, [d_start]
     mov     rdx, [d_len]
-    call    put_bytes
+    call    out_buf
 .ret:
     ret
 
@@ -569,14 +494,4 @@ unescape:
     ret
 .v:
     mov     al, 11
-    ret
-
-; put_bytes: rsi = ptr, rdx = length -> stdout (nothing when length <= 0).
-put_bytes:
-    test    rdx, rdx
-    jle     .done
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    syscall
-.done:
     ret
