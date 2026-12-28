@@ -1,1104 +1,1163 @@
-; src/printf.asm -- printf(1): interpret a format string (escapes and
-; %-conversions, with field width, precision and the -/+/space/0 flags)
-; over the operands, reusing the format while operands remain.
+; src/printf.asm -- printf(1): print arguments as a format says.
+; Usage: printf FORMAT [ARGUMENT...]
+;   FORMAT is printed again until all arguments are used. In it:
+;   \\ \" \a \b \e \f \n \r \t \v \NNN (octal) \xHH, and \c, which ends the
+;       output
+;   %[-+ #0][WIDTH][.PRECISION]X, where WIDTH and PRECISION can be * to take
+;       an argument, and X is one of
+;       d i u o x X   integers; also 0x10, 010 and 'A for the code of A
+;       f F e E g G   floating point numbers
+;       s c b         strings, single characters, and strings with escapes
+;   %%  a percent sign
+;
+; Floating point numbers are rounded in decimal, so that their digits are
+; those which were typed. An exact half is rounded to the even digit.
 
     %include "include/sysdefs.inc"
 
-    %define OUTBUF_SIZE 8192
-    %define CONVBUF_SIZE 512
+    %define PROG "printf"
+
+    %include "include/util.inc"
+
+    %define DIGITS 8192
+    %define MAXEXP 4932                 ;of a long double
+    %define PREC_NONE -1
 
 section .bss
-    outbuf  resb OUTBUF_SIZE
-    outlen  resq 1
-    convbuf resb CONVBUF_SIZE           ;one rendered conversion
-    convlen resq 1
-    numbuf  resb 32
-    pf_width resq 1
-    pf_left resb 1
-    pf_zero resb 1
-    pf_prec resq 1
-    pf_has_prec resb 1
-    pf_plus resb 1
-    pf_space resb 1
+    counting    resb 1                  ;put only counts
+    in_b        resb 1                  ;escape is for %b
+    stop        resb 1
+    status      resb 1
+    f_left      resb 1
+    f_plus      resb 1
+    f_space     resb 1
+    f_alt       resb 1
+    f_zero      resb 1
+    negative    resb 1
+    conversion  resb 1
+    count       resq 1
+    width       resq 1
+    prec        resq 1
+    text        resq 1                  ;for put_text and put_escapes
+    text_len    resq 1
+    prefix      resb 4
+    numbuf      resb 32
+    num_start   resq 1
+; a decimal number 0.DDD * 10^point, with ndigits digits
+    digits      resb DIGITS + 1
+    ndigits     resq 1
+    point       resq 1
+    sticky      resb 1                  ;more digits followed
 
-section .data
-    digits_lower db "0123456789abcdef"
-    digits_upper db "0123456789ABCDEF"
-    empty_str    db 0
+section .rodata
+    escapes     db "abefnrtv", 92, 34, 0
+    codes       db 7, 8, 27, 12, 10, 13, 9, 11, 92, 34
+    lower       db "0123456789abcdef"
+    upper       db "0123456789ABCDEF"
+    s_inf       db "infinity", 0
+    s_nan       db "nan", 0
+    s_empty     db 0
 
 section .text
 global _start
 
+; rbx = position in the format, r12 = next argument, r13 = first argument of
+; this pass
 _start:
-    mov     qword [outlen], 0
-    pop     rax                         ;argc
-    pop     rdi                         ;argv[0] (discarded)
-    cmp     rax, 2
-    jl      .noargs
-    mov     r13, rsp                    ;points at argv[1]
-    mov     r12, [r13]                  ;format string
-    add     r13, 8                      ;operands base (argv+2)
-    sub     rax, 2
-    mov     r14, rax                    ;operand count
-    xor     r15, r15                    ;operand index
-
-.format_pass:
-    mov     rbp, r15                    ;operand index at start of this pass
-    mov     rcx, r12                    ;format cursor
-.fmt_loop:
-    mov     al, [rcx]
+    args_init
+    mov     r12, [opt_argv]
+    add     r12, 8
+    cmp     qword [opt_argc], 2
+    jb      .usage
+    mov     rax, [r12]
+    cmp     word [rax], "--"
+    jne     .format
+    cmp     byte [rax + 2], 0
+    jne     .format
+    add     r12, 8
+    cmp     qword [r12], 0
+    je      .usage
+.format:
+    mov     r14, [r12]
+    add     r12, 8
+.pass:
+    mov     r13, r12
+    mov     rbx, r14
+.char:
+    mov     al, [rbx]
+    inc     rbx
     test    al, al
-    jz      .pass_end
-    cmp     al, 92                      ;backslash
-    je      .escape
-    cmp     al, 37                      ;percent
-    je      .conv
-    call    emit_al
-    inc     rcx
-    jmp     .fmt_loop
-
-.pass_end:
-    cmp     r15, rbp
-    je      .done                       ;consumed no operand this pass
-    cmp     r15, r14
-    jl      .format_pass                ;operands remain, reuse the format
-.done:
-    call    flush
-    exit    0
-.noargs:
-    exit    0
-
-; ---------------- backslash escapes ----------------
-.escape:
-    inc     rcx
-    mov     al, [rcx]
-    test    al, al
-    jz      .esc_trailing
-    cmp     al, 'n'
-    je      .esc_n
-    cmp     al, 't'
-    je      .esc_t
-    cmp     al, 'r'
-    je      .esc_r
+    jz      .end
     cmp     al, 92
-    je      .esc_bs
-    cmp     al, 'a'
-    je      .esc_a
-    cmp     al, 'b'
-    je      .esc_b
-    cmp     al, 'f'
-    je      .esc_f
-    cmp     al, 'v'
-    je      .esc_v
-    cmp     al, 'e'
-    je      .esc_e
-    cmp     al, 'x'
-    je      .esc_hex
-    cmp     al, 'c'
-    je      .esc_c
-    cmp     al, 48                      ;'0'
-    jb      .esc_unknown
-    cmp     al, 55                      ;'7'
-    jbe     .esc_oct
-.esc_unknown:
-    mov     al, 92
-    call    emit_al
-    mov     al, [rcx]
-    call    emit_al
-    inc     rcx
-    jmp     .fmt_loop
-.esc_trailing:
-    mov     al, 92
-    call    emit_al
-    jmp     .fmt_loop
-.esc_n:
-    mov     al, 10
-    jmp     .esc_one
-.esc_t:
-    mov     al, 9
-    jmp     .esc_one
-.esc_r:
-    mov     al, 13
-    jmp     .esc_one
-.esc_bs:
-    mov     al, 92
-    jmp     .esc_one
-.esc_a:
-    mov     al, 7
-    jmp     .esc_one
-.esc_b:
-    mov     al, 8
-    jmp     .esc_one
-.esc_f:
-    mov     al, 12
-    jmp     .esc_one
-.esc_v:
-    mov     al, 11
-    jmp     .esc_one
-.esc_e:
-    mov     al, 27                      ;escape (ESC)
-.esc_one:
-    call    emit_al
-    inc     rcx
-    jmp     .fmt_loop
-.esc_oct:
-    xor     rax, rax
-    xor     r10, r10
-.oct_loop:
-    cmp     r10, 3
-    jge     .oct_done
-    mov     dl, [rcx]
-    sub     dl, 48
-    cmp     dl, 7
-    ja      .oct_done
-    shl     rax, 3
-    add     al, dl
-    inc     rcx
-    inc     r10
-    jmp     .oct_loop
-.oct_done:
-    call    emit_al
-    jmp     .fmt_loop
-.esc_hex:
-    inc     rcx                         ;skip 'x'
-    xor     rax, rax
-    xor     r10, r10                    ;hex digit count
-.hex_loop:
-    cmp     r10, 2
-    jge     .hex_check
-    mov     dl, [rcx]
-    cmp     dl, '0'
-    jb      .hex_check
-    cmp     dl, '9'
-    jbe     .hex_digit
-    or      dl, 0x20                    ;fold letters to lower case
-    cmp     dl, 'a'
-    jb      .hex_check
-    cmp     dl, 'f'
-    ja      .hex_check
-    sub     dl, 'a' - 10
-    jmp     .hex_acc
-.hex_digit:
-    sub     dl, '0'
-.hex_acc:
-    shl     rax, 4
-    add     al, dl
-    inc     rcx
-    inc     r10
-    jmp     .hex_loop
-.hex_check:
-    test    r10, r10
-    jz      .hex_bad                    ;\x with no hex digits is an error
-    call    emit_al
-    jmp     .fmt_loop
-.hex_bad:
-    call    flush
-    exit    1
-.esc_c:
-    call    flush                       ;\c stops all further output
-    exit    0
+    je      .escape
+    cmp     al, '%'
+    je      .conversion
+.plain:
+    call    out_byte
+    jmp     .char
+.escape:
+    call    escape
+    cmp     byte [stop], 0
+    je      .char
+    jmp     done
+.conversion:
+    mov     al, [rbx]
+    cmp     al, '%'
+    jne     .convert
+    inc     rbx
+    jmp     .plain
+.convert:
+    call    convert
+    cmp     byte [stop], 0
+    je      .char
+    jmp     done
+.end:
+    cmp     r12, r13                    ;without a conversion, once is enough
+    je      done
+    cmp     qword [r12], 0
+    jne     .pass
+    jmp     done
+.usage:
+    usage   1, "printf FORMAT [ARGUMENT...]"
 
-; ---------------- %-conversions ----------------
-.conv:
-    mov     qword [convlen], 0
-    mov     qword [pf_width], 0
-    mov     byte [pf_left], 0
-    mov     byte [pf_zero], 0
-    mov     qword [pf_prec], 0
-    mov     byte [pf_has_prec], 0
-    mov     byte [pf_plus], 0
-    mov     byte [pf_space], 0
-    inc     rcx
-.flags:
-    mov     al, [rcx]
-    cmp     al, 45                      ;'-'
-    jne     .flag_zero
-    mov     byte [pf_left], 1
-    inc     rcx
-    jmp     .flags
-.flag_zero:
-    cmp     al, 48                      ;'0'
-    jne     .flag_other
-    mov     byte [pf_zero], 1
-    inc     rcx
-    jmp     .flags
-.flag_other:
-    cmp     al, 43                      ;'+'
-    je      .flag_plus
-    cmp     al, 32                      ;space
-    je      .flag_space
-    cmp     al, 35                      ;'#'
-    je      .flag_skip
-    jmp     .width
-.flag_plus:
-    mov     byte [pf_plus], 1
-    inc     rcx
-    jmp     .flags
-.flag_space:
-    mov     byte [pf_space], 1
-    inc     rcx
-    jmp     .flags
-.flag_skip:
-    inc     rcx
-    jmp     .flags
-.width:
-    mov     al, [rcx]
-    cmp     al, 48
-    jb      .precision
-    cmp     al, 57
-    ja      .precision
-    movzx   rdx, al
-    sub     dl, 48
-    mov     rax, [pf_width]
-    imul    rax, rax, 10
-    add     rax, rdx
-    mov     [pf_width], rax
-    inc     rcx
-    jmp     .width
-.precision:
-    mov     al, [rcx]
-    cmp     al, 46                      ;'.'
-    jne     .dispatch
-    mov     byte [pf_has_prec], 1
-    inc     rcx
-.skip_prec:
-    mov     al, [rcx]
-    cmp     al, 48
-    jb      .dispatch
-    cmp     al, 57
-    ja      .dispatch
-    movzx   rdx, al
-    sub     dl, 48
-    mov     rax, [pf_prec]
-    imul    rax, rax, 10
-    add     rax, rdx
-    mov     [pf_prec], rax
-    inc     rcx
-    jmp     .skip_prec
-.dispatch:
-    mov     al, [rcx]
-    cmp     al, 37                      ;'%'
-    je      .c_percent
-    cmp     al, 's'
-    je      .c_s
-    cmp     al, 'b'
-    je      .c_b
-    cmp     al, 'd'
-    je      .c_d
-    cmp     al, 'i'
-    je      .c_d
-    cmp     al, 'u'
-    je      .c_u
-    cmp     al, 'x'
-    je      .c_x
-    cmp     al, 'X'
-    je      .c_xx
-    cmp     al, 'o'
-    je      .c_o
-    cmp     al, 'c'
-    je      .c_c
-    cmp     al, 'f'
-    je      .c_f
-    cmp     al, 'F'
-    je      .c_f
-    cmp     al, 'g'
-    je      .c_g
-    cmp     al, 'G'
-    je      .c_g
-    cmp     al, 42                      ;'*' dynamic width is unsupported
-    je      .conv_error
-    test    al, al                      ;'%' at end of format is an error
-    jz      .conv_error
-    mov     al, 37                      ;unknown -> emit percent then char raw
-    call    emit_al
-    mov     al, [rcx]
-    call    emit_al
-    jmp     .conv_next
-.conv_error:
-    call    flush
-    exit    1
-.c_percent:
-    mov     al, 37
-    call    cb_al
-    jmp     .c_done
-.c_s:
-    mov     byte [pf_zero], 0           ;zero flag does not apply to strings
-    call    next_operand
-    call    cb_str
-    jmp     .c_done
-.c_b:
-    mov     byte [pf_zero], 0           ;zero flag does not apply to strings
-    call    next_operand
-    call    cb_str_b
-    jmp     .c_done
-.c_f:
-    mov     byte [pf_zero], 0
-    push    rcx                         ;preserve the format cursor
-    call    next_operand
-    call    parse_double
-    call    render_f
-    pop     rcx
-    jmp     .c_done
-.c_g:
-    mov     byte [pf_zero], 0
-    push    rcx                         ;preserve the format cursor
-    call    next_operand
-    call    parse_double
-    call    render_g
-    pop     rcx
-    jmp     .c_done
-.c_c:
-    mov     byte [pf_zero], 0
-    call    next_operand
-    mov     al, [rsi]
-    test    al, al
-    jz      .c_done
-    call    cb_al
-    jmp     .c_done
-.c_d:
-    call    next_operand
-    call    parse_int
-    call    cb_signed
-    jmp     .c_done
-.c_u:
-    call    next_operand
-    call    parse_int
-    mov     r8, 10
-    mov     r9, digits_lower
-    call    cb_unsigned
-    jmp     .c_done
-.c_x:
-    call    next_operand
-    call    parse_int
-    mov     r8, 16
-    mov     r9, digits_lower
-    call    cb_unsigned
-    jmp     .c_done
-.c_xx:
-    call    next_operand
-    call    parse_int
-    mov     r8, 16
-    mov     r9, digits_upper
-    call    cb_unsigned
-    jmp     .c_done
-.c_o:
-    call    next_operand
-    call    parse_int
-    mov     r8, 8
-    mov     r9, digits_lower
-    call    cb_unsigned
-.c_done:
-    call    emit_conv
-.conv_next:
-    inc     rcx
-    jmp     .fmt_loop
+done:
+    movzx   edi, byte [status]
+    jmp     finish_rdi
 
-; ==================== helpers ====================
-
-; next_operand -> rsi points at the next operand (or empty), advances r15
-next_operand:
-    cmp     r15, r14
-    jge     .none
-    mov     rsi, [r13 + r15*8]
-    inc     r15
+; argument: rdi = the next argument, or "" when there is none. CF set when it is
+; empty, which counts as 0 for a number.
+argument:
+    mov     rdi, [r12]
+    test    rdi, rdi
+    jz      .none
+    add     r12, 8
+    cmp     byte [rdi], 1               ;CF set for 0
     ret
 .none:
-    mov     rsi, empty_str
+    mov     rdi, s_empty
+    stc
     ret
 
-; parse_int: rsi -> rax (signed); advances rsi past the number. A leading
-; 0x/0X marks hexadecimal and a leading 0 marks octal, matching printf.
-parse_int:
-    xor     rax, rax
-    xor     r10, r10                    ;sign flag
-    mov     dl, [rsi]
-    cmp     dl, 45                      ;'-'
-    jne     .plus
-    mov     r10, 1
-    inc     rsi
-    jmp     .base
-.plus:
-    cmp     dl, 43                      ;'+'
-    jne     .base
-    inc     rsi
-.base:
-    mov     dl, [rsi]
-    cmp     dl, '0'
-    jne     .digits                     ;no leading 0 -> decimal
-    mov     dl, [rsi + 1]
-    or      dl, 0x20
-    cmp     dl, 'x'
-    je      .hex
-    inc     rsi                         ;consume the leading 0 (octal)
-.oct:
-    movzx   rdx, byte [rsi]
-    sub     dl, 48
-    cmp     dl, 7
-    ja      .end
-    shl     rax, 3
-    add     rax, rdx
-    inc     rsi
-    jmp     .oct
-.hex:
-    add     rsi, 2                      ;skip 0x
-.hexdigits:
-    movzx   rdx, byte [rsi]
-    cmp     dl, '0'
-    jb      .end
-    cmp     dl, '9'
-    jbe     .hex_dig
-    or      dl, 0x20
-    cmp     dl, 'a'
-    jb      .end
-    cmp     dl, 'f'
-    ja      .end
-    sub     dl, 'a' - 10
-    jmp     .hex_acc
-.hex_dig:
-    sub     dl, '0'
-.hex_acc:
-    shl     rax, 4
-    add     rax, rdx
-    inc     rsi
-    jmp     .hexdigits
-.digits:
-    movzx   rdx, byte [rsi]
-    sub     dl, 48
-    cmp     dl, 9
-    ja      .end
-    imul    rax, rax, 10
-    add     rax, rdx
-    inc     rsi
-    jmp     .digits
-.end:
-    test    r10, r10
-    jz      .ret
-    neg     rax
-.ret:
+; put: output al, or only count it
+put:
+    cmp     byte [counting], 0
+    je      out_byte
+    inc     qword [count]
     ret
 
-; cb_signed: rax = signed value -> convbuf, with a leading sign per the
-; '-' (always), '+' and space flags.
-cb_signed:
-    test    rax, rax
-    js      .neg
-    cmp     byte [pf_plus], 0
-    jne     .plus
-    cmp     byte [pf_space], 0
-    jne     .space
-    jmp     .digits
-.plus:
-    push    rax
-    mov     al, 43                      ;'+'
-    call    cb_al
-    pop     rax
-    jmp     .digits
-.space:
-    push    rax
-    mov     al, 32                      ;' '
-    call    cb_al
-    pop     rax
-    jmp     .digits
-.neg:
-    push    rax
-    mov     al, 45                      ;'-'
-    call    cb_al
-    pop     rax
-    neg     rax
-.digits:
-    mov     r8, 10
-    mov     r9, digits_lower
-    call    cb_unsigned
-    ret
-
-; cb_unsigned: rax = value, r8 = base, r9 = digit table -> convbuf
-cb_unsigned:
-    push    rcx
-    mov     rdi, numbuf
-    add     rdi, 32
-.conv_loop:
-    xor     rdx, rdx
-    div     r8
-    mov     r10b, [r9 + rdx]
-    dec     rdi
-    mov     [rdi], r10b
-    test    rax, rax
-    jnz     .conv_loop
-    mov     rcx, numbuf
-    add     rcx, 32
-.emit_loop:
-    cmp     rdi, rcx
-    jge     .emit_done
-    mov     al, [rdi]
-    call    cb_al
-    inc     rdi
-    jmp     .emit_loop
-.emit_done:
-    pop     rcx
-    ret
-
-; cb_str: rsi -> NUL-terminated string into convbuf, honouring precision
-; as the maximum number of characters to copy.
-cb_str:
-    push    rsi
-    push    rcx
-    xor     rcx, rcx                    ;characters copied
-.loop:
-    mov     al, [rsi]
-    test    al, al
-    jz      .done
-    cmp     byte [pf_has_prec], 0
-    je      .emit
-    cmp     rcx, [pf_prec]
-    jge     .done
-.emit:
-    call    cb_al
-    inc     rsi
-    inc     rcx
-    jmp     .loop
-.done:
-    pop     rcx
-    pop     rsi
-    ret
-
-; cb_str_b: rsi -> NUL-terminated string into convbuf, interpreting the
-; backslash escapes recognised by printf's %b conversion.
-cb_str_b:
-    push    rsi
-.loop:
-    mov     al, [rsi]
-    test    al, al
-    jz      .done
-    cmp     al, 92                      ;backslash
-    je      .esc
-    call    cb_al
-    inc     rsi
-    jmp     .loop
-.esc:
-    inc     rsi
-    mov     al, [rsi]
-    test    al, al
-    jz      .lone_bs
-    cmp     al, 'n'
-    je      .e_n
-    cmp     al, 't'
-    je      .e_t
-    cmp     al, 'r'
-    je      .e_r
-    cmp     al, 'v'
-    je      .e_v
-    cmp     al, 'f'
-    je      .e_f
-    cmp     al, 'b'
-    je      .e_b
-    cmp     al, 'a'
-    je      .e_a
-    cmp     al, 'e'
-    je      .e_e
-    cmp     al, 92
-    je      .e_bs
-    cmp     al, 'c'
-    je      .done                       ;\c stops all further output
-    cmp     al, 'x'
-    je      .e_hex
-    cmp     al, 48                      ;'0' introduces an octal escape
-    je      .e_oct
-;unrecognised: emit backslash then the character literally
-    push    rax
-    mov     al, 92
-    call    cb_al
-    pop     rax
-    call    cb_al
-    inc     rsi
-    jmp     .loop
-.lone_bs:
-    mov     al, 92
-    call    cb_al
-    jmp     .done
-.e_n:
-    mov     al, 10
-    jmp     .e_emit
-.e_t:
-    mov     al, 9
-    jmp     .e_emit
-.e_r:
-    mov     al, 13
-    jmp     .e_emit
-.e_v:
-    mov     al, 11
-    jmp     .e_emit
-.e_f:
-    mov     al, 12
-    jmp     .e_emit
-.e_b:
-    mov     al, 8
-    jmp     .e_emit
-.e_a:
-    mov     al, 7
-    jmp     .e_emit
-.e_e:
-    mov     al, 27
-    jmp     .e_emit
-.e_bs:
-    mov     al, 92
-.e_emit:
-    call    cb_al
-    inc     rsi
-    jmp     .loop
-.e_oct:
-    inc     rsi                         ;skip the leading '0'
-    xor     rax, rax
-    xor     r10, r10
-.oct_loop:
-    cmp     r10, 3
-    jge     .oct_done
-    mov     dl, [rsi]
-    sub     dl, 48
-    cmp     dl, 7
-    ja      .oct_done
-    shl     rax, 3
-    add     al, dl
-    inc     rsi
-    inc     r10
-    jmp     .oct_loop
-.oct_done:
-    call    cb_al
-    jmp     .loop
-.e_hex:
-    inc     rsi                         ;skip 'x'
-    xor     rax, rax
-    xor     r10, r10                    ;hex digit count
-.hex_loop:
-    cmp     r10, 2
-    jge     .hex_done
-    mov     dl, [rsi]
-    cmp     dl, '0'
-    jb      .hex_done
-    cmp     dl, '9'
-    jbe     .hex_dig
-    or      dl, 0x20
-    cmp     dl, 'a'
-    jb      .hex_done
-    cmp     dl, 'f'
-    ja      .hex_done
-    sub     dl, 'a' - 10
-    jmp     .hex_acc
-.hex_dig:
-    sub     dl, '0'
-.hex_acc:
-    shl     rax, 4
-    add     al, dl
-    inc     rsi
-    inc     r10
-    jmp     .hex_loop
-.hex_done:
-    test    r10, r10
-    jz      .loop                       ;\x with no hex digits emits nothing
-    call    cb_al
-    jmp     .loop
-.done:
-    pop     rsi
-    ret
-
-; parse_double: rsi -> xmm0 (double); advances rsi past the number. Handles
-; an optional sign, a fractional part and an e-exponent.
-parse_double:
-    xor     r11, r11                    ;sign flag
-    mov     dl, [rsi]
-    cmp     dl, '-'
-    jne     .pd_plus
-    mov     r11, 1
-    inc     rsi
-    jmp     .pd_int
-.pd_plus:
-    cmp     dl, '+'
-    jne     .pd_int
-    inc     rsi
-.pd_int:
-    xor     rax, rax                    ;mantissa (integer form)
-    xor     rcx, rcx                    ;count of fractional digits
-.pd_int_loop:
-    movzx   rdx, byte [rsi]
-    cmp     dl, '0'
-    jb      .pd_dot
-    cmp     dl, '9'
-    ja      .pd_dot
-    sub     dl, '0'
-    imul    rax, rax, 10
-    add     rax, rdx
-    inc     rsi
-    jmp     .pd_int_loop
-.pd_dot:
-    cmp     byte [rsi], '.'
-    jne     .pd_exp
-    inc     rsi
-.pd_frac_loop:
-    movzx   rdx, byte [rsi]
-    cmp     dl, '0'
-    jb      .pd_exp
-    cmp     dl, '9'
-    ja      .pd_exp
-    sub     dl, '0'
-    imul    rax, rax, 10
-    add     rax, rdx
-    inc     rcx
-    inc     rsi
-    jmp     .pd_frac_loop
-.pd_exp:
-    xor     r8, r8                      ;exponent value
-    xor     r9, r9                      ;exponent sign
-    movzx   rdx, byte [rsi]
-    or      dl, 0x20
-    cmp     dl, 'e'
-    jne     .pd_scale
-    inc     rsi
-    mov     dl, [rsi]
-    cmp     dl, '-'
-    jne     .pd_eplus
-    mov     r9, 1
-    inc     rsi
-    jmp     .pd_eloop
-.pd_eplus:
-    cmp     dl, '+'
-    jne     .pd_eloop
-    inc     rsi
-.pd_eloop:
-    movzx   rdx, byte [rsi]
-    cmp     dl, '0'
-    jb      .pd_esign
-    cmp     dl, '9'
-    ja      .pd_esign
-    sub     dl, '0'
-    imul    r8, r8, 10
-    add     r8, rdx
-    inc     rsi
-    jmp     .pd_eloop
-.pd_esign:
-    test    r9, r9
-    jz      .pd_scale
-    neg     r8
-.pd_scale:
-    cvtsi2sd xmm0, rax                  ;mantissa as double
-    sub     r8, rcx                     ;net power of ten to apply
-    mov     rax, 10
-    cvtsi2sd xmm1, rax                  ;10.0
-    test    r8, r8
-    js      .pd_div
-.pd_mul:
-    test    r8, r8
-    jz      .pd_sign
-    mulsd   xmm0, xmm1
-    dec     r8
-    jmp     .pd_mul
-.pd_div:
-    neg     r8
-.pd_div_loop:
-    test    r8, r8
-    jz      .pd_sign
-    divsd   xmm0, xmm1
-    dec     r8
-    jmp     .pd_div_loop
-.pd_sign:
-    test    r11, r11
-    jz      .pd_done
-    xorpd   xmm7, xmm7
-    subsd   xmm7, xmm0
-    movsd   xmm0, xmm7
-.pd_done:
-    ret
-
-; render_f: xmm0 -> convbuf as a fixed-point number, using precision (default
-; 6) fractional digits and emitting a leading sign when negative.
-render_f:
-    mov     rcx, 6
-    cmp     byte [pf_has_prec], 0
-    je      .rf_go
-    mov     rcx, [pf_prec]
-.rf_go:
-    movq    rax, xmm0
-    test    rax, rax
-    jns     render_f_core
-    push    rcx
-    mov     al, '-'
-    call    cb_al
-    pop     rcx
-    xorpd   xmm7, xmm7
-    subsd   xmm7, xmm0
-    movsd   xmm0, xmm7
-; fall through to render_f_core
-
-; render_f_core: xmm0 (>= 0) -> convbuf with rcx fractional digits.
-render_f_core:
-    mov     r10, 1                      ;integer 10^rcx
-    mov     rax, 1
-    cvtsi2sd xmm1, rax                  ;double 10^rcx accumulator
-    mov     rax, 10
-    cvtsi2sd xmm2, rax                  ;10.0
-    mov     rax, rcx
-.rfc_pow:
-    test    rax, rax
-    jz      .rfc_scaled
-    mulsd   xmm1, xmm2
-    imul    r10, r10, 10
-    dec     rax
-    jmp     .rfc_pow
-.rfc_scaled:
-    mulsd   xmm0, xmm1
-    cvtsd2si rax, xmm0                  ;round to nearest
-    xor     rdx, rdx
-    div     r10                         ;rax = integer part, rdx = fraction
-    push    rdx
-    push    rcx
-    mov     r8, 10
-    mov     r9, digits_lower
-    call    cb_unsigned                 ;emit integer part
-    pop     rcx
-    pop     rdx
-    test    rcx, rcx
-    jz      .rfc_done
-    push    rcx
-    mov     al, '.'
-    call    cb_al
-    pop     rcx
-    mov     rax, rdx
-    mov     r11, rcx                    ;pad fraction to precision digits
-    call    cb_uint_pad
-.rfc_done:
-    ret
-
-; render_g: xmm0 -> convbuf like printf %g (significant digits, trailing
-; zeros stripped). Uses the %f rendering for the common in-range magnitudes.
-render_g:
-    mov     rcx, 6
-    cmp     byte [pf_has_prec], 0
-    je      .rg_go
-    mov     rcx, [pf_prec]
-    test    rcx, rcx
-    jnz     .rg_go
-    mov     rcx, 1
-.rg_go:
-    push    rbx
-    movq    rax, xmm0
-    test    rax, rax
-    jns     .rg_pos
-    push    rcx
-    mov     al, '-'
-    call    cb_al
-    pop     rcx
-    xorpd   xmm7, xmm7
-    subsd   xmm7, xmm0
-    movsd   xmm0, xmm7
-.rg_pos:
-    xorpd   xmm3, xmm3
-    ucomisd xmm0, xmm3
-    jne     .rg_nz
-    jnp     .rg_zero
-.rg_nz:
-    movsd   xmm5, xmm0                  ;work on a copy to find the exponent
-    mov     rax, 10
-    cvtsi2sd xmm2, rax
-    mov     rax, 1
-    cvtsi2sd xmm4, rax
-    xor     rbx, rbx                    ;decimal exponent X
-.rg_hi:
-    ucomisd xmm5, xmm2
-    jb      .rg_lo
-    divsd   xmm5, xmm2
+; escape: output what the escape sequence at rbx stands for, and move rbx past
+; it. Sets [stop] for \c.
+escape:
+    movzx   eax, byte [rbx]
+    test    eax, eax
+    jz      .backslash
     inc     rbx
-    jmp     .rg_hi
-.rg_lo:
-    ucomisd xmm5, xmm4
-    jae     .rg_dec
-    mulsd   xmm5, xmm2
+    xor     ecx, ecx
+.search:
+    mov     dl, [escapes + rcx]
+    test    dl, dl
+    jz      .other
+    cmp     dl, al
+    je      .found
+    inc     ecx
+    jmp     .search
+.found:
+    mov     al, [codes + rcx]
+    jmp     put
+.other:
+    cmp     al, 'c'
+    je      .stop
+    cmp     al, 'x'
+    je      .hex
+    mov     cl, al
+    sub     cl, '0'
+    cmp     cl, 7
+    jbe     .octal
+    push    rax
+    mov     al, 92
+    call    put
+    pop     rax
+    jmp     put
+.backslash:
+    mov     al, 92
+    jmp     put
+.stop:
+    mov     byte [stop], 1
+    ret
+.octal:
+    test    cl, cl                      ;%b has \0NNN
+    jnz     .digits
+    cmp     byte [in_b], 0
+    jne     .leading
+.digits:
     dec     rbx
-    jmp     .rg_lo
-.rg_dec:
-    mov     r11, rcx                    ;decimals = P - 1 - X
-    dec     r11
-    sub     r11, rbx
-    test    r11, r11
-    jns     .rg_ok
-    xor     r11, r11
-.rg_ok:
-    push    r11
-    mov     rcx, r11
-    call    render_f_core
-    pop     r11
-    test    r11, r11
-    jz      .rg_done
-.rg_strip:
-    mov     rax, [convlen]
+.leading:
+    xor     eax, eax
+    mov     ecx, 3
+.digit:
+    movzx   edx, byte [rbx]
+    sub     edx, '0'
+    cmp     edx, 7
+    ja      put
+    lea     eax, [rdx + rax*8]
+    inc     rbx
+    dec     ecx
+    jnz     .digit
+    jmp     put
+.hex:
+    xor     eax, eax
+    mov     ecx, 2
+.hexdigit:
+    movzx   edx, byte [rbx]
+    sub     edx, '0'
+    cmp     edx, 9
+    jbe     .hexadd
+    or      edx, 32
+    sub     edx, 'a' - '0'
+    cmp     edx, 5
+    ja      .hexend
+    add     edx, 10
+.hexadd:
+    shl     eax, 4
+    add     eax, edx
+    inc     rbx
+    dec     ecx
+    jnz     .hexdigit
+.hexend:
+    cmp     ecx, 2
+    jne     put
+    die     1, "missing hexadecimal number in escape"
+
+; convert: do the conversion at rbx, after its "%"
+convert:
+    mov     dword [f_left], 0           ;the four flags
+    mov     byte [f_zero], 0
+    mov     dword [prefix], 0
+    mov     qword [width], 0
+    mov     qword [prec], PREC_NONE
+.flags:
+    mov     al, [rbx]
+    mov     rcx, f_left
+    cmp     al, '-'
+    je      .flag
+    mov     rcx, f_plus
+    cmp     al, '+'
+    je      .flag
+    mov     rcx, f_space
+    cmp     al, ' '
+    je      .flag
+    mov     rcx, f_alt
+    cmp     al, '#'
+    je      .flag
+    mov     rcx, f_zero
+    cmp     al, '0'
+    jne     .width
+.flag:
+    mov     byte [rcx], 1
+    inc     rbx
+    jmp     .flags
+.width:
+    call    .number
+    jnc     .has_width
+    neg     rax                         ;a negative argument
+    mov     byte [f_left], 1
+.has_width:
+    mov     [width], rax
+    cmp     byte [rbx], '.'
+    jne     .kind
+    inc     rbx
+    call    .number
+    jnc     .has_prec
+    mov     rax, PREC_NONE
+.has_prec:
+    mov     [prec], rax
+.kind:
+    mov     al, [rbx]
+    inc     rbx
+    mov     [conversion], al
+    cmp     al, 's'
+    je      .string
+    cmp     al, 'b'
+    je      .escapes
+    cmp     al, 'c'
+    je      .character
+    cmp     al, 'd'
+    je      .signed
+    cmp     al, 'i'
+    je      .signed
+    cmp     al, 'u'
+    je      .unsigned
+    cmp     al, 'o'
+    je      .unsigned
+    or      al, 32
+    cmp     al, 'x'
+    je      .unsigned
+    sub     al, 'e'
+    cmp     al, 2
+    jbe     floating
+    die     1, "invalid conversion"
+.number:                                ;digits or "*" at rbx -> rax, with CF
+    cmp     byte [rbx], '*'             ;set when it is negative
+    je      .star
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rbx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .numbered
+    lea     rax, [rax + rax*4]
+    lea     rax, [rcx + rax*2]
+    inc     rbx
+    cmp     rax, 0x7FFFFFFF
+    jbe     .digit
+    die     1, "invalid width or precision"
+.numbered:
+    clc
+    ret
+.star:
+    inc     rbx
+    call    argument
+    call    integer
+    cmp     rax, 0x7FFFFFFF
+    jle     .fits
+    mov     eax, 0x7FFFFFFF
+.fits:
+    bt      rax, 63
+    ret
+
+.string:
+    mov     byte [f_zero], 0
+    call    argument
+    mov     [text], rdi
+    xor     eax, eax
+.length:
+    cmp     rax, [prec]                 ;PREC_NONE is the largest there is
+    jae     .measured
+    cmp     byte [rdi + rax], 0
+    je      .measured
+    inc     rax
+    jmp     .length
+.measured:
+    mov     [text_len], rax
+    mov     rdi, put_text
+    jmp     field
+.character:
+    mov     byte [f_zero], 0
+    call    argument
+    mov     [text], rdi
+    mov     qword [text_len], 1
+    mov     rdi, put_text
+    jmp     field
+.escapes:
+    mov     byte [f_zero], 0
+    call    argument
+    mov     [text], rdi
+    mov     rdi, put_escapes
+    jmp     field
+
+.signed:
+    call    argument
+    call    integer
     test    rax, rax
-    jz      .rg_done
-    dec     rax
-    cmp     byte [convbuf + rax], '0'
-    jne     .rg_dot
-    mov     [convlen], rax
-    jmp     .rg_strip
-.rg_dot:
-    cmp     byte [convbuf + rax], '.'
-    jne     .rg_done
-    mov     [convlen], rax
-    jmp     .rg_done
-.rg_zero:
+    jns     .positive
+    neg     rax
+    mov     byte [prefix], '-'
+    jmp     .decimal
+.positive:
+    call    plus_sign
+    jmp     .decimal
+.unsigned:
+    call    argument
+    call    integer
+    mov     cl, [conversion]
+    mov     esi, 8
+    cmp     cl, 'o'
+    je      .octal
+    cmp     cl, 'u'
+    je      .decimal
+    mov     esi, 16
+    cmp     byte [f_alt], 0
+    je      .base
+    test    rax, rax
+    jz      .base
+    mov     byte [prefix], '0'
+    mov     [prefix + 1], cl
+.octal:
+.base:
+    mov     r8, lower
+    cmp     cl, 'X'
+    jne     .format
+    mov     r8, upper
+    jmp     .format
+.decimal:
+    mov     esi, 10
+    mov     r8, lower
+.format:
+    mov     rdi, numbuf + 32
+    cmp     qword [prec], PREC_NONE
+    je      .next
+    mov     byte [f_zero], 0
+    test    rax, rax                    ;%.0d prints nothing for 0
+    jnz     .next
+    cmp     qword [prec], 0
+    je      .formatted
+.next:
+    xor     edx, edx
+    div     rsi
+    mov     dl, [r8 + rdx]
+    dec     rdi
+    mov     [rdi], dl
+    test    rax, rax
+    jnz     .next
+.formatted:
+    mov     [num_start], rdi
+    cmp     byte [conversion], 'o'
+    jne     .print
+    cmp     byte [f_alt], 0
+    je      .print
+    mov     rax, numbuf + 32            ;%#o starts with a 0
+    sub     rax, rdi
+    jz      .zero
+    cmp     byte [rdi], '0'
+    je      .print
+.zero:
+    cmp     rax, [prec]
+    jl      .print
+    inc     rax
+    mov     [prec], rax
+.print:
+    mov     rdi, put_integer
+    jmp     field
+
+; plus_sign: the prefix for a number that is not negative
+plus_sign:
+    cmp     byte [f_space], 0
+    je      .plus
+    mov     byte [prefix], ' '
+.plus:
+    cmp     byte [f_plus], 0
+    je      .out
+    mov     byte [prefix], '+'
+.out:
+    ret
+
+; field: print [prefix] and what the function rdi puts, padded to [width]
+field:
+    push    r15
+    push    rbp
+    mov     r15, rdi
+    mov     qword [count], 0
+    mov     byte [counting], 1
+    call    r15
+    mov     byte [counting], 0
+    mov     rbp, [width]
+    sub     rbp, [count]
+    cmp     byte [prefix], 1
+    cmc
+    sbb     rbp, 0
+    cmp     byte [prefix + 1], 1
+    cmc
+    sbb     rbp, 0
+    cmp     byte [stop], 0
+    jne     .prefix
+    cmp     byte [f_left], 0
+    jne     .prefix
+    cmp     byte [f_zero], 0
+    jne     .prefix
+    mov     al, ' '
+    call    .pad
+.prefix:
+    mov     rsi, prefix
+    call    out_str
+    cmp     byte [f_left], 0
+    jne     .body
+    cmp     byte [f_zero], 0
+    je      .body
     mov     al, '0'
-    call    cb_al
-.rg_done:
+    call    .pad
+.body:
+    call    r15
+    cmp     byte [stop], 0
+    jne     .out
+    mov     al, ' '
+    call    .pad
+.out:
+    pop     rbp
+    pop     r15
+    ret
+.pad:                                   ;rbp times al, once
+    test    rbp, rbp
+    jle     .padded
+    push    rax
+    call    out_byte
+    pop     rax
+    dec     rbp
+    jmp     .pad
+.padded:
+    ret
+
+put_text:
+    push    rbx
+    xor     ebx, ebx
+.next:
+    cmp     rbx, [text_len]
+    jae     .out
+    mov     rax, [text]
+    mov     al, [rax + rbx]
+    call    put
+    inc     rbx
+    jmp     .next
+.out:
     pop     rbx
     ret
 
-; cb_uint_pad: append rax (unsigned base 10) to convbuf, left-padded with
-; zeros to at least r11 digits.
-cb_uint_pad:
-    push    rcx
-    mov     rdi, numbuf
-    add     rdi, 32
-    xor     rcx, rcx                    ;digit count
-.cu_loop:
-    xor     rdx, rdx
-    mov     r8, 10
-    div     r8
-    add     dl, '0'
-    dec     rdi
-    mov     [rdi], dl
-    inc     rcx
-    test    rax, rax
-    jnz     .cu_loop
-.cu_pad:
-    cmp     rcx, r11
-    jge     .cu_emit
-    dec     rdi
-    mov     byte [rdi], '0'
-    inc     rcx
-    jmp     .cu_pad
-.cu_emit:
-    mov     al, [rdi]
-    call    cb_al
-    inc     rdi
-    dec     rcx
-    jnz     .cu_emit
-    pop     rcx
+put_escapes:
+    push    rbx
+    push    rbp
+    mov     rbx, [text]
+    mov     rbp, [prec]
+    mov     byte [in_b], 1
+.next:
+    mov     al, [rbx]
+    test    al, al
+    jz      .out
+    test    rbp, rbp
+    jz      .out
+    dec     rbp
+    inc     rbx
+    cmp     al, 92
+    je      .escape
+    call    put
+    jmp     .next
+.escape:
+    call    escape
+    cmp     byte [stop], 0
+    je      .next
+.out:
+    mov     byte [in_b], 0
+    pop     rbp
+    pop     rbx
     ret
 
-; cb_al: append al to convbuf (capped at CONVBUF_SIZE-1)
-cb_al:
-    push    rdx
-    mov     rdx, [convlen]
-    cmp     rdx, CONVBUF_SIZE - 1
-    jge     .full
-    mov     [convbuf + rdx], al
-    inc     rdx
-    mov     [convlen], rdx
-.full:
-    pop     rdx
-    ret
-
-; emit_conv: emit convbuf to outbuf, padded to [pf_width] per the flags
-emit_conv:
-    push    rcx
-    mov     r10, [convlen]
-    mov     rdi, [pf_width]
-    sub     rdi, r10                    ;rdi = pad count (may be <= 0)
-    cmp     byte [pf_left], 1
-    je      .left
-    test    rdi, rdi
-    jle     .emit_all
-    cmp     byte [pf_zero], 1
-    je      .zero
-.space:
-    mov     rcx, rdi
-.space_loop:
-    mov     al, 32
-    call    emit_al
-    dec     rcx
-    jnz     .space_loop
-    xor     rsi, rsi
-    jmp     .emit_from
+put_integer:
+    push    rbx
+    push    rbp
+    mov     rbx, [num_start]
+    lea     rbp, [rbx - 32]
+    sub     rbp, numbuf
+    add     rbp, [prec]
 .zero:
-    xor     rsi, rsi
-    mov     al, [convbuf]
-    cmp     al, 45                      ;leading minus stays before zeros
-    jne     .zero_pad
-    call    emit_al
-    mov     rsi, 1
-.zero_pad:
-    mov     rcx, rdi
-.zero_loop:
-    mov     al, 48
-    call    emit_al
-    dec     rcx
-    jnz     .zero_loop
-    jmp     .emit_from
-.emit_all:
-    xor     rsi, rsi
-    jmp     .emit_from
-.left:
-    xor     rsi, rsi
-    call    emit_convbuf
-    test    rdi, rdi
-    jle     .ec_done
-    mov     rcx, rdi
-.left_loop:
-    mov     al, 32
-    call    emit_al
-    dec     rcx
-    jnz     .left_loop
-    jmp     .ec_done
-.emit_from:
-    call    emit_convbuf
-.ec_done:
-    pop     rcx
+    test    rbp, rbp
+    jle     .digit
+    mov     al, '0'
+    call    put
+    dec     rbp
+    jmp     .zero
+.digit:
+    cmp     rbx, numbuf + 32
+    jae     .out
+    mov     al, [rbx]
+    call    put
+    inc     rbx
+    jmp     .digit
+.out:
+    pop     rbp
+    pop     rbx
     ret
 
-; emit_convbuf: emit convbuf[rsi .. convlen) to outbuf
-emit_convbuf:
-    mov     rdx, [convlen]
-.l:
-    cmp     rsi, rdx
-    jge     .d
-    mov     al, [convbuf + rsi]
-    call    emit_al
-    inc     rsi
-    jmp     .l
-.d:
-    ret
-
-; emit_al: append al to the output buffer, flushing when full
-emit_al:
-    push    rdx
-    mov     rdx, [outlen]
-    cmp     rdx, OUTBUF_SIZE
-    jl      .store
-    call    flush
-    xor     rdx, rdx
-.store:
-    mov     [outbuf + rdx], al
-    inc     rdx
-    mov     [outlen], rdx
-    pop     rdx
-    ret
-
-; flush: write the buffered output to stdout (preserves all registers)
-flush:
+; bad_number, partly, too_large: complain about the argument rdi
+bad_number:
+    mov     rsi, .text
+    jmp     complain
+.text:
+    db ": expected a numeric value", 10, 0
+partly:
+    mov     rsi, .text
+    jmp     complain
+.text:
+    db ": value not completely converted", 10, 0
+too_large:
+    mov     rsi, .text
+    jmp     complain
+.text:
+    db ": number out of range", 10, 0
+complain:
     push    rax
-    push    rcx
-    push    rdx
     push    rsi
     push    rdi
-    push    r11
-    mov     rdx, [outlen]
-    test    rdx, rdx
-    jz      .empty
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rsi, outbuf
-    syscall
-    mov     qword [outlen], 0
-.empty:
-    pop     r11
-    pop     rdi
+    call    out_flush
+    mov     rsi, .program
+    call    err_str
     pop     rsi
-    pop     rdx
-    pop     rcx
+    call    err_str
+    pop     rsi
+    call    err_str
+    mov     byte [status], 1
     pop     rax
+    ret
+.program:
+    db PROG, ": ", 0
+
+; integer: the value of the argument rdi -> rax. CF on entry: it is empty.
+integer:
+    mov     eax, 0
+    jc      .out
+    mov     r9, rdi
+    mov     al, [rdi]
+    cmp     al, "'"
+    je      .code
+    cmp     al, '"'
+    je      .code
+    call    skip_blanks
+    xor     r8d, r8d
+    mov     al, [rdi]
+    cmp     al, '-'
+    sete    r8b
+    je      .sign
+    cmp     al, '+'
+    jne     .base
+.sign:
+    inc     rdi
+.base:
+    mov     rsi, rdi                    ;where there have to be digits
+    mov     r10d, 10
+    cmp     byte [rdi], '0'
+    jne     .start
+    mov     r10d, 8
+    mov     al, [rdi + 1]
+    or      al, 32
+    cmp     al, 'x'
+    jne     .start
+    movzx   ecx, byte [rdi + 2]
+    call    digit
+    cmp     ecx, 16
+    jae     .start
+    mov     r10d, 16
+    add     rdi, 2
+.start:
+    xor     eax, eax
+    xor     r11d, r11d                  ;overflow
+.digit:
+    movzx   ecx, byte [rdi]
+    call    digit
+    cmp     ecx, r10d
+    jae     .end
+    mul     r10
+    setc    dl
+    or      r11b, dl
+    add     rax, rcx
+    setc    dl
+    or      r11b, dl
+    inc     rdi
+    jmp     .digit
+.end:
+    cmp     byte [conversion], 'd'      ;signed ones have less room
+    je      .signed
+    cmp     byte [conversion], 'i'
+    jne     .range
+.signed:
+    mov     rcx, 1 << 63
+    sub     rcx, 1
+    add     rcx, r8
+    cmp     rax, rcx
+    jbe     .range
+    mov     r11b, 1
+.range:
+    test    r11b, r11b
+    jz      .negate
+    mov     rax, -1
+    cmp     byte [conversion], 'd'
+    je      .limit
+    cmp     byte [conversion], 'i'
+    jne     .report
+.limit:
+    mov     rax, rcx
+.negate:
+    test    r8d, r8d
+    jz      .report
+    neg     rax
+.report:
+    cmp     rdi, rsi
+    jne     .some
+    mov     rdi, r9
+    call    bad_number
+    xor     eax, eax
+    ret
+.some:
+    mov     cl, [rdi]
+    mov     rdi, r9
+    test    r11b, r11b
+    jnz     too_large
+    test    cl, cl
+    jnz     partly
+.out:
+    ret
+.code:
+    movzx   eax, byte [rdi + 1]
+    test    eax, eax
+    jz      bad_number
+    ret
+
+; digit: ecx = character -> its value as a digit, 255 for none
+digit:
+    sub     ecx, '0'
+    cmp     ecx, 9
+    jbe     .out
+    or      ecx, 32
+    sub     ecx, 'a' - '0' - 10
+    cmp     ecx, 10
+    jb      .none
+    cmp     ecx, 35
+    jbe     .out
+.none:
+    mov     ecx, 255
+.out:
+    ret
+
+skip_blanks:
+    mov     al, [rdi]
+    cmp     al, ' '
+    je      .blank
+    sub     al, 9
+    cmp     al, 4
+    ja      .out
+.blank:
+    inc     rdi
+    jmp     skip_blanks
+.out:
+    ret
+
+; floating: the rest of convert for floating point numbers
+floating:
+    call    argument
+    call    decimal                     ;CF set: rsi = text to print instead
+    pushf
+    push    rsi
+    cmp     byte [negative], 0
+    je      .positive
+    mov     byte [prefix], '-'
+    jmp     .prefixed
+.positive:
+    call    plus_sign
+.prefixed:
+    pop     rsi
+    popf
+    jnc     .number
+    mov     byte [f_zero], 0
+    mov     [text], rsi
+    mov     qword [text_len], 3
+    mov     rdi, put_word
+    jmp     field
+.number:
+    cmp     qword [prec], PREC_NONE
+    jne     .kind
+    mov     qword [prec], 6
+.kind:
+    mov     al, [conversion]
+    or      al, 32
+    cmp     al, 'e'
+    je      .exponent
+    cmp     al, 'g'
+    je      .general
+    mov     rdi, [point]
+    add     rdi, [prec]
+    call    round
+.plain:
+    mov     rdi, put_plain
+    jmp     field
+.exponent:
+    mov     rdi, [prec]
+    inc     rdi
+    call    round
+.scientific:
+    mov     rdi, put_scientific
+    jmp     field
+.general:
+    mov     rdi, [prec]
+    test    rdi, rdi
+    jnz     .significant
+    inc     rdi
+    mov     [prec], rdi
+.significant:
+    call    round
+    mov     r8, [point]
+    dec     r8                          ;the exponent
+    mov     rcx, [prec]                 ;digits to show
+    cmp     byte [f_alt], 0
+    jne     .choose
+    mov     rcx, [ndigits]
+.trim:
+    test    rcx, rcx
+    jz      .choose
+    cmp     byte [digits + rcx - 1], '0'
+    jne     .choose
+    dec     rcx
+    jmp     .trim
+.choose:
+    cmp     r8, -4
+    jl      .small
+    cmp     r8, [prec]
+    jge     .small
+    sub     rcx, [point]
+    xor     eax, eax
+    cmp     rcx, 0
+    cmovl   rcx, rax
+    mov     [prec], rcx
+    jmp     .plain
+.small:
+    dec     rcx
+    xor     eax, eax
+    cmp     rcx, 0
+    cmovl   rcx, rax
+    mov     [prec], rcx
+    jmp     .scientific
+
+; put_word: the three letters [text], in upper case for upper case conversions
+put_word:
+    push    rbx
+    xor     ebx, ebx
+.next:
+    mov     rax, [text]
+    mov     al, [rax + rbx]
+    test    byte [conversion], 32
+    jnz     .put
+    sub     al, 32
+.put:
+    call    put
+    inc     ebx
+    cmp     ebx, 3
+    jb      .next
+    pop     rbx
+    ret
+
+; put_digit: digit number rbx, which can be outside of those there are
+put_digit:
+    mov     al, '0'
+    cmp     rbx, [ndigits]              ;unsigned, so also below 0
+    jae     put
+    mov     al, [digits + rbx]
+    jmp     put
+
+put_plain:
+    push    rbx
+    push    rbp
+    xor     ebx, ebx
+    cmp     qword [point], 0
+    jg      .whole
+    mov     al, '0'
+    call    put
+    jmp     .fraction
+.whole:
+    call    put_digit
+    inc     rbx
+    cmp     rbx, [point]
+    jl      .whole
+.fraction:
+    mov     rbx, [point]
+    call    put_fraction
+    pop     rbp
+    pop     rbx
+    ret
+
+; put_fraction: a point and [prec] digits from number rbx on
+put_fraction:
+    mov     rbp, [prec]
+    test    rbp, rbp
+    jnz     .point
+    cmp     byte [f_alt], 0
+    je      .out
+.point:
+    mov     al, '.'
+    call    put
+.digit:
+    test    rbp, rbp
+    jz      .out
+    call    put_digit
+    inc     rbx
+    dec     rbp
+    jmp     .digit
+.out:
+    ret
+
+put_scientific:
+    push    rbx
+    push    rbp
+    xor     ebx, ebx
+    call    put_digit
+    inc     ebx
+    call    put_fraction
+    mov     al, [conversion]            ;e or g -> e
+    and     al, 32
+    or      al, 'E'
+    call    put
+    mov     rbx, [point]
+    dec     rbx
+    mov     al, '+'
+    jns     .sign
+    neg     rbx
+    mov     al, '-'
+.sign:
+    call    put
+    cmp     rbx, 10
+    jae     .exponent
+    mov     al, '0'
+    call    put
+.exponent:
+    mov     rax, rbx
+    call    fmt_uint
+    mov     rbx, rsi
+    mov     rbp, rdx
+.digit:
+    mov     al, [rbx]
+    call    put
+    inc     rbx
+    dec     rbp
+    jnz     .digit
+    pop     rbp
+    pop     rbx
+    ret
+
+; round: keep rdi digits of the number
+round:
+    mov     rcx, [ndigits]
+    cmp     rdi, rcx
+    jge     .out
+    test    rdi, rdi
+    js      .nothing
+    mov     [ndigits], rdi
+    mov     al, [digits + rdi]
+    cmp     al, '5'
+    jb      .out
+    ja      .up
+    cmp     byte [sticky], 0            ;half or more?
+    jne     .up
+    lea     rsi, [rdi + 1]
+.rest:
+    cmp     rsi, rcx
+    jae     .half
+    cmp     byte [digits + rsi], '0'
+    jne     .up
+    inc     rsi
+    jmp     .rest
+.half:
+    test    rdi, rdi
+    jz      .out                        ;0 is even
+    test    byte [digits + rdi - 1], 1
+    jz      .out
+.up:
+    test    rdi, rdi
+    jz      .carry
+    dec     rdi
+    inc     byte [digits + rdi]
+    cmp     byte [digits + rdi], '9'
+    jbe     .out
+    mov     byte [digits + rdi], '0'
+    jmp     .up
+.carry:                                 ;all nines: 1 and as many zeros
+    mov     byte [digits], '1'
+    inc     qword [point]
+    mov     rcx, [ndigits]
+    inc     qword [ndigits]
+    test    rcx, rcx
+    jz      .out
+    mov     byte [digits + rcx], '0'
+.out:
+    ret
+.nothing:
+    mov     qword [ndigits], 0
+    ret
+
+; decimal: read the argument rdi into [digits] and so on. CF set when it is
+; infinite or not a number, and then rsi = "inf" or "nan". CF on entry: the
+; argument is empty.
+decimal:
+    mov     qword [ndigits], 0
+    mov     qword [point], 1
+    mov     byte [sticky], 0
+    mov     byte [negative], 0
+    jnc     .given
+    clc
+    ret
+.given:
+    mov     r9, rdi
+    mov     al, [rdi]
+    cmp     al, "'"
+    je      .integer
+    cmp     al, '"'
+    je      .integer
+    call    skip_blanks
+    mov     al, [rdi]
+    cmp     al, '-'
+    sete    [negative]
+    je      .sign
+    cmp     al, '+'
+    jne     .start
+.sign:
+    inc     rdi
+.start:
+    mov     rsi, s_nan
+    mov     ecx, 3
+    call    .word
+    je      .special
+    mov     rsi, s_inf
+    mov     ecx, 8
+    call    .word
+    je      .special
+    mov     ecx, 3
+    call    .word
+    je      .special
+    cmp     byte [rdi], '0'
+    jne     .decimal
+    mov     al, [rdi + 1]
+    or      al, 32
+    cmp     al, 'x'
+    je      .integer
+.decimal:
+    xor     r8d, r8d                    ;digits read
+    xor     r10d, r10d                  ;digits before the point
+    xor     r11d, r11d                  ;1 after the point
+    xor     ecx, ecx                    ;digits stored
+.digit:
+    mov     al, [rdi]
+    cmp     al, '.'
+    je      .point
+    sub     al, '0'
+    cmp     al, 9
+    ja      .digits
+    inc     rdi
+    inc     r8
+    test    ecx, ecx
+    jnz     .store
+    test    al, al                      ;leading zeros do not count
+    jnz     .store
+    sub     r10, r11
+    jmp     .digit
+.store:
+    test    r11d, r11d
+    jnz     .room
+    inc     r10
+.room:
+    cmp     ecx, DIGITS
+    jb      .keep
+    or      [sticky], al
+    jmp     .digit
+.keep:
+    add     al, '0'
+    mov     [digits + rcx], al
+    inc     ecx
+    jmp     .digit
+.point:
+    test    r11d, r11d
+    jnz     .digits
+    inc     r11d
+    inc     rdi
+    jmp     .digit
+.digits:
+    test    r8, r8
+    jz      .bad
+    mov     al, [rdi]
+    or      al, 32
+    cmp     al, 'e'
+    jne     .value
+    lea     rsi, [rdi + 1]
+    xor     edx, edx
+    mov     al, [rsi]
+    cmp     al, '-'
+    sete    dl
+    je      .expsign
+    cmp     al, '+'
+    jne     .exponent
+.expsign:
+    inc     rsi
+.exponent:
+    movzx   eax, byte [rsi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .value
+    xor     r8d, r8d
+.expdigit:
+    lea     r8, [r8 + r8*4]
+    lea     r8, [rax + r8*2]
+    cmp     r8, 1000000                 ;beyond anything
+    jbe     .expnext
+    mov     r8d, 1000000
+.expnext:
+    inc     rsi
+    movzx   eax, byte [rsi]
+    sub     eax, '0'
+    cmp     eax, 9
+    jbe     .expdigit
+    mov     rdi, rsi
+    test    edx, edx
+    jz      .expadd
+    neg     r8
+.expadd:
+    add     r10, r8
+.value:
+    mov     [ndigits], rcx
+    test    ecx, ecx
+    jz      .checked                    ;0
+    mov     [point], r10
+    cmp     r10, MAXEXP + 1
+    jle     .checked
+    mov     rdi, r9
+    call    too_large
+    mov     rsi, s_inf
+    stc
+    ret
+.checked:
+    cmp     byte [rdi], 0
+    je      .ok
+    mov     rdi, r9
+    call    partly
+.ok:
+    clc
+    ret
+.bad:
+    mov     rdi, r9
+    call    bad_number
+    clc
+    ret
+.special:
+    add     rdi, rcx
+    cmp     byte [rdi], 0
+    je      .known
+    push    rsi
+    mov     rdi, r9
+    call    partly
+    pop     rsi
+.known:
+    stc
+    ret
+.word:                                  ;ZF set when rdi starts with the ecx
+    xor     edx, edx                    ;letters at rsi
+.letter:
+    mov     al, [rdi + rdx]
+    or      al, 32
+    cmp     al, [rsi + rdx]
+    jne     .compared
+    inc     edx
+    cmp     edx, ecx
+    jb      .letter
+.compared:
+    ret
+.integer:                               ;as an integer
+    mov     rdi, r9
+    clc
+    call    integer
+    test    rax, rax
+    jns     .unsigned
+    cmp     byte [negative], 0
+    je      .unsigned
+    neg     rax
+.unsigned:
+    test    rax, rax
+    jz      .ok
+    call    fmt_uint
+    mov     [ndigits], rdx
+    mov     [point], rdx
+    mov     rdi, digits
+    mov     rcx, rdx
+    rep     movsb
+    clc
     ret
