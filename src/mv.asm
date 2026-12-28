@@ -1,301 +1,279 @@
 ; src/mv.asm -- mv(1): rename or move files.
-; Usage: mv [-fin] SOURCE... DEST
-;
-; With a directory DEST each SOURCE is moved to DEST/basename. -n skips an
-; existing destination, -i prompts before overwriting one, -f forces. Moves use
-; rename(2) (same-filesystem only).
+; Usage: mv [-fin] SOURCE DEST
+;        mv [-fin] SOURCE... DIRECTORY
+;   -f  do not ask before overwriting (default)
+;   -i  ask first
+;   -n  never overwrite
+; The last of these wins. Moves use rename(2), so SOURCE and DEST have to be on
+; the same filesystem.
 
     %include "include/sysdefs.inc"
 
+    %define PROG "mv"
+
+    %include "include/util.inc"
+
+    %define SYS_LSTAT 6
+    %define ENOTDIR 20
+    %define ENAMETOOLONG 36
+    %define PATH_CAP 4096
     %define S_IFMT  0xF000
     %define S_IFDIR 0x4000
 
 section .bss
-    stat_buf    resb 160
-    target      resb 4096
-    operands    resq 256
-    nops        resq 1
-    f_flag      resb 1
-    n_flag      resb 1
-    i_flag      resb 1
-    had_err     resb 1
-    promptbuf   resb 1
+    stat_src    resb 160
+    stat_dst    resb 160
+    path        resb PATH_CAP
+    answer      resb 1
+    mode        resb 1
+    into_dir    resb 1
+    status      resb 1
 
-section .data
-    usage_msg   db "mv: need source and destination", WHITESPACE_NL
-    usage_len   equ $ - usage_msg
-    err_pre     db "mv: cannot move '"
-    err_pre_len equ $ - err_pre
-    err_post    db "'", WHITESPACE_NL
-    err_post_len equ $ - err_post
-    prompt_pre  db "mv: overwrite '"
-    prompt_pre_len equ $ - prompt_pre
-    prompt_post db "'? "
-    prompt_post_len equ $ - prompt_post
+section .rodata
+    optstring   db "fin", 0
+    ask_pre     db "mv: overwrite '", 0
+    ask_post    db "'? ", 0
+    same_post   db ": source and destination are the same file", 10, 0
+    again_post  db ": would overwrite a file moved just now", 10, 0
+    prog_colon  db "mv: ", 0
 
 section .text
 global _start
 
 _start:
-    mov     byte [f_flag], 0
-    mov     byte [n_flag], 0
-    mov     byte [i_flag], 0
-    mov     byte [had_err], 0
-    mov     qword [nops], 0
-
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-parse:
-    cmp     r12, 0
-    je      after_parse
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .op
-    cmp     byte [rdi + 1], 0
-    je      .op                         ;lone "-" is an operand
-    lea     rsi, [rdi + 1]
-.oc:
-    movzx   eax, byte [rsi]
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
     test    al, al
-    jz      .nextarg
-    cmp     al, 'f'
-    je      .sf
-    cmp     al, 'n'
-    je      .sn
-    cmp     al, 'i'
-    je      .si
-    inc     rsi
-    jmp     .oc
-.sf:
-    mov     byte [f_flag], 1
-    inc     rsi
-    jmp     .oc
-.sn:
-    mov     byte [n_flag], 1
-    inc     rsi
-    jmp     .oc
-.si:
-    mov     byte [i_flag], 1
-    inc     rsi
-    jmp     .oc
-.op:
-    mov     rcx, [nops]
-    mov     [operands + rcx*8], rdi
-    inc     qword [nops]
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
+    jz      .parsed
+    cmp     al, '?'
+    je      .usage
+    mov     [mode], al
+    jmp     .options
+.parsed:
+    mov     rbx, [opt_argv]
+    mov     rcx, [opt_idx]
+    lea     r12, [rbx + rcx*8]          ;first source
+    mov     rdx, [opt_argc]
+    lea     r13, [rbx + rdx*8 - 8]      ;destination, past the last source
+    cmp     r12, r13
+    jae     .usage
+    mov     r14, r12                    ;current source
+    mov     eax, SYS_STAT
+    mov     rdi, [r13]
+    mov     rsi, stat_dst
+    syscall
+    test    rax, rax
+    js      .missing
+    mov     eax, [stat_dst + 24]
+    and     eax, S_IFMT
+    cmp     eax, S_IFDIR
+    sete    [into_dir]
+    mov     rax, -ENOTDIR
+.missing:
+    cmp     byte [into_dir], 0
+    jne     .source
+    lea     rcx, [r12 + 8]              ;several sources need a directory, or
+    cmp     rcx, r13                    ;each would replace the one before
+    je      .source
+    mov     rdi, [r13]
+    call    warn_errno
+    finish  1
 
-after_parse:
-    cmp     qword [nops], 2
-    jge     .run
-    write   STDERR_FILENO, usage_msg, usage_len
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
+.source:
+    mov     r15, [r13]                  ;where this one goes
+    cmp     byte [into_dir], 0
+    je      .target
+    call    join_path
+    jc      .failed
+    mov     r15, path
+.target:
+    mov     eax, SYS_LSTAT
+    mov     rdi, [r14]
+    mov     rsi, stat_src
     syscall
-.run:
-;dest = operands[nops-1]
-    mov     rax, [nops]
-    dec     rax
-    mov     rbx, [operands + rax*8]     ;dest pointer (kept in rbx)
-;is dest a directory?
-    mov     rdi, rbx
-    mov     rsi, stat_buf
-    mov     rax, SYS_STAT
+    test    rax, rax
+    js      .failed
+    mov     eax, SYS_LSTAT
+    mov     rdi, r15
+    mov     rsi, stat_dst
     syscall
-    xor     r15, r15                    ;dest-is-dir flag
     test    rax, rax
-    js      .loop_init
-    mov     ax, [stat_buf + 24]
-    and     ax, S_IFMT
-    cmp     ax, S_IFDIR
-    jne     .loop_init
-    mov     r15, 1
-.loop_init:
-    xor     r14, r14                    ;source index
-    mov     r13, [nops]
-    dec     r13                         ;number of sources
-.sloop:
-    cmp     r14, r13
-    jge     .done
-    mov     r12, [operands + r14*8]     ;source
-;build target
-    test    r15, r15
-    jz      .plain
-    call    build_dir_target            ;target = dest/basename(source)
-    jmp     .checkdest
-.plain:
-    mov     rdi, rbx                    ;target = dest
-    mov     rsi, target
-    call    copy_str
-.checkdest:
-;-n: skip if target exists
-    cmp     byte [n_flag], 1
-    jne     .checki
-    call    target_exists
-    test    rax, rax
-    jnz     .next
-.checki:
-;-i: prompt if target exists
-    cmp     byte [i_flag], 1
-    jne     .do_rename
-    call    target_exists
-    test    rax, rax
-    jz      .do_rename
-    call    prompt_yes
-    test    rax, rax
-    jz      .next
-.do_rename:
-    mov     rax, SYS_RENAME
-    mov     rdi, r12
-    mov     rsi, target
+    js      .rename
+    cmp     byte [mode], 'n'
+    je      .next
+    mov     rax, [stat_src]             ;same device and inode?
+    cmp     rax, [stat_dst]
+    jne     .different
+    mov     rax, [stat_src + 8]
+    cmp     rax, [stat_dst + 8]
+    je      .same
+.different:
+    call    moved_already
+    je      .again
+    cmp     byte [mode], 'i'
+    jne     .rename
+    call    confirm
+    jne     .next
+.rename:
+    mov     eax, SYS_RENAME
+    mov     rdi, [r14]
+    mov     rsi, r15
     syscall
     test    rax, rax
     jns     .next
-;error
-    mov     byte [had_err], 1
-    write   STDERR_FILENO, err_pre, err_pre_len
-    mov     rsi, r12
-    call    put_cstr_err
-    write   STDERR_FILENO, err_post, err_post_len
+.failed:
+    mov     rdi, [r14]
+    call    warn_errno
+    jmp     .bad
+.same:
+    mov     rbx, same_post
+    jmp     .complain
+.again:
+    mov     rbx, again_post
+.complain:
+    mov     rsi, prog_colon
+    call    err_str
+    mov     rsi, [r14]
+    call    err_str
+    mov     rsi, rbx
+    call    err_str
+.bad:
+    mov     byte [status], 1
 .next:
-    inc     r14
-    jmp     .sloop
-.done:
-    movzx   edi, byte [had_err]
-    mov     rax, SYS_EXIT
-    syscall
+    add     r14, 8
+    cmp     r14, r13
+    jb      .source
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.usage:
+    usage   1, "mv [-fin] SOURCE... DEST"
 
-; build_dir_target: target = dest(rbx) + "/" + basename(r12 source).
-build_dir_target:
-    mov     rdi, rbx
-    mov     rsi, target
-    call    copy_str                    ;rax = length written (excl NUL)
-;ensure a trailing slash
-    test    rax, rax
+; base_name: rdi = path -> rsi, rdx = its last component
+base_name:
+    xor     edx, edx
+.end:
+    cmp     byte [rdi + rdx], 0
+    je      .trim
+    inc     rdx
+    jmp     .end
+.trim:                                  ;ignore trailing slashes
+    cmp     rdx, 1
+    jbe     .start
+    cmp     byte [rdi + rdx - 1], '/'
+    jne     .start
+    dec     rdx
+    jmp     .trim
+.start:
+    lea     rsi, [rdi + rdx]
+    xor     ecx, ecx
+.back:
+    cmp     rsi, rdi
+    je      .out
+    cmp     byte [rsi - 1], '/'
+    je      .out
+    dec     rsi
+    inc     ecx
+    jmp     .back
+.out:
+    mov     edx, ecx
+    ret
+
+; join_path: path = [r13] "/" base name of [r14]. CF and rax = -errno when it
+; does not fit.
+join_path:
+    mov     rdi, [r14]
+    call    base_name
+    mov     r8, [r13]
+    xor     ecx, ecx
+.dir:
+    mov     al, [r8 + rcx]
+    test    al, al
     jz      .slash
-    cmp     byte [target + rax - 1], '/'
-    je      .base
+    mov     [path + rcx], al
+    inc     ecx
+    cmp     ecx, PATH_CAP - 2
+    jb      .dir
+    jmp     .long
 .slash:
-    mov     byte [target + rax], '/'
-    inc     rax
-.base:
-    mov     r10, rax                    ;target write offset (survives strlen_r)
-;compute basename of source r12
-    mov     rdi, r12
-    call    strlen_r                    ;rax = len
-    mov     rcx, rax                    ;len
-.striptrail:
-    cmp     rcx, 1
-    jle     .findslash
-    cmp     byte [r12 + rcx - 1], '/'
-    jne     .findslash
-    dec     rcx
-    jmp     .striptrail
-.findslash:
-    xor     r8, r8                      ;start
-    mov     r9, rcx
-    dec     r9
-.scan:
-    cmp     r9, 0
-    jl      .copybase
-    cmp     byte [r12 + r9], '/'
-    jne     .scandec
-    lea     r8, [r9 + 1]
-    jmp     .copybase
-.scandec:
-    dec     r9
-    jmp     .scan
-.copybase:
-;append source[r8..rcx) to target at the saved offset
-    mov     rdx, r10                    ;target write offset
-.cb:
-    cmp     r8, rcx
-    jge     .cbdone
-    mov     al, [r12 + r8]
-    mov     [target + rdx], al
-    inc     r8
-    inc     rdx
-    jmp     .cb
-.cbdone:
-    mov     byte [target + rdx], 0
+    test    ecx, ecx
+    jz      .name
+    cmp     byte [path + rcx - 1], '/'
+    je      .name
+    mov     byte [path + rcx], '/'
+    inc     ecx
+.name:
+    lea     rax, [rcx + rdx]
+    cmp     rax, PATH_CAP
+    jae     .long
+    lea     rdi, [path + rcx]
+    mov     rcx, rdx
+    rep     movsb
+    mov     byte [rdi], 0
+    clc
+    ret
+.long:
+    mov     rax, -ENAMETOOLONG
+    stc
     ret
 
-; target_exists: rax = 1 if [target] exists.
-target_exists:
-    mov     rdi, target
-    mov     rsi, stat_buf
-    mov     rax, SYS_STAT
+; moved_already: ZF set when a source before this one had the same base name,
+; so that moving this one too would destroy it
+moved_already:
+    push    rbx
+    mov     rbx, r12
+.earlier:
+    cmp     rbx, r14
+    jae     .none
+    mov     rdi, [rbx]
+    call    base_name
+    mov     r8, rsi
+    mov     r9, rdx
+    mov     rdi, [r14]
+    call    base_name
+    add     rbx, 8
+    cmp     rdx, r9
+    jne     .earlier
+    mov     rcx, rdx
+    mov     rdi, r8
+    cmp     al, al
+    repe    cmpsb
+    jne     .earlier
+    pop     rbx
+    ret
+.none:
+    pop     rbx
+    or      eax, 1
+    ret
+
+; confirm: ask about replacing r15; ZF set when the answer starts with y or Y
+confirm:
+    mov     rsi, ask_pre
+    call    err_str
+    mov     rsi, r15
+    call    err_str
+    mov     rsi, ask_post
+    call    err_str
+    push    rbx
+    xor     ebx, ebx                    ;first character of the answer
+.read:
+    xor     eax, eax
+    xor     edi, edi
+    mov     rsi, answer
+    mov     edx, 1
     syscall
     test    rax, rax
-    jns     .yes
-    xor     rax, rax
-    ret
-.yes:
-    mov     rax, 1
-    ret
-
-; prompt_yes: prompt on stderr, read a byte from stdin; rax = 1 if it is y/Y.
-prompt_yes:
-    write   STDERR_FILENO, prompt_pre, prompt_pre_len
-    mov     rsi, target
-    call    put_cstr_err
-    write   STDERR_FILENO, prompt_post, prompt_post_len
-    mov     rax, SYS_READ
-    mov     rdi, STDIN_FILENO
-    mov     rsi, promptbuf
-    mov     rdx, 1
-    syscall
-    test    rax, rax
-    jle     .no
-    movzx   eax, byte [promptbuf]
-    cmp     al, 'y'
-    je      .yes
-    cmp     al, 'Y'
-    je      .yes
-.no:
-    xor     rax, rax
-    ret
-.yes:
-    mov     rax, 1
-    ret
-
-; copy_str: rdi -> rsi, NUL-terminated; rax = length copied (excl NUL).
-copy_str:
-    xor     rax, rax
-.l:
-    mov     cl, [rdi + rax]
-    mov     [rsi + rax], cl
-    test    cl, cl
-    jz      .done
-    inc     rax
-    jmp     .l
-.done:
-    ret
-
-; strlen_r: rdi -> rax length.
-strlen_r:
-    xor     rax, rax
-.l:
-    cmp     byte [rdi + rax], 0
-    je      .done
-    inc     rax
-    jmp     .l
-.done:
-    ret
-
-; put_cstr_err: rsi -> stderr (NUL-terminated).
-put_cstr_err:
-    xor     rdx, rdx
-.l:
-    cmp     byte [rsi + rdx], 0
-    je      .w
-    inc     rdx
-    jmp     .l
-.w:
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    syscall
+    jle     .out
+    movzx   eax, byte [answer]
+    cmp     al, 10
+    je      .out
+    test    ebx, ebx
+    jnz     .read
+    mov     ebx, eax
+    jmp     .read
+.out:
+    or      ebx, 0x20
+    cmp     ebx, 'y'
+    pop     rbx
     ret
