@@ -1,107 +1,108 @@
-; src/m4.asm
+; src/m4.asm -- m4(1): a small macro processor.
+; Usage: m4 [FILE...]   (no FILE or "-" = stdin)
+;
+; Handles define, undefine, ifdef and dnl, and replaces the name of a macro by
+; its text. Input, names and texts can have any size. Arguments of macros,
+; scanning a replacement again, quotes outside of the arguments of these four,
+; and the other builtins are not implemented.
 
     %include "include/sysdefs.inc"
 
-    %define INPUT_SIZE 65536
-    %define OUTPUT_SIZE 65536
-    %define MACRO_COUNT 64
-    %define NAME_SIZE 64
-    %define VALUE_SIZE 1024
+    %define PROG "m4"
+
+    %include "include/util.inc"
+    %include "include/slurp.inc"
+
+    %define MACRO_COUNT (1 << 20)
 
 section .bss
-    input_buf   resb INPUT_SIZE
-    output_buf  resb OUTPUT_SIZE
-    arg1_buf    resb NAME_SIZE
-    arg2_buf    resb VALUE_SIZE
-    arg3_buf    resb VALUE_SIZE
-    names       resb MACRO_COUNT * NAME_SIZE
-    values      resb MACRO_COUNT * VALUE_SIZE
-    val_lens    resq MACRO_COUNT
-    used        resb MACRO_COUNT
-    input_len   resq 1
-    out_pos     resq 1
+    arg1_buf    resq 1                  ;each as large as the file
+    arg2_buf    resq 1
+    arg3_buf    resq 1
+    arg_cap     resq 1
+    names       resq MACRO_COUNT        ;length, then the name; 0 when unused
+    values      resq MACRO_COUNT        ;length, then the text
+    store_next  resq 1                  ;memory for those
+    store_left  resq 1
+    name_hash   resd MACRO_COUNT
+    macros      resq 1
+    status      resb 1
 
-section .data
-    usage_msg   db "Usage: m4 [FILE...]", 10
-    usage_len   equ $ - usage_msg
-    open_msg    db "m4: cannot open file", 10
-    open_len    equ $ - open_msg
+section .rodata
+    s_dash      db "-", 0
+    no_options  db 0
 
 section .text
 global _start
 
 _start:
-    mov         qword [out_pos], 0
-    pop         r12                     ;argc
-    pop         rbx                     ;argv[0]
-    dec         r12
-    cmp         r12, 0
-    je          .stdin
-
-.files:
-    cmp         r12, 0
-    je          .done
-    pop         rdi
-    call        process_file
-    dec         r12
-    jmp         .files
-
-.stdin:
-    mov         rdi, STDIN_FILENO
-    call        read_fd
-    mov         r13, input_buf
-    mov         r14, input_buf
-    add         r14, [input_len]
-    call        process_input
-
-.done:
-    call        flush_output
-    exit        0
+    args_init
+    mov     rdi, no_options
+    call    getopt
+    cmp     al, '?'
+    je      .usage
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, s_dash
+.file:
+    mov     rdi, rax
+    call    process_file
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.usage:
+    usage   1, "m4 [FILE...]"
 
 process_file:
-    mov         rax, SYS_OPEN
-    mov         rsi, O_RDONLY
-    xor         rdx, rdx
-    syscall
-    cmp         rax, 0
-    jl          .open_error
-    mov         r15, rax
-    mov         rdi, r15
-    call        read_fd
-    mov         rax, SYS_CLOSE
-    mov         rdi, r15
-    syscall
-    mov         r13, input_buf
-    mov         r14, input_buf
-    add         r14, [input_len]
-    push        r12
-    call        process_input
-    pop         r12
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    call    open_in
+    jc      .failed
+    mov     r15, rax
+    mov     rdi, rax
+    call    slurp
+    mov     r13, rax
+    lea     r14, [rax + rdx]
+    mov     rdi, r15
+    call    close_in
+    mov     rax, [slurp_err]
+    test    rax, rax
+    jz      .read
+    mov     rdi, r12
+    call    warn_errno
+    mov     byte [status], 1
+.read:
+    mov     rax, r14
+    sub     rax, r13
+    inc     rax
+    cmp     rax, [arg_cap]
+    jbe     .process
+    mov     r12, rax
+    mov     [arg_cap], rax
+    lea     rdi, [r12 + r12*2]
+    call    xalloc
+    mov     [arg1_buf], rax
+    add     rax, r12
+    mov     [arg2_buf], rax
+    add     rax, r12
+    mov     [arg3_buf], rax
+.process:
+    call    process_input
+    jmp     .out
+.failed:
+    mov     byte [status], 1
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
     ret
-.open_error:
-    write       STDERR_FILENO, open_msg, open_len
-    exit        1
-
-read_fd:
-    xor         rbx, rbx
-.read_loop:
-    mov         rax, SYS_READ
-    mov         rsi, input_buf
-    add         rsi, rbx
-    mov         rdx, INPUT_SIZE
-    sub         rdx, rbx
-    syscall
-    cmp         rax, 0
-    jl          .read_error
-    je          .done
-    add         rbx, rax
-    cmp         rbx, INPUT_SIZE
-    jl          .read_loop
-.done:
-    mov         [input_len], rbx
-    ret
-.read_error:
-    exit        1
 
 process_input:
 .loop:
@@ -185,9 +186,9 @@ process_input:
     je          .emit_token
     mov         rbx, rax
     mov         rax, rbx
-    imul        rax, VALUE_SIZE
-    lea         rsi, [values + rax]
-    mov         rdx, [val_lens + rbx * 8]
+    mov         rsi, [values + rax * 8]
+    mov         rdx, [rsi]
+    add         rsi, 8
     call        emit_bytes
     add         r13, r12
     jmp         .loop
@@ -224,8 +225,7 @@ try_parse_define:
     cmp         byte [r15], '('
     jne         .fail
     inc         r15
-    mov         rdi, arg1_buf
-    mov         rcx, NAME_SIZE - 1
+    mov         rdi, [arg1_buf]
     call        parse_arg
     cmp         rax, 0
     je          .fail
@@ -236,8 +236,7 @@ try_parse_define:
     cmp         byte [r15], ','
     jne         .fail
     inc         r15
-    mov         rdi, arg2_buf
-    mov         rcx, VALUE_SIZE - 1
+    mov         rdi, [arg2_buf]
     call        parse_arg
     mov         rbx, rax
     call        skip_blanks
@@ -246,9 +245,9 @@ try_parse_define:
     cmp         byte [r15], ')'
     jne         .fail
     inc         r15
-    mov         rsi, arg1_buf
+    mov         rsi, [arg1_buf]
     mov         rdx, r12
-    mov         rdi, arg2_buf
+    mov         rdi, [arg2_buf]
     mov         rcx, rbx
     call        define_macro
     mov         r13, r15
@@ -270,8 +269,7 @@ try_parse_undefine:
     cmp         byte [r15], '('
     jne         .fail
     inc         r15
-    mov         rdi, arg1_buf
-    mov         rcx, NAME_SIZE - 1
+    mov         rdi, [arg1_buf]
     call        parse_arg
     cmp         rax, 0
     je          .fail
@@ -282,7 +280,7 @@ try_parse_undefine:
     cmp         byte [r15], ')'
     jne         .fail
     inc         r15
-    mov         rsi, arg1_buf
+    mov         rsi, [arg1_buf]
     mov         rdx, r12
     call        undef_macro
     mov         r13, r15
@@ -304,8 +302,7 @@ try_parse_ifdef:
     cmp         byte [r15], '('
     jne         .fail
     inc         r15
-    mov         rdi, arg1_buf
-    mov         rcx, NAME_SIZE - 1
+    mov         rdi, [arg1_buf]
     call        parse_arg
     cmp         rax, 0
     je          .fail
@@ -316,8 +313,7 @@ try_parse_ifdef:
     cmp         byte [r15], ','
     jne         .fail
     inc         r15
-    mov         rdi, arg2_buf
-    mov         rcx, VALUE_SIZE - 1
+    mov         rdi, [arg2_buf]
     call        parse_arg
     mov         rbx, rax                ;true length
     call        skip_blanks
@@ -328,8 +324,7 @@ try_parse_ifdef:
     jne         .need_close
     inc         r15
     push        rbx
-    mov         rdi, arg3_buf
-    mov         rcx, VALUE_SIZE - 1
+    mov         rdi, [arg3_buf]
     call        parse_arg
     mov         r8, rax
     pop         rbx
@@ -340,19 +335,19 @@ try_parse_ifdef:
     cmp         byte [r15], ')'
     jne         .fail
     inc         r15
-    mov         rsi, arg1_buf
+    mov         rsi, [arg1_buf]
     mov         rdx, r12
     call        find_macro
     cmp         rax, -1
     je          .emit_false
-    mov         rsi, arg2_buf
+    mov         rsi, [arg2_buf]
     mov         rdx, rbx
     call        emit_bytes
     jmp         .ok
 .emit_false:
     cmp         r8, 0
     je          .ok
-    mov         rsi, arg3_buf
+    mov         rsi, [arg3_buf]
     mov         rdx, r8
     call        emit_bytes
 .ok:
@@ -383,7 +378,7 @@ skip_blanks:
 .done:
     ret
 
-; r15 input pointer, rdi destination, rcx max bytes. Returns length in rax.
+; r15 input pointer, rdi destination. Returns length in rax.
 parse_arg:
     push        rbx
     push        rdi
@@ -401,11 +396,8 @@ parse_arg:
     je          .done
     cmp         al, ')'
     je          .done
-    cmp         rbx, rcx
-    jae         .advance_unquoted
     mov         [rdi + rbx], al
     inc         rbx
-.advance_unquoted:
     inc         r15
     jmp         .unquoted
 .quoted:
@@ -416,11 +408,8 @@ parse_arg:
     mov         al, [r15]
     cmp         al, 39
     je          .end_quote
-    cmp         rbx, rcx
-    jae         .advance_quoted
     mov         [rdi + rbx], al
     inc         rbx
-.advance_quoted:
     inc         r15
     jmp         .quoted_loop
 .end_quote:
@@ -503,42 +492,53 @@ memeq_const:
     xor         rax, rax
     ret
 
+; find_macro: rax = the number of the macro with the name of rdx bytes at rsi,
+; or -1. Keeps the others, but r9 = the hash of the name and r10 = where it
+; would go.
 find_macro:
     push        rbx
     push        rcx
     push        rdi
     push        rsi
     push        rdx
-    xor         rbx, rbx
-.outer:
-    cmp         rbx, MACRO_COUNT
-    jae         .not_found
-    cmp         byte [used + rbx], 1
-    jne         .next
-    mov         rax, rbx
-    imul        rax, NAME_SIZE
-    lea         rdi, [names + rax]
-    mov         rcx, 0
-.compare:
+    mov         r9d, 5381
+    xor         ecx, ecx
+.hash:
     cmp         rcx, rdx
-    jae         .check_end
-    mov         al, [rsi + rcx]
-    cmp         al, [rdi + rcx]
-    jne         .next
+    jae         .hashed
+    movzx       eax, byte [rsi + rcx]
+    imul        r9d, r9d, 33
+    xor         r9d, eax
     inc         rcx
-    jmp         .compare
-.check_end:
-    cmp         byte [rdi + rcx], 0
+    jmp         .hash
+.hashed:
+    mov         ebx, r9d
+.probe:
+    and         ebx, MACRO_COUNT - 1
+    mov         rdi, [names + rbx * 8]
+    test        rdi, rdi
+    jz          .not_found
+    cmp         [name_hash + rbx * 4], r9d
+    jne         .next
+    cmp         [rdi], rdx
+    jne         .next
+    push        rsi
+    add         rdi, 8
+    mov         rcx, rdx
+    repe        cmpsb
+    pop         rsi
     je          .found
 .next:
-    inc         rbx
-    jmp         .outer
+    inc         ebx
+    jmp         .probe
 .found:
     mov         rax, rbx
-    jmp         .restore
+    cmp         qword [values + rbx * 8], 0
+    jne         .restore                ;0 when it was undefined
 .not_found:
     mov         rax, -1
 .restore:
+    mov         r10, rbx
     pop         rdx
     pop         rsi
     pop         rdi
@@ -546,70 +546,65 @@ find_macro:
     pop         rbx
     ret
 
+; define_macro: the name of rdx bytes at rsi stands for the rcx bytes at rdi
 define_macro:
-; rsi=name, rdx=name_len, rdi=value, rcx=value_len
     push        rbx
-    push        r8
-    push        r9
-    push        r10
-    push        rsi
-    push        rdx
+    push        rbp
+    push        r12
+    push        r13
+    mov         r12, rdi
+    mov         r13, rcx
     call        find_macro
-    cmp         rax, -1
-    jne         .have_slot
-    xor         rbx, rbx
-.find_free:
-    cmp         rbx, MACRO_COUNT
-    jae         .done
-    cmp         byte [used + rbx], 0
-    je          .free
-    inc         rbx
-    jmp         .find_free
-.free:
-    mov         rax, rbx
-.have_slot:
-    mov         rbx, rax
-    mov         byte [used + rbx], 1
-    pop         rdx
-    pop         rsi
-    mov         r8, rbx
-    imul        r8, NAME_SIZE
-    lea         r9, [names + r8]
-    xor         r10, r10
-.copy_name:
-    cmp         r10, rdx
-    jae         .name_done
-    cmp         r10, NAME_SIZE - 1
-    jae         .name_done
-    mov         al, [rsi + r10]
-    mov         [r9 + r10], al
-    inc         r10
-    jmp         .copy_name
-.name_done:
-    mov         byte [r9 + r10], 0
-    mov         r8, rbx
-    imul        r8, VALUE_SIZE
-    lea         r9, [values + r8]
-    xor         r10, r10
-.copy_value:
-    cmp         r10, rcx
-    jae         .value_done
-    cmp         r10, VALUE_SIZE - 1
-    jae         .value_done
-    mov         al, [rdi + r10]
-    mov         [r9 + r10], al
-    inc         r10
-    jmp         .copy_value
-.value_done:
-    mov         [val_lens + rbx * 8], r10
-    jmp         .finish
-.done:
-    pop         rdx
-    pop         rsi
-.finish:
-    pop         r10
-    pop         r9
-    pop         r8
+    mov         rbx, r10
+    cmp         qword [names + rbx * 8], 0
+    jne         .named
+    inc         qword [macros]
+    cmp         qword [macros], MACRO_COUNT / 2
+    ja          .many
+    mov         [name_hash + rbx * 4], r9d
+    mov         rdi, rsi
+    mov         rcx, rdx
+    call        store
+    mov         [names + rbx * 8], rax
+.named:
+    mov         rdi, r12
+    mov         rcx, r13
+    call        store
+    mov         [values + rbx * 8], rax
+    pop         r13
+    pop         r12
+    pop         rbp
+    pop         rbx
+    ret
+.many:
+    die         1, "too many macros"
+
+; store: rax = a copy of the rcx bytes at rdi, after their number
+store:
+    push        rbx
+    push        r12
+    mov         rbx, rdi
+    mov         r12, rcx
+    lea         rdi, [rcx + 15]
+    and         rdi, -8
+    cmp         rdi, [store_left]
+    jbe         .room
+    push        rdi
+    add         rdi, 1 << 20
+    mov         [store_left], rdi
+    call        xalloc
+    mov         [store_next], rax
+    pop         rdi
+.room:
+    mov         rax, [store_next]
+    add         [store_next], rdi
+    sub         [store_left], rdi
+    mov         [rax], r12
+    lea         rdi, [rax + 8]
+    mov         rsi, rbx
+    mov         rcx, r12
+    rep         movsb
+    pop         r12
     pop         rbx
     ret
 
@@ -617,51 +612,15 @@ undef_macro:
     call        find_macro
     cmp         rax, -1
     je          .done
-    mov         byte [used + rax], 0
+    mov         qword [values + rax * 8], 0
 .done:
     ret
 
 emit_char:
-    mov         cl, al
-    mov         rax, [out_pos]
-    cmp         rax, OUTPUT_SIZE
-    jb          .store
-    push        rcx
-    call        flush_output
-    pop         rcx
-    xor         rax, rax
-.store:
-    mov         [output_buf + rax], cl
-    inc         rax
-    mov         [out_pos], rax
-    ret
+    jmp         out_byte
 
 emit_bytes:
-    push        rbx
-    xor         rbx, rbx
-.loop:
-    cmp         rbx, rdx
-    jae         .done
-    mov         al, [rsi + rbx]
-    push        rsi
     push        rdx
-    call        emit_char
+    call        out_buf
     pop         rdx
-    pop         rsi
-    inc         rbx
-    jmp         .loop
-.done:
-    pop         rbx
-    ret
-
-flush_output:
-    mov         rdx, [out_pos]
-    cmp         rdx, 0
-    je          .done
-    mov         rax, SYS_WRITE
-    mov         rdi, STDOUT_FILENO
-    mov         rsi, output_buf
-    syscall
-    mov         qword [out_pos], 0
-.done:
     ret
