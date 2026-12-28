@@ -83,7 +83,7 @@ keywords:
 ; and those that mean nothing now
     db "options", 0, 0, 0, "color", 0, 0, 0, "eightbit", 0, 0, 0, 0
 database:
-    incbin  "include/dircolors.txt"
+    incbin  "include/dircolors.db"
 database_end:
 
 section .text
