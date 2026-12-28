@@ -1,92 +1,60 @@
-; src/newgrp.asm
+; src/newgrp.asm -- newgrp(1): start a shell, or a command, in another group.
+; Usage: newgrp GROUP [COMMAND [ARG...]]
+; GROUP is a group name or number. This is not a setuid program, so the group
+; has to be one the kernel already lets the caller switch to.
 
     %include "include/sysdefs.inc"
 
-section .bss
-    env_ptr     resq 1
+    %define PROG "newgrp"
 
-section .data
-usage_msg       db "Usage: newgrp GROUP [COMMAND...]", 10
-    usage_len       equ $ - usage_msg
-setgid_fail_msg db "Error: setgid failed", 10
-    setgid_fail_len equ $ - setgid_fail_msg
-exec_fail_msg   db "Error: execve failed", 10
-    exec_fail_len   equ $ - exec_fail_msg
+    %include "include/util.inc"
+    %include "include/accounts.inc"
+    %include "include/shellcmd.inc"
+
+section .rodata
+    no_group    db ": no such group", 10, 0
 
 section .text
 global _start
 
 _start:
-    pop r10                             ;argc
-    cmp r10, 2
-    jl usage_error
-
-    mov rbx, rsp                        ;argv pointer
-    lea r11, [rbx + r10*8 + 8]
-    mov [env_ptr], r11                  ;save envp
-
-    mov rdi, [rbx + 8]                  ;argv[1] = group
-    call parse_group
-    mov edi, eax                        ;gid
-
-    mov rax, SYS_SETGID
+    args_init
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+    mov     rbx, rax
+    mov     rdi, rax
+    call    group_id
+    jc      .unknown
+    mov     rdi, rax
+    mov     eax, SYS_SETGID
     syscall
-    test rax, rax
-    js setgid_error
-
-    cmp r10, 2
-    jg exec_command
-
-    mov rdi, __shell_prefix
-    mov rsi, [env_ptr]
-    call __find_env
-    test rax, rax
-    jnz .have_shell
-    mov rax, __default_shell
-.have_shell:
-    sub rsp, 24                         ;space for argv[0], NULL
-    mov [rsp], rax
-    mov qword [rsp+8], 0
-    mov rdi, rax
-    mov rsi, rsp
-    mov rdx, [env_ptr]
-    call __path_execve
-    jmp exec_error
-
-exec_command:
-    add rbx, 16                         ;skip argv[0] and group
-    mov rsi, rbx                        ;argv array for command
-    mov rdi, [rbx]                      ;command path
-    mov rdx, [env_ptr]
-    call __path_execve
-    jmp exec_error
-
-usage_error:
-    write STDOUT_FILENO, usage_msg, usage_len
-    exit 1
-
-setgid_error:
-    write STDERR_FILENO, setgid_fail_msg, setgid_fail_len
-    exit 1
-
-exec_error:
-    write STDERR_FILENO, exec_fail_msg, exec_fail_len
-    exit 1
-
-parse_group:
-    xor rax, rax
-    xor rcx, rcx
-
-.parse_loop:
-    mov cl, byte [rdi]
-    cmp cl, 0
-    je .done
-    sub cl, '0'
-    cmp cl, 9
-    ja .done
-    imul rax, rax, 10
-    add rax, rcx
-    inc rdi
-    jmp .parse_loop
-.done:
-    ret
+    test    rax, rax
+    js      .fail
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .shell
+    mov     rax, [opt_argv]
+    lea     rdi, [rax + rcx*8]
+    jmp     exec_or_die
+.shell:
+    call    find_shell
+    mov     [shell_argv], rax
+    mov     rdi, shell_argv
+    jmp     exec_or_die
+.unknown:
+    mov     rsi, util_prog
+    call    err_str
+    mov     rsi, util_colon
+    call    err_str
+    mov     rsi, rbx
+    call    err_str
+    mov     rsi, no_group
+    call    err_str
+    finish  1
+.fail:
+    mov     rdi, rbx
+    call    warn_errno
+    finish  1
+.usage:
+    usage   1, "newgrp GROUP [COMMAND [ARG...]]"

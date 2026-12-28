@@ -12,7 +12,7 @@ section .data
     hdr2_len    equ $ - hdr2
     nl          db WHITESPACE_NL
     stdin_name  db "standard input", 0
-open_err    db "head: cannot open file", WHITESPACE_NL
+    open_err    db "head: cannot open file", WHITESPACE_NL
     open_err_len equ $ - open_err
 
 section .bss

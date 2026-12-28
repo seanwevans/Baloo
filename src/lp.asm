@@ -1,128 +1,94 @@
-; src/lp.asm
+; src/lp.asm -- lp(1): send files to a printer.
+; Usage: lp [FILE...]
+;
+; The data goes to the first line printer device that opens. With none, that
+; is reported and it goes to standard output instead. "-", or no operand, is
+; standard input.
 
     %include "include/sysdefs.inc"
 
-section .bss
-    buffer      resb 4096               ;buffer for reading
-    buffer_size equ 4096
-    printer_fd  resq 1
+    %define PROG "lp"
 
-section .data
-    printer_dev1 db "/dev/usb/lp0", 0
-    printer_dev2 db "/dev/lp0", 0
-printer_err  db "lp: cannot open printer", WHITESPACE_NL
-    printer_err_len equ $ - printer_err
+    %include "include/util.inc"
+
+    %define BUFFER_SIZE 65536
+
+section .bss
+    buffer      resb BUFFER_SIZE
+
+section .rodata
+    optstring   db 0
+    dash        db "-", 0
+    devices     db "/dev/usb/lp0", 0, "/dev/lp0", 0, 0
 
 section .text
 global _start
-global open_printer
-global send_fd
 
 _start:
-    pop         r12                     ;argc
-    mov         rbx, rsp                ;argv pointer
-    dec         r12                     ;skip program name
-
-    call        open_printer
-
-    cmp         r12, 0
-    je          .stdin
-
-.arg_loop:
-    cmp         r12, 0
-    je          .done
-    mov         rdi, [rbx]              ;filename pointer
-    add         rbx, 8
-    push        rbx
-    push        r12
-    mov         rax, SYS_OPEN
-    mov         rsi, O_RDONLY
-    xor         rdx, rdx
+    args_init
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jnz     .usage
+    mov     rbx, devices
+.device:
+    mov     eax, SYS_OPEN
+    mov     rdi, rbx
+    mov     esi, O_WRONLY
+    xor     edx, edx
     syscall
-    cmp         rax, 0
-    jl          .file_error
-    mov         rdi, rax
-    call        send_fd
-    mov         rax, SYS_CLOSE
-    mov         rdi, rdi                ;fd already in rdi
+    mov     r13, rax                    ;printer
+    test    rax, rax
+    jns     .ready
+.skip:
+    inc     rbx
+    cmp     byte [rbx - 1], 0
+    jne     .skip
+    cmp     byte [rbx], 0
+    jne     .device
+    warnx   "cannot open printer"
+    mov     r13d, STDOUT_FILENO
+.ready:
+    xor     r14d, r14d                  ;exit status
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
+.file:
+    mov     r12, rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
+    mov     rbx, rax
+.copy:
+    xor     eax, eax
+    mov     rdi, rbx
+    mov     rsi, buffer
+    mov     edx, BUFFER_SIZE
     syscall
-    pop         r12
-    pop         rbx
-    dec         r12
-    jmp         .arg_loop
-
-.stdin:
-    mov         rdi, STDIN_FILENO
-    call        send_fd
-
-.done:
-    mov         rax, [printer_fd]
-    cmp         rax, STDOUT_FILENO
-    je          .exit
-    mov         rdi, rax
-    mov         rax, SYS_CLOSE
-    syscall
-.exit:
-    exit        0
-
-.file_error:
-    pop         r12
-    pop         rbx
-    exit        1
-
-; ------------------------------------------------------------
-; open_printer: open printer device, store fd in printer_fd
-; ------------------------------------------------------------
-open_printer:
-    mov         rax, SYS_OPEN
-    mov         rdi, printer_dev1
-    mov         rsi, O_WRONLY
-    xor         rdx, rdx
-    syscall
-    cmp         rax, 0
-    jl          .try_alt
-    mov         [printer_fd], rax
-    ret
-
-.try_alt:
-    mov         rax, SYS_OPEN
-    mov         rdi, printer_dev2
-    mov         rsi, O_WRONLY
-    xor         rdx, rdx
-    syscall
-    cmp         rax, 0
-    jl          .fail
-    mov         [printer_fd], rax
-    ret
-
-.fail:
-    write       STDERR_FILENO, printer_err, printer_err_len
-    mov         qword [printer_fd], STDOUT_FILENO
-    ret
-
-; ------------------------------------------------------------
-; send_fd: copy from fd in rdi to printer_fd
-; ------------------------------------------------------------
-send_fd:
-    push        rdi
-    mov         r15, [printer_fd]
-
-.read_loop:
-    mov         rax, SYS_READ
-    pop         rdi
-    push        rdi
-    mov         rsi, buffer
-    mov         rdx, buffer_size
-    syscall
-    cmp         rax, 0
-    jle         .done
-    mov         rdx, rax
-    mov         rax, SYS_WRITE
-    mov         rdi, r15
-    mov         rsi, buffer
-    syscall
-    jmp         .read_loop
-
-.done:
-    pop         rdi
-    ret
+    test    rax, rax
+    jz      .eof
+    js      .unreadable
+    mov     rdi, r13
+    mov     rsi, buffer
+    mov     rdx, rax
+    call    write_all
+    jnc     .copy
+    jmp     out_failed
+.unreadable:
+    mov     rdi, r12
+    call    warn_errno
+    mov     r14d, 1
+.eof:
+    mov     rdi, rbx
+    call    close_in
+    jmp     .next
+.failed:
+    mov     r14d, 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    finish  r14
+.usage:
+    usage   1, "lp [FILE...]"

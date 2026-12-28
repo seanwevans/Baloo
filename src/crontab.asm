@@ -9,9 +9,9 @@ section .bss
 section .data
     home_key     db "HOME", 0
     spool_suffix db "/.baloo_crontab", 0
-usage_msg    db "Usage: crontab [-l|-r|FILE|-]", WHITESPACE_NL
+    usage_msg    db "Usage: crontab [-l|-r|FILE|-]", WHITESPACE_NL
     usage_len    equ $ - usage_msg
-remove_err_msg db "Error: Could not remove crontab", WHITESPACE_NL
+    remove_err_msg db "Error: Could not remove crontab", WHITESPACE_NL
     remove_err_len equ $ - remove_err_msg
 
 section .text

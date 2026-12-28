@@ -39,14 +39,14 @@ section .bss
     promptbuf   resb 1
 
 section .data
-err_args    db "cp: need source and destination", WHITESPACE_NL
+    err_args    db "cp: need source and destination", WHITESPACE_NL
     err_args_len equ $ - err_args
-err_dir     db "cp: -r needed to copy a directory", WHITESPACE_NL
+    err_dir     db "cp: -r needed to copy a directory", WHITESPACE_NL
     err_dir_len equ $ - err_dir
-err_gen     db "cp: cannot copy file", WHITESPACE_NL
+    err_gen     db "cp: cannot copy file", WHITESPACE_NL
     err_gen_len equ $ - err_gen
     dashparents db "--parents", 0
-prompt_pre  db "cp: overwrite '"
+    prompt_pre  db "cp: overwrite '"
     prompt_pre_len equ $ - prompt_pre
     prompt_post db "'? "
     prompt_post_len equ $ - prompt_post
@@ -185,7 +185,7 @@ after_parse:
 .run:
     cmp     qword [tdir], 0
     je      .no_tdir
-mov     r15, [tdir]                 ;-t DIR: all operands are sources
+    mov     r15, [tdir]                 ;-t DIR: all operands are sources
     mov     r13, [nops]
     mov     r14, 1
     jmp     .loop

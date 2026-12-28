@@ -8,11 +8,11 @@
     %define NAME_MAX 255
 
 section .data
-err_missing db "pathchk: missing operand", 10
+    err_missing db "pathchk: missing operand", 10
     err_missing_len equ $ - err_missing
-err_empty   db "pathchk: empty file name", 10
+    err_empty   db "pathchk: empty file name", 10
     err_empty_len equ $ - err_empty
-err_long    db "pathchk: name too long", 10
+    err_long    db "pathchk: name too long", 10
     err_long_len equ $ - err_long
 
 section .text

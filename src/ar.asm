@@ -14,9 +14,9 @@ section .data
     magic       db '!<arch>', 10
     magic_len   equ $ - magic
     nl          db WHITESPACE_NL
-usage_msg   db "Usage: ar t ARCHIVE", 10
+    usage_msg   db "Usage: ar t ARCHIVE", 10
     usage_len   equ $ - usage_msg
-invalid_msg db "ar: invalid archive", 10
+    invalid_msg db "ar: invalid archive", 10
     invalid_len equ $ - invalid_msg
 
 section .text

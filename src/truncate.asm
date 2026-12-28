@@ -10,9 +10,9 @@ section .bss
     statbuf     resb 160
 
 section .data
-usage_msg   db "Usage: truncate -s <size> <file>", 10
+    usage_msg   db "Usage: truncate -s <size> <file>", 10
     usage_len   equ $ - usage_msg
-error_msg   db "truncate: could not truncate file", 10
+    error_msg   db "truncate: could not truncate file", 10
     error_len   equ $ - error_msg
 
 section .text

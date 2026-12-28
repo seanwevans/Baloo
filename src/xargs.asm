@@ -62,16 +62,16 @@ section .bss
 
 section .data
     default_cmd db "echo", 0
-usage_msg   db "Usage: xargs [-0rt] [-a FILE] [-n MAX] [-s SIZE] "
+    usage_msg   db "Usage: xargs [-0rt] [-a FILE] [-n MAX] [-s SIZE] "
     db "[-E EOFSTR] [-P PROCS] [COMMAND...]", 10
     usage_len   equ $ - usage_msg
-toolong_msg db "xargs: argument line too long", 10
+    toolong_msg db "xargs: argument line too long", 10
     toolong_len equ $ - toolong_msg
-openfail    db "xargs: cannot open input file", 10
+    openfail    db "xargs: cannot open input file", 10
     openfail_len equ $ - openfail
-abort_pre   db "xargs: "
+    abort_pre   db "xargs: "
     abort_pre_len equ $ - abort_pre
-abort_post  db ": exited with status 255; aborting", 10
+    abort_post  db ": exited with status 255; aborting", 10
     abort_post_len equ $ - abort_post
     l_slotvar   db "--process-slot-var", 0
     l_norun     db "--no-run-if-empty", 0
@@ -153,7 +153,7 @@ parse:
     cmp     al, 't'
     je      .f_trace
     cmp     al, 'x'
-je      .flag                       ;-x is implied: we always split
+    je      .flag                       ;-x is implied: we always split
     cmp     al, 'a'
     je      .f_a
     cmp     al, 'n'
@@ -427,7 +427,7 @@ input_done:
     cmp     byte [ran_any], 0
     jne     .wait
     cmp     byte [opt_norun], 0
-jne     .wait                       ;-r: nothing to do with no input
+    jne     .wait                       ;-r: nothing to do with no input
 .flush:
     call    run_batch
 .wait:
@@ -901,7 +901,7 @@ exec_path:
     je      .out
     mov     rdi, path_buf
     mov     rbx, rdi
-cmp     al, ':'
+    cmp     al, ':'
     jne     .copydir
     mov     byte [rbx], '.'
     inc     rbx
@@ -910,7 +910,7 @@ cmp     al, ':'
     mov     al, [r12]
     test    al, al
     je      .enddir
-cmp     al, ':'
+    cmp     al, ':'
     je      .enddir
     mov     [rbx], al
     inc     rbx
@@ -954,7 +954,7 @@ cmp     al, ':'
     syscall
 .nextdir:
     mov     al, [r12]
-cmp     al, ':'
+    cmp     al, ':'
     jne     .dir
     inc     r12
     jmp     .dir

@@ -3,9 +3,9 @@
     %include "include/sysdefs.inc"
 
 section .data
-usage_msg   db "Usage: chcon CONTEXT FILE", 10
+    usage_msg   db "Usage: chcon CONTEXT FILE", 10
     usage_len   equ $ - usage_msg
-fail_msg    db "chcon: setxattr failed", 10
+    fail_msg    db "chcon: setxattr failed", 10
     fail_len    equ $ - fail_msg
     attr_name   db "security.selinux", 0
 

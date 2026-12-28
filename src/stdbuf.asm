@@ -1,231 +1,216 @@
-; src/stdbuf.asm
+; src/stdbuf.asm -- stdbuf(1): run a command with other stdio buffering.
+; Usage: stdbuf [-i MODE] [-o MODE] [-e MODE] COMMAND [ARG...]
+; MODE is 0 (unbuffered), L (line buffered, not for -i) or a size in bytes with
+; an optional K, M or G.
+;
+; Buffering happens inside the command's C library, so it takes code in that
+; process to change it. As coreutils does, the modes are passed in _STDBUF_I,
+; _STDBUF_O and _STDBUF_E for coreutils' own libstdbuf.so, which is preloaded
+; when it is installed. Without it, the command runs with its usual buffering.
 
     %include "include/sysdefs.inc"
 
-section .bss
-    buf_i      resb 64
-    buf_o      resb 64
-    buf_e      resb 64
+    %define PROG "stdbuf"
 
-section .data
-usage_msg  db "Usage: stdbuf [-i MODE] [-o MODE] [-e MODE] COMMAND [ARGS...]", 10
-    usage_len  equ $ - usage_msg
-    prefix_i   db "_STDBUF_I="
-    prefix_i_len equ $ - prefix_i
-    prefix_o   db "_STDBUF_O="
-    prefix_o_len equ $ - prefix_o
-    prefix_e   db "_STDBUF_E="
-    prefix_e_len equ $ - prefix_e
+    %include "include/util.inc"
+
+    %define VAR_CAP 48
+
+section .bss
+    var_i       resb VAR_CAP            ;"_STDBUF_I=MODE"
+    var_o       resb VAR_CAP
+    var_e       resb VAR_CAP
+
+section .rodata
+    optstring   db "i:o:e:", 0
+    preload_1   db "LD_PRELOAD=/usr/libexec/coreutils/libstdbuf.so", 0
+    preload_2   db "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/coreutils/libstdbuf.so", 0
+    preload_3   db "LD_PRELOAD=/usr/lib/coreutils/libstdbuf.so", 0
+    preload_4   db "LD_PRELOAD=/usr/lib64/coreutils/libstdbuf.so", 0
+    align 8
+    preloads    dq preload_1, preload_2, preload_3, preload_4, 0
+    ldp_key     db "LD_PRELOAD=", 0
+    ldp_keylen  equ $ - ldp_key - 1
 
 section .text
 global _start
 
-;-----------------------------------------------------
 _start:
-    pop     rbx                         ;argc
-    mov     r12, rsp                    ;argv pointer
-    lea     r13, [r12 + rbx*8 + 8]      ;envp pointer
-    cmp     rbx, 2
-    jl      show_usage
-
-    mov     r14, 0                      ;ptr for _STDBUF_I
-    mov     r15, 0                      ;ptr for _STDBUF_O
-    xor     r10, r10                    ;ptr for _STDBUF_E (use r10)
-
-    add     r12, 8                      ;skip program name
-    dec     rbx                         ;remaining args
-
-parse_opts:
-    cmp     rbx, 0
-    je      need_command
-
-    mov     rdi, [r12]
-    cmp     byte [rdi], '-'
-    jne     need_command
-
-    mov     al, [rdi+1]
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    mov     rdi, var_i
+    mov     dl, 'I'
     cmp     al, 'i'
-    je      handle_i
+    je      .set
+    mov     rdi, var_o
+    mov     dl, 'O'
     cmp     al, 'o'
-    je      handle_o
+    je      .set
+    mov     rdi, var_e
+    mov     dl, 'E'
     cmp     al, 'e'
-    je      handle_e
-    jmp     need_command
+    jne     .usage
+.set:
+    mov     rax, "_STDBUF_"
+    mov     [rdi], rax
+    mov     [rdi + 8], dl
+    mov     byte [rdi + 9], '='
+    add     rdi, 10
+    mov     rsi, [opt_arg]
+    call    mode
+    jnc     .options
+    die     125, "invalid mode"
 
-handle_i:
-    cmp     byte [rdi+2], 0
-    je      i_separate
-    lea     rsi, [rdi+2]
-    jmp     make_i
+.parsed:
+    mov     rax, [opt_argc]
+    cmp     [opt_idx], rax
+    jge     .usage
+    mov     al, [var_i]
+    or      al, [var_o]
+    or      al, [var_e]
+    jz      .nomode
 
-i_separate:
-    cmp     rbx, 1
-    jle     show_usage
-    add     r12, 8
-    dec     rbx
-    mov     rsi, [r12]
-
-make_i:
-    lea     rcx, [rel buf_i]
-    lea     rdx, [rel prefix_i]
-    mov     r8, prefix_i_len
-    call    build_env
-    mov     r14, rcx
-    add     r12, 8
-    dec     rbx
-    jmp     parse_opts
-
-handle_o:
-    cmp     byte [rdi+2], 0
-    je      o_separate
-    lea     rsi, [rdi+2]
-    jmp     make_o
-
-o_separate:
-    cmp     rbx, 1
-    jle     show_usage
-    add     r12, 8
-    dec     rbx
-    mov     rsi, [r12]
-
-make_o:
-    lea     rcx, [rel buf_o]
-    lea     rdx, [rel prefix_o]
-    mov     r8, prefix_o_len
-    call    build_env
-    mov     r15, rcx
-    add     r12, 8
-    dec     rbx
-    jmp     parse_opts
-
-handle_e:
-    cmp     byte [rdi+2], 0
-    je      e_separate
-    lea     rsi, [rdi+2]
-    jmp     make_e
-
-e_separate:
-    cmp     rbx, 1
-    jle     show_usage
-    add     r12, 8
-    dec     rbx
-    mov     rsi, [r12]
-
-make_e:
-    lea     rcx, [rel buf_e]
-    lea     rdx, [rel prefix_e]
-    mov     r8, prefix_e_len
-    call    build_env
-    mov     r10, rcx
-    add     r12, 8
-    dec     rbx
-    jmp     parse_opts
-
-need_command:
-    cmp     rbx, 1
-    jl      show_usage
-
-    mov     rdi, [r12]                  ;command path
-    mov     rsi, r12                    ;argv pointer for exec
-
-; if no modifiers, exec with original env
-    mov     rdx, r13
-    test    r14, r14
-    jnz     build_env_array
+; build the environment on the stack: up to four new entries, then the old ones
+    mov     rbx, [opt_envp]
+    xor     ecx, ecx
+.count:
+    inc     ecx
+    cmp     qword [rbx + rcx*8 - 8], 0
+    jne     .count
+    lea     rcx, [rcx*8 + 40]
+    sub     rsp, rcx
+    and     rsp, -16
+    mov     r12, rsp
+    mov     r13, r12
+    mov     rax, var_i
+    call    add_var
+    mov     rax, var_o
+    call    add_var
+    mov     rax, var_e
+    call    add_var
+    mov     r14, preloads
+.library:
+    mov     r15, [r14]
+    add     r14, 8
     test    r15, r15
-    jnz     build_env_array
-    test    r10, r10
-    jz      exec_cmd
-
-build_env_array:
-; count original env entries
-    mov     rbx, 0
-    mov     r11, r13
-count_loop:
-    mov     rax, [r11 + rbx*8]
+    jz      .inherit
+    mov     eax, SYS_ACCESS
+    lea     rdi, [r15 + ldp_keylen]
+    mov     esi, R_OK
+    syscall
     test    rax, rax
-    je      count_done
-    inc     rbx
-    jmp     count_loop
-count_done:
-    mov     rcx, 0
-    test    r14, r14
-    jz      ci
-    inc     rcx
-ci:
-    test    r15, r15
-    jz      co
-    inc     rcx
-co:
-    test    r10, r10
-    jz      ce
-    inc     rcx
-ce:
-    mov     rdx, rbx
-    add     rdx, rcx
-    inc     rdx                         ;for NULL
-    shl     rdx, 3                      ;multiply by 8
-    sub     rsp, rdx
-    mov     r9, rsp                     ;new envp pointer
-    mov     rax, 0
-
-    mov     r8, 0
-    test    r14, r14
-    jz      skip_i_add
-    mov     [r9 + r8*8], r14
-    inc     r8
-skip_i_add:
-    test    r15, r15
-    jz      skip_o_add
-    mov     [r9 + r8*8], r15
-    inc     r8
-skip_o_add:
-    test    r10, r10
-    jz      skip_e_add
-    mov     [r9 + r8*8], r10
-    inc     r8
-skip_e_add:
-    mov     r11, r13
-copy_env:
-    mov     rax, [r11]
-    mov     [r9 + r8*8], rax
-    add     r11, 8
-    inc     r8
+    jnz     .library
+    mov     [r13], r15
+    add     r13, 8
+.inherit:
+    mov     rax, [rbx]
+    add     rbx, 8
     test    rax, rax
-    jne     copy_env
+    jz      .built
+    test    r15, r15                    ;ours replaces any LD_PRELOAD
+    jz      .keep
+    mov     rsi, ldp_key
+    mov     rdi, rax
+    mov     ecx, ldp_keylen
+    repe    cmpsb
+    je      .inherit
+.keep:
+    mov     [r13], rax
+    add     r13, 8
+    jmp     .inherit
+.built:
+    mov     qword [r13], 0
+    mov     [opt_envp], r12
+    mov     rcx, [opt_idx]
+    mov     rax, [opt_argv]
+    lea     rdi, [rax + rcx*8]
+    jmp     exec_or_die
+.nomode:
+    warnx   "you must specify a buffering mode option"
+.usage:
+    usage   125, "stdbuf [-i MODE] [-o MODE] [-e MODE] COMMAND [ARG...]"
 
-    mov     rdx, r9
+add_var:
+    cmp     byte [rax], 0
+    je      .out
+    mov     [r13], rax
+    add     r13, 8
+.out:
+    ret
 
-exec_cmd:
-    call    __path_execve
-
-show_usage:
-    write   STDERR_FILENO, usage_msg, usage_len
-    exit    1
-
-;-----------------------------------------------------
-; build_env: rsi=value ptr, rdx=prefix ptr, r8=prefix_len, rcx=dest
-; returns rcx (dest)
-build_env:
+; mode: rsi = MODE, dl = stream letter; writes its value at rdi. CF when bad.
+mode:
     push    rbx
-    xor     rbx, rbx
-.copy_prefix:
-    cmp     rbx, r8
-    jge     .prefix_done
-    mov     al, [rdx + rbx]
-    mov     [rcx + rbx], al
-    inc     rbx
-    jmp     .copy_prefix
-.prefix_done:
-    mov     rdi, rsi
-    xor     rsi, rsi
-.copy_value:
-    mov     al, [rdi + rsi]
-    mov     rdx, rcx
-    add     rdx, rbx
-    mov     [rdx + rsi], al
+    push    r12
+    mov     rbx, rdi
+    mov     al, [rsi]
+    cmp     al, 'L'
+    jne     .size
+    cmp     byte [rsi + 1], 0
+    jne     .bad
+    cmp     dl, 'I'                     ;meaningless on input
+    je      .bad
+    mov     word [rbx], 'L'
+    jmp     .ok
+.size:
+    xor     eax, eax
+    mov     r8d, 10
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .bad
+.digit:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .suffix
+    mul     r8
+    jc      .bad
+    add     rax, rcx
+    jc      .bad
     inc     rsi
-    cmp     al, 0
-    jne     .copy_value
+    jmp     .digit
+.suffix:
+    mov     r12b, [rsi]
+    xor     ecx, ecx
+    test    r12b, r12b
+    jz      .scaled
+    cmp     byte [rsi + 1], 0
+    jne     .bad
+    mov     ecx, 10
+    cmp     r12b, 'K'
+    je      .scaled
+    cmp     r12b, 'k'
+    je      .scaled
+    mov     ecx, 20
+    cmp     r12b, 'M'
+    je      .scaled
+    mov     ecx, 30
+    cmp     r12b, 'G'
+    jne     .bad
+.scaled:
+    mov     rdx, rax
+    shl     rdx, cl
+    mov     r8, rdx
+    shr     r8, cl
+    cmp     r8, rax
+    jne     .bad
+    mov     rax, rdx
+    call    fmt_uint
+    mov     rdi, rbx
+    mov     rcx, rdx
+    rep     movsb
+    mov     byte [rdi], 0
+.ok:
+    clc
+    jmp     .out
+.bad:
+    stc
+.out:
+    pop     r12
     pop     rbx
     ret

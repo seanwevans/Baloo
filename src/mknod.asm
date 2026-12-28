@@ -1,112 +1,132 @@
-; src/mknod.asm
+; src/mknod.asm -- mknod(1): make a FIFO or a device file.
+; Usage: mknod [-m MODE] NAME p
+;        mknod [-m MODE] NAME b|c|u MAJOR MINOR
+; MODE is octal and is applied as given, whatever the umask.
 
     %include "include/sysdefs.inc"
 
-    %define S_IFCHR 0o020000
-    %define S_IFBLK 0o060000
+    %define PROG "mknod"
+
+    %include "include/util.inc"
 
 section .bss
+    mode        resq 1
 
-section .data
-usage_msg db "Usage: mknod NAME TYPE [MAJOR MINOR]", 10
-    usage_len equ $ - usage_msg
-error_msg db "Error: mknod failed", 10
-    error_len equ $ - error_msg
+section .rodata
+    optstring   db "m:", 0
 
 section .text
 global _start
 
 _start:
-    pop rcx                             ;argc
-    cmp rcx, 3                          ;need at least name and type
-    jb usage
-    cmp rcx, 5                          ;at most name type major minor
-    ja usage
+    args_init
+    mov     qword [mode], -1
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    cmp     al, 'm'
+    jne     .usage
+    mov     rsi, [opt_arg]
+    xor     eax, eax
+    cmp     byte [rsi], 0
+    je      .badmode
+.octal:
+    movzx   ecx, byte [rsi]
+    test    ecx, ecx
+    jz      .setmode
+    sub     ecx, '0'
+    cmp     ecx, 7
+    ja      .badmode
+    lea     eax, [rcx + rax*8]
+    cmp     eax, 0o777
+    ja      .badmode
+    inc     rsi
+    jmp     .octal
+.setmode:
+    mov     [mode], rax
+    jmp     .options
 
-    add rsp, 8                          ;skip program name
-    pop r12                             ;name pointer
-    pop rbx                             ;type pointer
-    mov bl, [rbx]
-
-    cmp bl, 'p'
-    je create_fifo
-    cmp bl, 'c'
-    je create_charblock
-    cmp bl, 'b'
-    je create_charblock
-    jmp usage
-
-create_fifo:
-    cmp rcx, 3
-    jne usage
-    mov rax, SYS_MKNOD
-    mov rdi, r12
-    mov rsi, S_IFIFO | S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH
-    xor rdx, rdx
+.parsed:
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+    mov     rbx, rax                    ;NAME
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+    cmp     byte [rax + 1], 0
+    jne     .usage
+    mov     al, [rax]
+    xor     r13d, r13d                  ;device number
+    mov     r12d, S_IFIFO
+    cmp     al, 'p'
+    je      .last
+    mov     r12d, S_IFBLK
+    cmp     al, 'b'
+    je      .device
+    mov     r12d, S_IFCHR
+    cmp     al, 'c'
+    je      .device
+    cmp     al, 'u'
+    jne     .usage
+.device:
+    mov     esi, 0xfff                  ;12 bits of major number
+    call    number
+    mov     r13d, eax
+    shl     r13d, 8
+    mov     esi, 0xfffff                ;20 bits of minor number
+    call    number
+    mov     ecx, eax
+    movzx   eax, al
+    or      r13d, eax
+    and     ecx, 0xfff00
+    shl     ecx, 12
+    or      r13d, ecx
+.last:
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    mov     eax, SYS_MKNOD
+    mov     rdi, rbx
+    mov     esi, r12d
+    or      esi, 0o666
+    mov     edx, r13d
     syscall
-    test rax, rax
-    js fail
-    exit 0
-
-create_charblock:
-    cmp rcx, 5
-    jne usage
-    pop rdi                             ;major string
-    call parse_number
-    cmp rax, -1
-    je usage
-    mov r8, rax
-    pop rdi                             ;minor string
-    call parse_number
-    cmp rax, -1
-    je usage
-    mov r9, rax
-
-    mov rax, r8
-    shl rax, 8
-    or  rax, r9
-    mov rdx, rax
-    mov rdi, r12
-    mov rax, SYS_MKNOD
-    cmp bl, 'b'
-    je .block
-    mov rsi, S_IFCHR | S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH
-    jmp .call
-.block:
-    mov rsi, S_IFBLK | S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH
-.call:
+    test    rax, rax
+    js      .fail
+    cmp     qword [mode], -1
+    je      .done
+    mov     eax, SYS_CHMOD
+    mov     rdi, rbx
+    mov     rsi, [mode]
     syscall
-    test rax, rax
-    js fail
-    exit 0
-
-usage:
-    write STDERR_FILENO, usage_msg, usage_len
-    exit 1
-
-fail:
-    write STDERR_FILENO, error_msg, error_len
-    exit 1
-
-parse_number:
-    xor rax, rax
-    xor rcx, rcx
-.loop:
-    movzx rdx, byte [rdi+rcx]
-    test rdx, rdx
-    jz .done
-    sub rdx, '0'
-    cmp rdx, 9
-    ja .error
-    imul rax, 10
-    add rax, rdx
-    inc rcx
-    jmp .loop
+    test    rax, rax
+    js      .fail
 .done:
-    test rcx, rcx
-    jz .error
-    ret
-.error:
-    mov rax, -1
-    ret
+    finish  0
+.fail:
+    mov     rdi, rbx
+    call    warn_errno
+    finish  1
+.badmode:
+    die     1, "invalid mode"
+.usage:
+    usage   1, "mknod [-m MODE] NAME p | mknod [-m MODE] NAME b|c MAJOR MINOR"
 
+; number: next operand -> rax, at most esi; exits when it is not that
+number:
+    push    rsi
+    call    next_arg
+    test    rax, rax
+    jz      _start.usage
+    mov     rdi, rax
+    call    parse_uint
+    pop     rsi
+    jc      .bad
+    cmp     rax, rsi
+    ja      .bad
+    ret
+.bad:
+    die     1, "invalid device number"

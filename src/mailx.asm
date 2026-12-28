@@ -41,8 +41,8 @@ section .bss
 
 section .data
     s_from      db "From ", 0
-s_to        db "To: ", 0
-s_subject   db "Subject: ", 0
+    s_to        db "To: ", 0
+    s_subject   db "Subject: ", 0
     logname_pre db "LOGNAME=", 0
     user_pre    db "USER=", 0
     mail_pre    db "MAIL=", 0
@@ -50,9 +50,9 @@ s_subject   db "Subject: ", 0
     default_user db "user", 0
     wday_names  db "SunMonTueWedThuFriSat"
     mon_names   db "JanFebMarAprMayJunJulAugSepOctNovDec"
-norcpt_msg  db "mailx: no recipients specified", 10
+    norcpt_msg  db "mailx: no recipients specified", 10
     norcpt_len  equ $ - norcpt_msg
-open_msg    db "mailx: cannot open mailbox", 10
+    open_msg    db "mailx: cannot open mailbox", 10
     open_len    equ $ - open_msg
 
 section .text

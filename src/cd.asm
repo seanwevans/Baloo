@@ -8,9 +8,9 @@ section .bss
 
 section .data
     home_env    db "HOME", 0            ;HOME environment variable name
-err_msg     db "cd: error: ", 0     ; Error message prefix
+    err_msg     db "cd: error: ", 0     ;Error message prefix
     err_msg_len equ $ - err_msg
-usage_msg   db "Usage: cd [directory]", 10 ; Usage message
+    usage_msg   db "Usage: cd [directory]", 10 ;Usage message
     usage_msg_len equ $ - usage_msg
 
 section .text

@@ -3,9 +3,9 @@
     %include "include/sysdefs.inc"
 
 section .data
-usage_msg   db "Usage: umask [mode]", 10, 0
+    usage_msg   db "Usage: umask [mode]", 10, 0
     usage_len   equ $ - usage_msg
-error_msg   db "Error: Invalid mode", 10, 0
+    error_msg   db "Error: Invalid mode", 10, 0
     error_len   equ $ - error_msg
     newline     db WHITESPACE_NL
 

@@ -22,9 +22,9 @@ section .bss
     out_pos     resq 1
 
 section .data
-usage_msg   db "Usage: m4 [FILE...]", 10
+    usage_msg   db "Usage: m4 [FILE...]", 10
     usage_len   equ $ - usage_msg
-open_msg    db "m4: cannot open file", 10
+    open_msg    db "m4: cannot open file", 10
     open_len    equ $ - open_msg
 
 section .text

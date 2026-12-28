@@ -5,11 +5,11 @@
 section .bss
 
 section .data
-error_msg   db "Error: No filename specified", 10
+    error_msg   db "Error: No filename specified", 10
     error_len   equ $ - error_msg
-usage_msg   db "Usage: unlink filename", 10
+    usage_msg   db "Usage: unlink filename", 10
     usage_len   equ $ - usage_msg
-unlink_error_msg db "Error: Failed to unlink file", 10
+    unlink_error_msg db "Error: Failed to unlink file", 10
     unlink_error_len equ $ - unlink_error_msg
 
 section .text

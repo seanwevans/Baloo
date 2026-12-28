@@ -1,111 +1,111 @@
-; src/nice.asm
+; src/nice.asm -- nice(1): run a command with an altered scheduling priority.
+; Usage: nice [-n INCREMENT] [COMMAND [ARG...]]
+;
+; INCREMENT is added to the current nice value (default 10); it may be negative
+; for a privileged caller, and the old "-INCREMENT" spelling is accepted too.
+; Without COMMAND the current nice value is printed. When the value cannot be
+; changed that is reported and the command runs anyway. Exits 127 when the
+; command is not found, 126 when it cannot be run, 125 when nice itself fails.
 
     %include "include/sysdefs.inc"
 
-    %define PRIO_PROCESS 0
+    %define PROG "nice"
 
-section .bss
-    argc        resq 1
-    argv_ptr    resq 1
-    env_ptr     resq 1
-    adjust      resq 1
+    %include "include/util.inc"
 
-section .data
-usage_msg       db "Usage: nice [-n adjustment] command [args...]", 10
-    usage_len       equ $ - usage_msg
-exec_err_msg    db "Error: execve failed", 10
-    exec_err_len    equ $ - exec_err_msg
+section .rodata
+    optstring   db "n:", 0
 
 section .text
-global  _start
+global _start
 
 _start:
-    pop     rax                         ;argc
-    mov     [argc], rax
-    mov     rbx, rsp                    ;argv pointer
-    mov     [argv_ptr], rbx
-    lea     rcx, [rbx + rax*8 + 8]      ;env pointer
-    mov     [env_ptr], rcx
+    args_init
+    mov     r12d, 10                    ;increment
+    xor     r13d, r13d                  ;set when one was given
+.options:
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .parsed
+    mov     rax, [opt_argv]
+    mov     rdi, [rax + rcx*8]
+    cmp     byte [rdi], '-'             ;"-5", "--5" and "-+5"
+    jne     .getopt
+    inc     rdi
+    movzx   eax, byte [rdi]
+    cmp     al, '-'
+    je      .signed
+    cmp     al, '+'
+    jne     .digit
+.signed:
+    movzx   eax, byte [rdi + 1]
+.digit:
+    sub     al, '0'
+    cmp     al, 9
+    ja      .getopt
+    inc     qword [opt_idx]
+    jmp     .number
+.getopt:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    cmp     al, 'n'
+    jne     .usage
+    mov     rdi, [opt_arg]
+.number:
+    call    parse_int
+    jc      .badnum
+    mov     ecx, 40                     ;more than the whole range either way
+    cmp     rax, rcx
+    cmovg   rax, rcx
+    neg     rcx
+    cmp     rax, rcx
+    cmovl   rax, rcx
+    mov     r12, rax
+    inc     r13d
+    jmp     .options
 
-    cmp     rax, 2
-    jl      .usage
-
-    mov     qword [adjust], 10          ;default adjustment
-    mov     rdx, rbx
-    add     rdx, 8                      ;argv[1]
-    mov     rsi, [rdx]
-    cmp     byte [rsi], '-'
-    jne     .set_cmd
-    cmp     byte [rsi+1], 'n'
-    jne     .set_cmd
-    cmp     byte [rsi+2], 0
-    jne     .set_cmd
-
-    cmp     rax, 4
-    jl      .usage
-    add     rdx, 8                      ;value string
-    mov     rdi, [rdx]
-    push    rdx                         ;parse_number clobbers rdx
-    call    parse_number
-    pop     rdx
-    cmp     rax, -1
-    je      .usage
-    mov     [adjust], rax
-    add     rdx, 8                      ;command
-
-.set_cmd:
-    mov     [argv_ptr], rdx
-
-; adjust current priority using setpriority
-    mov     rax, SYS_GETPRIORITY
-    mov     rdi, PRIO_PROCESS
-    xor     rsi, rsi                    ;current process
+.parsed:
+    mov     eax, SYS_GETPRIORITY
+    xor     edi, edi                    ;PRIO_PROCESS
+    xor     esi, esi
     syscall
-    mov     rbx, rax                    ;current nice value
-    mov     rax, [adjust]
-    add     rbx, rax                    ;new nice value
-
-    mov     rax, SYS_SETPRIORITY
-    mov     rdi, PRIO_PROCESS
-    xor     rsi, rsi
-    mov     rdx, rbx
+    mov     ebx, 20                     ;the kernel returns 20 - nice
+    sub     rbx, rax
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .print
+    lea     rdx, [rbx + r12]
+    mov     eax, SYS_SETPRIORITY
+    xor     edi, edi
+    xor     esi, esi
     syscall
+    test    rax, rax
+    jns     .run
+    xor     edi, edi
+    call    warn_errno
+.run:
+    mov     rcx, [opt_idx]
+    mov     rax, [opt_argv]
+    lea     rdi, [rax + rcx*8]
+    jmp     exec_or_die
 
-    mov     rdx, [argv_ptr]
-    mov     rdi, [rdx]
-    mov     rsi, rdx
-    mov     rdx, [env_ptr]
-    call    __path_execve
-
-.exec_error:
-    write   STDERR_FILENO, exec_err_msg, exec_err_len
-    exit    1
-
+.print:
+    test    r13d, r13d                  ;an increment needs a command
+    jnz     .usage
+    test    rbx, rbx
+    jns     .positive
+    mov     al, '-'
+    call    out_byte
+    neg     rbx
+.positive:
+    mov     rax, rbx
+    call    out_uint
+    mov     al, 10
+    call    out_byte
+    finish  0
+.badnum:
+    die     125, "invalid increment"
 .usage:
-    write   STDERR_FILENO, usage_msg, usage_len
-    exit    1
-
-parse_number:
-    xor     rax, rax
-    xor     rcx, rcx
-
-.parse_loop:
-    movzx   rdx, byte [rdi+rcx]
-    test    rdx, rdx
-    jz      .done
-    sub     rdx, '0'
-    cmp     rdx, 9
-    ja      .error
-    imul    rax, 10
-    add     rax, rdx
-    inc     rcx
-    jmp     .parse_loop
-
-.done:
-    test    rcx, rcx
-    jz      .error
-    ret
-
-.error:
-    mov     rax, -1
-    ret
+    usage   125, "nice [-n INCREMENT] [COMMAND [ARG...]]"

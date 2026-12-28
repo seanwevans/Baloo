@@ -15,9 +15,9 @@ section .bss
     exit_status resq 1
 
 section .data
-tac_pre     db "tac: "
+    tac_pre     db "tac: "
     tac_pre_len equ $ - tac_pre
-tac_suf     db ": No such file or directory", WHITESPACE_NL
+    tac_suf     db ": No such file or directory", WHITESPACE_NL
     tac_suf_len equ $ - tac_suf
 
 section .text
@@ -124,7 +124,7 @@ emit:
     pop rsi
     cmp rdx, OBUFCAP
     jb .copy
-jmp write_all                       ;too big to buffer: write it directly
+    jmp write_all                       ;too big to buffer: write it directly
 .copy:
     lea rdi, [obuf]
     add rdi, [olen]

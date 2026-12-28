@@ -19,11 +19,14 @@
 ;
 ; Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11. Preserves rbx, rbp, r12-r15.
 
+    %ifndef BALOO_SLURP_INC
+    %define BALOO_SLURP_INC
+
     %define SYS_MREMAP      25
     %define SLURP_PROT      3           ;PROT_READ | PROT_WRITE
     %define SLURP_MAP       0x22        ;MAP_PRIVATE | MAP_ANONYMOUS
     %define SLURP_MAYMOVE   1           ;MREMAP_MAYMOVE
-%define SLURP_INIT      (1 << 20)   ;first mapping: 1 MiB
+    %define SLURP_INIT      (1 << 20)   ;first mapping: 1 MiB
 
 section .bss
     slurp_ptr   resq 1
@@ -53,7 +56,7 @@ slurp_append:
     mov     rdx, [slurp_cap]
     sub     rdx, [slurp_len]
     jnz     .doread
-mov     rax, SYS_MREMAP             ;full: double the mapping
+    mov     rax, SYS_MREMAP             ;full: double the mapping
     mov     rdi, [slurp_ptr]
     mov     rsi, [slurp_cap]
     lea     rdx, [rsi * 2]
@@ -102,3 +105,5 @@ xalloc:
 slurp_oom:
     write   STDERR_FILENO, slurp_nomem, slurp_nomem_len
     exit    1
+
+    %endif

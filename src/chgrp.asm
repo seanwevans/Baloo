@@ -36,7 +36,7 @@ section .bss
 
 section .data
     group_path  db "/etc/group", 0
-usage_msg   db "chgrp: need group and file", WHITESPACE_NL
+    usage_msg   db "chgrp: need group and file", WHITESPACE_NL
     usage_len   equ $ - usage_msg
 
 section .text
@@ -326,13 +326,13 @@ resolve:
 .namedone:
     cmp     r9, rdx
     jge     .nextline
-cmp     byte [rsi + r9], ':'
+    cmp     byte [rsi + r9], ':'
     jne     .nextline
     inc     r9
 .skipf:
     cmp     r9, rdx
     jge     .notfound
-cmp     byte [rsi + r9], ':'
+    cmp     byte [rsi + r9], ':'
     je      .atid
     inc     r9
     jmp     .skipf

@@ -9,13 +9,13 @@ section .bss
     del_flag    resb 1                  ;delete flag
 
 section .data
-usage_msg   db "Usage: shred [-u] FILE", 10
+    usage_msg   db "Usage: shred [-u] FILE", 10
     usage_len   equ $ - usage_msg
-err_open    db "Error: open", 10
+    err_open    db "Error: open", 10
     err_open_len equ $ - err_open
-err_write   db "Error: write", 10
+    err_write   db "Error: write", 10
     err_write_len equ $ - err_write
-err_unlink  db "Error: unlink", 10
+    err_unlink  db "Error: unlink", 10
     err_unlink_len equ $ - err_unlink
 
 section .text

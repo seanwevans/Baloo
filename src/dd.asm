@@ -84,14 +84,14 @@ section .data
     s_recin     db " records in", 10, 0
     s_recout    db " records out", 10, 0
     s_copied    db " bytes copied", 10, 0
-s_badnum    db "dd: invalid number", 10
+    s_badnum    db "dd: invalid number", 10
     s_badnum_len equ $ - s_badnum
-s_pfx       db "dd: "
+    s_pfx       db "dd: "
     s_pfx_len   equ $ - s_pfx
-s_noopen    db ": cannot open", 10, 0
-s_nowrite   db "dd: write error", 10
+    s_noopen    db ": cannot open", 10, 0
+    s_nowrite   db "dd: write error", 10
     s_nowrite_len equ $ - s_nowrite
-s_noread    db "dd: read error", 10
+    s_noread    db "dd: read error", 10
     s_noread_len equ $ - s_noread
 
 section .text
@@ -175,7 +175,7 @@ parse:
     call    keymatch
     test    al, al
     jnz     .set_status
-jmp     .next                       ;unknown operand: ignore
+    jmp     .next                       ;unknown operand: ignore
 
 .set_if:
     mov     [if_path], rdx

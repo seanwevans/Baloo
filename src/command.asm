@@ -1,30 +1,32 @@
-; src/command.asm
+; src/command.asm -- command(1): run a utility found through PATH.
+; Usage: command [--] UTILITY [ARGUMENT...]
+; Exits 127 when UTILITY is not found and 126 when it cannot be run.
 
     %include "include/sysdefs.inc"
 
-section .bss
+    %define PROG "command"
 
-section .data
-execve_fail_msg db "Error: execve failed", 10
-    execve_fail_len equ $ - execve_fail_msg
+    %include "include/util.inc"
+
+section .rodata
+    optstring   db 0
 
 section .text
 global _start
 
 _start:
-    pop     rdi                         ;argc
-    mov     rbx, rsp                    ;argv pointer
-    lea     rdx, [rbx + rdi*8 + 8]      ;envp pointer
-    cmp     rdi, 1
-    jle     .exit_success
-
-    add     rbx, 8                      ;skip program name
-    mov     rsi, rbx                    ;argv for execve
-    mov     rdi, [rsi]                  ;command path
-    call    __path_execve
-
-    write   STDERR_FILENO, execve_fail_msg, execve_fail_len
-    exit    1
-
-.exit_success:
-    exit    0
+    args_init
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jnz     .usage
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .nothing
+    mov     rax, [opt_argv]
+    lea     rdi, [rax + rcx*8]
+    jmp     exec_or_die
+.nothing:
+    finish  0
+.usage:
+    usage   2, "command [--] UTILITY [ARGUMENT...]"

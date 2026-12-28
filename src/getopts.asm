@@ -7,7 +7,7 @@ section .bss
     charbuf         resb 1
 
 section .data
-usage_msg   db "Usage: getopts OPTSTRING [ARGS...]", 10
+    usage_msg   db "Usage: getopts OPTSTRING [ARGS...]", 10
     usage_len   equ $ - usage_msg
     space_char  db ' '
     dash_char   db '-'
@@ -69,7 +69,7 @@ opt_char_loop:
     mov dil, bl
     call write_ch
 
-cmp byte [rax+1], ':'       ; requires argument?
+    cmp byte [rax+1], ':'               ;requires argument?
     jne no_argument
 
     inc rsi

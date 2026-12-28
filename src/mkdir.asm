@@ -14,11 +14,11 @@ section .bss
     inter_mode  resq 1
 
 section .data
-usage_msg   db "Usage: mkdir [-pv] [-m mode] dir...", 10
+    usage_msg   db "Usage: mkdir [-pv] [-m mode] dir...", 10
     usage_len   equ $ - usage_msg
-err_msg     db "mkdir: cannot create directory", 10
+    err_msg     db "mkdir: cannot create directory", 10
     err_len     equ $ - err_msg
-vmsg1       db "mkdir: created directory '"
+    vmsg1       db "mkdir: created directory '"
     vmsg1_len   equ $ - vmsg1
     vmsg2       db "'", WHITESPACE_NL
     vmsg2_len   equ $ - vmsg2

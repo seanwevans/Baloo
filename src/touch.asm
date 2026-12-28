@@ -12,7 +12,7 @@
 
 section .bss
     stat_buf    resb 160
-tspec       resq 4                  ;two timespecs: [atv_sec,atv_nsec,mtv_sec,mtv_nsec]
+    tspec       resq 4                  ;two timespecs: [atv_sec,atv_nsec,mtv_sec,mtv_nsec]
     files       resq 256
     nfiles      resq 1
     nocreate    resb 1
@@ -32,7 +32,7 @@ tspec       resq 4                  ;two timespecs: [atv_sec,atv_nsec,mtv_sec,mt
     t_nsec      resq 1
 
 section .data
-usage_msg   db "Usage: touch [-cam] [-t STAMP] [-d DATE] [-r REF] FILE...", 10
+    usage_msg   db "Usage: touch [-cam] [-t STAMP] [-d DATE] [-r REF] FILE...", 10
     usage_len   equ $ - usage_msg
     dash        db "-", 0
 

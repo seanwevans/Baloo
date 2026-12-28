@@ -50,22 +50,22 @@ section .bss
     stdin_tty   resb 1
 
 section .data
-e_usage     db "usage: rm [-fiRrv] FILE...", 10
+    e_usage     db "usage: rm [-fiRrv] FILE...", 10
     e_usage_len equ $ - e_usage
-e_prefix    db "rm: "
+    e_prefix    db "rm: "
     e_prefix_l  equ $ - e_prefix
-e_slash     db "rm: rm /. if you mean it", 10
+    e_slash     db "rm: rm /. if you mean it", 10
     e_slash_l   equ $ - e_slash
-e_badpath   db "rm: bad path "
+    e_badpath   db "rm: bad path "
     e_badpath_l equ $ - e_badpath
-e_cannot    db ": cannot remove", 10
+    e_cannot    db ": cannot remove", 10
     e_cannot_l  equ $ - e_cannot
-e_generic   db ": cannot remove", 10, 0
-e_noent     db ": No such file or directory", 10, 0
-e_isdir     db ": Is a directory", 10, 0
-e_notempty  db ": Directory not empty", 10, 0
-e_denied    db ": Permission denied", 10, 0
-e_perm      db ": Operation not permitted", 10, 0
+    e_generic   db ": cannot remove", 10, 0
+    e_noent     db ": No such file or directory", 10, 0
+    e_isdir     db ": Is a directory", 10, 0
+    e_notempty  db ": Directory not empty", 10, 0
+    e_denied    db ": Permission denied", 10, 0
+    e_perm      db ": Operation not permitted", 10, 0
     p_rm        db "rm ", 0
     p_rmdir     db "rmdir ", 0
     p_ro        db "ro ", 0

@@ -23,7 +23,7 @@ section .bss
     had_err     resb 1
 
 section .data
-usage_msg   db "install: missing operand", WHITESPACE_NL
+    usage_msg   db "install: missing operand", WHITESPACE_NL
     usage_len   equ $ - usage_msg
 
 section .text

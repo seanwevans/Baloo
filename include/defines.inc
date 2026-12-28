@@ -12,7 +12,6 @@
     %define SYS_IOCTL       16
 
     %define SYS_ACCESS      21
-    %define SYS_NICE       34
     %define SYS_GETPRIORITY 140
     %define SYS_SETPRIORITY 141
 
@@ -63,8 +62,6 @@
 
     %define SYS_MKNOD       133
     %define SYS_STATFS      137
-
-    %define SYS_GETHOSTID   142
 
     %define SYS_CHROOT      161
     %define SYS_SYNC        162
@@ -146,6 +143,7 @@
 
     %define EEXIST          17          ;Error number for "File exists"
     %define ENOENT          2           ;Error number for "No such file or directory"
+    %define EACCES          13          ;Error number for "Permission denied"
 
     %define SIGHUP          1           ;Hangup signal number
     %define SIG_IGN         1           ;Ignore handler

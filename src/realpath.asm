@@ -84,15 +84,15 @@ section .data
     l_zero      db "--zero", 0
     l_quiet     db "--quiet", 0
 
-usage_msg   db "Usage: realpath [-emsLPzq] [--relative-to=DIR] "
+    usage_msg   db "Usage: realpath [-emsLPzq] [--relative-to=DIR] "
     db "[--relative-base=DIR] FILE...", 10
     usage_len   equ $ - usage_msg
-pfx_msg     db "realpath: "
+    pfx_msg     db "realpath: "
     pfx_len     equ $ - pfx_msg
-e_noent     db ": No such file or directory", 10, 0
-e_notdir    db ": Not a directory", 10, 0
-e_loop      db ": Too many levels of symbolic links", 10, 0
-e_other     db ": cannot resolve", 10, 0
+    e_noent     db ": No such file or directory", 10, 0
+    e_notdir    db ": Not a directory", 10, 0
+    e_loop      db ": Too many levels of symbolic links", 10, 0
+    e_other     db ": cannot resolve", 10, 0
     newline     db WHITESPACE_NL
     nulbyte     db 0
 
@@ -394,7 +394,7 @@ resolve:
     cmp     byte [opt_L], 0
     je      .direct
     mov     byte [c_nosym], 1
-mov     byte [c_nocheck], 1         ;lexical pass: collapse ".." only
+    mov     byte [c_nocheck], 1         ;lexical pass: collapse ".." only
     call    canon
     test    al, al
     jz      .out
@@ -420,7 +420,7 @@ present:
     mov     rdi, basebuf
     call    under
     test    al, al
-jz      .absolute                   ;outside the base: print it in full
+    jz      .absolute                   ;outside the base: print it in full
 .relto:
     cmp     qword [rellen], 0
     jne     .against_relto

@@ -67,12 +67,12 @@ section .bss
     sp_conv     resb 1
 
 section .data
-usage_msg   db "Usage: seq [-w] [-s SEP] [-f FORMAT] "
+    usage_msg   db "Usage: seq [-w] [-s SEP] [-f FORMAT] "
     db "[FIRST [INCREMENT]] LAST", 10
     usage_len   equ $ - usage_msg
-zero_msg    db "seq: increment must not be zero", 10
+    zero_msg    db "seq: increment must not be zero", 10
     zero_len    equ $ - zero_msg
-fmt_msg     db "seq: invalid format", 10
+    fmt_msg     db "seq: invalid format", 10
     fmt_len     equ $ - fmt_msg
     default_sep db WHITESPACE_NL
     newline     db WHITESPACE_NL
@@ -702,7 +702,7 @@ parse_format:
     je      .fl_zero
     cmp     al, '#'
     je      .fl_skip
-cmp     al, 0x27                    ;apostrophe: grouping, accepted
+    cmp     al, 0x27                    ;apostrophe: grouping, accepted
     je      .fl_skip
     jmp     .width
 .fl_minus:

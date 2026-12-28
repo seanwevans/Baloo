@@ -52,15 +52,15 @@ section .data
     space       db " "
     lparen      db "("
     rparen      db ")"
-err_pre     db "id: '"
+    err_pre     db "id: '"
     err_pre_len equ $ - err_pre
-err_post    db "': no such user", WHITESPACE_NL
+    err_post    db "': no such user", WHITESPACE_NL
     err_post_len equ $ - err_post
-err_many    db `id: cannot print "only" of more than one choice`, WHITESPACE_NL
+    err_many    db `id: cannot print "only" of more than one choice`, WHITESPACE_NL
     err_many_len equ $ - err_many
-err_plain   db "id: cannot print only names or real IDs in default format", WHITESPACE_NL
+    err_plain   db "id: cannot print only names or real IDs in default format", WHITESPACE_NL
     err_plain_len equ $ - err_plain
-usage_msg   db "Usage: id [-nr] [-u|-g|-G] [USER...]", WHITESPACE_NL
+    usage_msg   db "Usage: id [-nr] [-u|-g|-G] [USER...]", WHITESPACE_NL
     usage_len   equ $ - usage_msg
 
 section .text
@@ -737,7 +737,7 @@ field:
 .to_colon:
     cmp     r8, rdx
     jae     .none
-cmp     byte [rsi + r8], ':'
+    cmp     byte [rsi + r8], ':'
     je      .past_colon
     inc     r8
     jmp     .to_colon
@@ -750,7 +750,7 @@ cmp     byte [rsi + r8], ':'
 .to_end:
     cmp     r8, rdx
     jae     .out
-cmp     byte [rsi + r8], ':'
+    cmp     byte [rsi + r8], ':'
     je      .out
     inc     r8
     jmp     .to_end

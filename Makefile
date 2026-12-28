@@ -43,7 +43,7 @@ lint-format:
 	python3 -m compileall -q scripts/asmfmt.py $(README_SCRIPT)
 
 test: all
-	bats $(TEST_FLAGS) tests/test_all.bats
+	bats $(TEST_FLAGS) tests
 
 install: all
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)

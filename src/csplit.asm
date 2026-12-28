@@ -13,7 +13,7 @@ section .bss
 section .data
     file1        db "xaa", 0
     file2        db "xab", 0
-usage_msg    db "Usage: csplit FILE NUM", 10
+    usage_msg    db "Usage: csplit FILE NUM", 10
     usage_len    equ $ - usage_msg
 
 section .text

@@ -16,10 +16,10 @@ section .bss
     off_flag    resb 1
 
 section .data
-usage_msg   db "Usage: strings [-fo] [-n len] [-t radix] [file]", WHITESPACE_NL
+    usage_msg   db "Usage: strings [-fo] [-n len] [-t radix] [file]", WHITESPACE_NL
     usage_len   equ $ - usage_msg
     nl          db WHITESPACE_NL
-colon       db ":"
+    colon       db ":"
     space       db " "
 
 section .text

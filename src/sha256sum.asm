@@ -46,7 +46,7 @@ sha_k:
     two_spaces db "  "
     dash db "-", 0
     newline db 10
-err_open db "sha256sum: cannot open input", 10
+    err_open db "sha256sum: cannot open input", 10
     err_open_len equ $ - err_open
 
 section .text
