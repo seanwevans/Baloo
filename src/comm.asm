@@ -1,426 +1,244 @@
-; src/comm.asm
+; src/comm.asm -- comm(1): compare two sorted files line by line.
+; Usage: comm [-123z] FILE1 FILE2        ("-" = stdin)
+;   -1, -2, -3  leave out the lines only in FILE1, only in FILE2, in both
+;   -z          lines end in NUL instead of newline
+;
+; Lines are compared bytewise. Input that turns out not to be sorted is
+; reported once per file, and the exit status is then 1.
 
     %include "include/sysdefs.inc"
 
-    %define BUFFER_SIZE 4096
-    %define LINE_BUFFER_SIZE 1024
+    %define PROG "comm"
+
+    %include "include/util.inc"
+
+; a file: its contents and the current line
+    %define F_NEXT 0                    ;start of the line after
+    %define F_END 8
+    %define F_LINE 16                   ;0 at end of file
+    %define F_LEN 24
+    %define F_BAD 32                    ;disorder reported
+    %define F_NAME 40
+    %define F_PREV 48                   ;the line before
+    %define F_PREVLEN 56
+    %define F_SIZE 64
 
 section .bss
-    buffer1     resb BUFFER_SIZE
-    buffer2     resb BUFFER_SIZE
-    line1       resb LINE_BUFFER_SIZE
-    line2       resb LINE_BUFFER_SIZE
-    fd1         resq 1
-    fd2         resq 1
-    bytes1      resq 1
-    bytes2      resq 1
-    pos1        resq 1
-    pos2        resq 1
-    len1        resq 1
-    len2        resq 1
-    eof1        resb 1
-    eof2        resb 1
-    show1       resb 1
-    show2       resb 1
-    show3       resb 1
-    arg1_ptr    resq 1
-    arg2_ptr    resq 1
+    file1       resb F_SIZE
+    file2       resb F_SIZE
+    hide        resb 4                  ;by column, 1 to 3
+    unpaired    resb 1                  ;seen a line only one file has
+    status      resb 1
 
 section .data
-    usage_msg   db "Usage: comm [-123] FILE1 FILE2", 10
-    usage_len   equ $ - usage_msg
-    tab_char    db WHITESPACE_TAB
+    delim       db 10
+
+section .rodata
+    optstring   db "123z", 0
+    prefix      db "comm: ", 0
+    m_order     db ": not in sorted order", 10, 0
 
 section .text
 global _start
 
 _start:
-; initialize
-    mov byte [show1], 1
-    mov byte [show2], 1
-    mov byte [show3], 1
-    mov qword [arg1_ptr], 0
-    mov qword [arg2_ptr], 0
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jz      .parsed
+    cmp     al, '?'
+    je      .usage
+    cmp     al, 'z'
+    je      .zero
+    and     eax, 3                      ;'1' to '3'
+    mov     byte [hide + rax], 1
+    jmp     .options
+.zero:
+    mov     byte [delim], 0
+    jmp     .options
+.parsed:
+    call    next_arg
+    mov     [file1 + F_NAME], rax
+    test    rax, rax
+    jz      .usage
+    call    next_arg
+    mov     [file2 + F_NAME], rax
+    test    rax, rax
+    jz      .usage
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    mov     r12, file1
+    mov     r13, file2
+    mov     rbx, r12
+    call    load
+    mov     rbx, r13
+    call    load
+.compare:
+    mov     rax, [r12 + F_LINE]
+    mov     rdx, [r13 + F_LINE]
+    test    rax, rax
+    jz      .first_done
+    test    rdx, rdx
+    jz      .only1
+    mov     rsi, rax
+    mov     rdi, rdx
+    mov     rcx, [r12 + F_LEN]
+    mov     rdx, [r13 + F_LEN]
+    call    compare
+    jb      .only1
+    ja      .only2
+    mov     eax, 3
+    mov     rbx, r12
+    call    show
+    mov     rbx, r12
+    call    advance
+    mov     rbx, r13
+    call    advance
+    jmp     .compare
+.first_done:
+    test    rdx, rdx
+    jz      .done
+.only2:
+    mov     byte [unpaired], 1
+    mov     eax, 2
+    mov     rbx, r13
+    call    show
+    call    advance
+    jmp     .compare
+.only1:
+    mov     byte [unpaired], 1
+    mov     eax, 1
+    mov     rbx, r12
+    call    show
+    call    advance
+    jmp     .compare
+.done:
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.usage:
+    usage   1, "comm [-123z] FILE1 FILE2"
 
-    mov rcx, [rsp]                      ;argc
-    lea rsi, [rsp+8]                    ;pointer to argv[0]
-    add rsi, 8                          ;point to argv[1]
-    dec rcx                             ;number of args after program name
+; load: read the file rbx names, up to its first line
+load:
+    mov     rdi, [rbx + F_NAME]
+    call    open_in
+    jc      .failed
+    push    rax
+    mov     rdi, rax
+    mov     qword [slurp_ptr], 0
+    call    slurp
+    mov     [rbx + F_NEXT], rax
+    add     rdx, rax
+    mov     [rbx + F_END], rdx
+    pop     rdi
+    call    close_in
+    mov     rax, [slurp_err]
+    test    rax, rax
+    jns     next_line
+    mov     rdi, [rbx + F_NAME]
+    call    warn_errno
+.failed:
+    finish  1
 
-parse_loop:
-    test rcx, rcx
-    jz args_done
-    mov rdi, [rsi]
-    mov al, [rdi]
-    cmp al, '-'
-    jne arg_is_file
-    mov al, [rdi+1]
-    cmp al, 0
-    je arg_is_file
-    cmp byte [rdi+2], 0
-    jne arg_is_file
-    cmp al, '1'
-    je suppress1
-    cmp al, '2'
-    je suppress2
-    cmp al, '3'
-    je suppress3
-    jmp print_usage
-suppress1:
-    mov byte [show1], 0
-    jmp next_arg
-suppress2:
-    mov byte [show2], 0
-    jmp next_arg
-suppress3:
-    mov byte [show3], 0
-    jmp next_arg
-
-arg_is_file:
-    mov rbx, [arg1_ptr]
-    test rbx, rbx
-    jnz .check_second
-    mov [arg1_ptr], rdi
-    jmp next_arg
-.check_second:
-    mov rbx, [arg2_ptr]
-    test rbx, rbx
-    jnz extra_arg
-    mov [arg2_ptr], rdi
-    jmp next_arg
-extra_arg:
-    jmp print_usage
-
-next_arg:
-    add rsi, 8
-    dec rcx
-    jmp parse_loop
-
-args_done:
-    mov rax, [arg1_ptr]
-    test rax, rax
-    jz print_usage
-    mov rax, [arg2_ptr]
-    test rax, rax
-    jz print_usage
-
-; open files ("-" means read from stdin)
-    mov rsi, [arg1_ptr]
-    cmp byte [rsi], '-'
-    jne .open1
-    cmp byte [rsi + 1], 0
-    jne .open1
-    xor rsi, rsi                        ;NULL -> default fd (stdin)
-.open1:
-    mov rdi, STDIN_FILENO
-    call open_file
-    mov [fd1], rax
-
-    mov rsi, [arg2_ptr]
-    cmp byte [rsi], '-'
-    jne .open2
-    cmp byte [rsi + 1], 0
-    jne .open2
-    xor rsi, rsi
-.open2:
-    mov rdi, STDIN_FILENO
-    call open_file
-    mov [fd2], rax
-
-    mov qword [bytes1], 0
-    mov qword [bytes2], 0
-    mov qword [pos1], 0
-    mov qword [pos2], 0
-
-    call read_next1
-    call read_next2
-
-main_loop:
-    cmp byte [eof1], 1
-    jne check_eof2
-    cmp byte [eof2], 1
-    je done
-; only file2 has data
-    mov rsi, line2
-    mov rdx, [len2]
-    mov bl, 2
-    call output_line
-    call read_next2
-    jmp main_loop
-
-check_eof2:
-    cmp byte [eof2], 1
-    jne compare_lines
-; only file1 has data
-    mov rsi, line1
-    mov rdx, [len1]
-    mov bl, 1
-    call output_line
-    call read_next1
-    jmp main_loop
-
-compare_lines:
-    mov rsi, line1
-    mov rdi, line2
-    call line_cmp
-    cmp rax, 0
-    je lines_equal
-    jl line1_less
-; line2 less
-    mov rsi, line2
-    mov rdx, [len2]
-    mov bl, 2
-    call output_line
-    call read_next2
-    jmp main_loop
-
-line1_less:
-    mov rsi, line1
-    mov rdx, [len1]
-    mov bl, 1
-    call output_line
-    call read_next1
-    jmp main_loop
-
-lines_equal:
-    mov rsi, line1
-    mov rdx, [len1]
-    mov bl, 3
-    call output_line
-    call read_next1
-    call read_next2
-    jmp main_loop
-
-done:
-    mov rax, SYS_CLOSE
-    mov rdi, [fd1]
-    syscall
-    mov rax, SYS_CLOSE
-    mov rdi, [fd2]
-    syscall
-    exit 0
-
-print_usage:
-    write STDERR_FILENO, usage_msg, usage_len
-    exit 1
-
-; read_next1: updates eof1 flag
-read_next1:
-    call read_line1
-    cmp rax, 0
-    jne .ok1
-    mov byte [eof1], 1
+; next_line: move file rbx to its next line
+next_line:
+    mov     rdi, [rbx + F_NEXT]
+    mov     rcx, [rbx + F_END]
+    sub     rcx, rdi
+    jz      .eof
+    mov     [rbx + F_LINE], rdi
+    mov     al, [delim]
+    repne   scasb
+    mov     [rbx + F_NEXT], rdi
+    jne     .unended
+    dec     rdi
+.unended:
+    sub     rdi, [rbx + F_LINE]
+    mov     [rbx + F_LEN], rdi
     ret
-.ok1:
-    mov byte [eof1], 0
+.eof:
+    mov     qword [rbx + F_LINE], 0
     ret
 
-; read_next2: updates eof2 flag
-read_next2:
-    call read_line2
-    cmp rax, 0
-    jne .ok2
-    mov byte [eof2], 1
-    ret
-.ok2:
-    mov byte [eof2], 0
-    ret
-
-; Compare two lines: rsi=line1, rdi=line2
-; returns rax = -1 if line1 < line2, 0 if equal, 1 if line1 > line2
-line_cmp:
-    xor rcx, rcx
-.compare_loop:
-    mov al, [rsi + rcx]
-    mov bl, [rdi + rcx]
-    cmp al, WHITESPACE_NL
-    je .end1
-    cmp bl, WHITESPACE_NL
-    je .end2
-    cmp al, bl
-    jne .diff
-    inc rcx
-    jmp .compare_loop
-.end1:
-    cmp bl, WHITESPACE_NL
-    je .equal
-    mov rax, -1
-    ret
-.end2:
-    mov rax, 1
-    ret
-.diff:
-    cmp al, bl
-    jl .less
-    mov rax, 1
-    ret
-.less:
-    mov rax, -1
-    ret
-.equal:
-    mov rax, 0
+; advance: next_line, and look whether it sorts before the last one. Files that
+; match throughout need no order, so at the end of the file the last two lines
+; are looked at again.
+advance:
+    mov     r14, [rbx + F_LINE]
+    mov     r15, [rbx + F_LEN]
+    call    next_line
+    cmp     qword [rbx + F_LINE], 0
+    jne     .moved
+    mov     rsi, [rbx + F_PREV]
+    mov     rcx, [rbx + F_PREVLEN]
+    mov     rdi, r14
+    mov     rdx, r15
+    jmp     .check
+.moved:
+    mov     rsi, r14
+    mov     rcx, r15
+    mov     rdi, [rbx + F_LINE]
+    mov     rdx, [rbx + F_LEN]
+.check:
+    mov     [rbx + F_PREV], r14
+    mov     [rbx + F_PREVLEN], r15
+    cmp     byte [unpaired], 0
+    je      .out
+    cmp     byte [rbx + F_BAD], 0
+    jne     .out
+    test    rsi, rsi
+    jz      .out
+    call    compare
+    jbe     .out
+    mov     byte [rbx + F_BAD], 1
+    mov     byte [status], 1
+    call    out_flush
+    mov     rsi, prefix
+    call    err_str
+    mov     rsi, [rbx + F_NAME]
+    call    err_str
+    mov     rsi, m_order
+    call    err_str
+.out:
     ret
 
-; Output line according to column
-; rsi = line pointer, rdx = length, bl = column (1-3)
-output_line:
-    mov r8, rsi
-    mov r9, rdx
-    cmp bl, 1
-    je .col1
-    cmp bl, 2
-    je .col2
-; column 3
-    cmp byte [show3], 0
-    je .ret
-    xor r10d, r10d
-    cmp byte [show1], 0
-    je .skip31
-    inc r10
-.skip31:
-    cmp byte [show2], 0
-    je .skip32
-    inc r10
-.skip32:
-    mov rsi, tab_char
-    mov rdx, 1
-.tab_loop3:
-    cmp r10, 0
-    je .after_tabs3
-    write STDOUT_FILENO, rsi, rdx
-    dec r10
-    jmp .tab_loop3
-.after_tabs3:
-    mov rsi, r8
-    mov rdx, r9
-    write STDOUT_FILENO, rsi, rdx
-    jmp .ret
-.col2:
-    cmp byte [show2], 0
-    je .ret
-    xor r10d, r10d
-    cmp byte [show1], 0
-    je .skip21
-    inc r10
-.skip21:
-    mov rsi, tab_char
-    mov rdx, 1
-.tab_loop2:
-    cmp r10, 0
-    je .after_tabs2
-    write STDOUT_FILENO, rsi, rdx
-    dec r10
-    jmp .tab_loop2
-.after_tabs2:
-    mov rsi, r8
-    mov rdx, r9
-    write STDOUT_FILENO, rsi, rdx
-    jmp .ret
-.col1:
-    cmp byte [show1], 0
-    je .ret
-    mov rsi, r8
-    mov rdx, r9
-    write STDOUT_FILENO, rsi, rdx
-.ret:
+; compare: rsi, rcx with rdi, rdx; flags as after an unsigned cmp
+compare:
+    mov     r8, rcx
+    mov     r9, rdx
+    cmp     rcx, rdx
+    cmova   rcx, rdx
+    cmp     eax, eax                    ;equal, for a length of 0
+    repe    cmpsb
+    jne     .out
+    cmp     r8, r9
+.out:
     ret
 
-; Read a line from file1 -> line1, len1
-; returns rax=1 if line read, 0 if EOF
-read_line1:
-    mov qword [len1], 0
-.read1_loop:
-    mov rax, [pos1]
-    cmp rax, [bytes1]
-    jl .buf1_has
-    mov rdi, [fd1]
-    mov rsi, buffer1
-    mov rdx, BUFFER_SIZE
-    mov rax, SYS_READ
-    syscall
-    cmp rax, 0
-    jle .eof1
-    mov [bytes1], rax
-    mov qword [pos1], 0
-.buf1_has:
-    mov rsi, buffer1
-    add rsi, [pos1]
-    mov al, [rsi]
-    inc qword [pos1]
-    cmp al, WHITESPACE_NL
-    je .end1
-    mov rdi, line1
-    add rdi, [len1]
-    mov [rdi], al
-    inc qword [len1]
-    cmp qword [len1], LINE_BUFFER_SIZE - 1
-    jl .read1_loop
-.end1:
-    mov rdi, line1
-    add rdi, [len1]
-    mov byte [rdi], WHITESPACE_NL
-    inc qword [len1]
-    mov rax, 1
-    ret
-.eof1:
-    cmp qword [len1], 0
-    je .true_eof1
-    mov rdi, line1
-    add rdi, [len1]
-    mov byte [rdi], WHITESPACE_NL
-    inc qword [len1]
-    mov rax, 1
-    ret
-.true_eof1:
-    mov rax, 0
-    ret
-
-; Read a line from file2 -> line2, len2
-; returns rax=1 if line read, 0 if EOF
-read_line2:
-    mov qword [len2], 0
-.read2_loop:
-    mov rax, [pos2]
-    cmp rax, [bytes2]
-    jl .buf2_has
-    mov rdi, [fd2]
-    mov rsi, buffer2
-    mov rdx, BUFFER_SIZE
-    mov rax, SYS_READ
-    syscall
-    cmp rax, 0
-    jle .eof2
-    mov [bytes2], rax
-    mov qword [pos2], 0
-.buf2_has:
-    mov rsi, buffer2
-    add rsi, [pos2]
-    mov al, [rsi]
-    inc qword [pos2]
-    cmp al, WHITESPACE_NL
-    je .end2
-    mov rdi, line2
-    add rdi, [len2]
-    mov [rdi], al
-    inc qword [len2]
-    cmp qword [len2], LINE_BUFFER_SIZE - 1
-    jl .read2_loop
-.end2:
-    mov rdi, line2
-    add rdi, [len2]
-    mov byte [rdi], WHITESPACE_NL
-    inc qword [len2]
-    mov rax, 1
-    ret
-.eof2:
-    cmp qword [len2], 0
-    je .true_eof2
-    mov rdi, line2
-    add rdi, [len2]
-    mov byte [rdi], WHITESPACE_NL
-    inc qword [len2]
-    mov rax, 1
-    ret
-.true_eof2:
-    mov rax, 0
+; show: print the line of file rbx in column eax, unless that is left out
+show:
+    cmp     byte [hide + rax], 0
+    jne     .out
+    mov     r14d, eax
+    mov     r15d, 1
+.indent:                                ;a tab for each column shown before
+    cmp     r15d, r14d
+    jae     .line
+    cmp     byte [hide + r15], 0
+    jne     .hidden
+    mov     al, 9
+    call    out_byte
+.hidden:
+    inc     r15d
+    jmp     .indent
+.line:
+    mov     rsi, [rbx + F_LINE]
+    mov     rdx, [rbx + F_LEN]
+    call    out_buf
+    mov     al, [delim]
+    call    out_byte
+.out:
     ret
