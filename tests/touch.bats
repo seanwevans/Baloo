@@ -37,3 +37,15 @@ load common
   run timeout 5 "$BIN/touch" "$TMP/p"
   assert_success
 }
+
+@test "touch — dates are in the local time zone" {
+  cd "$TMP"
+  TZ=EST5EDT,M3.2.0,M11.1.0 "$BIN/touch" -d '2024-07-01 12:00' summer
+  assert_equal "$(stat -c %Y summer)" 1719849600
+  TZ=EST5EDT,M3.2.0,M11.1.0 "$BIN/touch" -t 202401011200.30 winter
+  assert_equal "$(stat -c %Y winter)" 1704128430
+  TZ=EST5EDT,M3.2.0,M11.1.0 "$BIN/touch" -d 2024-07-01T12:00Z utc
+  assert_equal "$(stat -c %Y utc)" 1719835200
+  TZ=EST5EDT,M3.2.0,M11.1.0 "$BIN/touch" -d @5 seconds
+  assert_equal "$(stat -c %Y seconds)" 5
+}
