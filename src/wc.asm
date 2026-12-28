@@ -9,6 +9,11 @@
 
     %include "include/sysdefs.inc"
 
+    %define PROG "wc"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+
     %define BUFCAP 65536                ;input is processed one chunk at a time
     %define FL_l 1
     %define FL_w 2
@@ -18,16 +23,12 @@
 
 section .bss
     inbuf       resb BUFCAP
-    files       resq 256
     lengths     resq 5
     totals      resq 5
-    numbuf      resb 32
     optflags    resq 1
     optc        resq 1
     spacew      resq 1
     nfiles      resq 1
-    fi          resq 1
-    tmpname     resq 1
     had_err     resb 1
 ; do_wc state
     dw_fd       resq 1
@@ -45,15 +46,11 @@ section .bss
     pl_name     resq 1
     pl_i        resq 1
     pl_first    resq 1
-    pl_digptr   resq 1
-    pl_diglen   resq 1
-    pl_padn     resq 1
-    pl_sp       resb 1
 
 section .data
     total_str   db "total", 0
-    err_msg     db "wc: cannot open file", WHITESPACE_NL
-    err_len     equ $ - err_msg
+    optstring   db "clLmw", 0
+    dash        db "-", 0
 
 ; zero-width (combining) codepoint ranges, lo/hi pairs, 0 sentinel.
 zw_ranges:
@@ -99,73 +96,40 @@ section .text
 global _start
 
 _start:
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-    mov     qword [optflags], 0
-    mov     qword [nfiles], 0
-    mov     byte [had_err], 0
-
-parse:
-    cmp     r12, 0
-    je      parsed
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .isfile
-    cmp     byte [rdi + 1], 0
-    je      .isfile                     ;lone "-" -> stdin operand
-    lea     rsi, [rdi + 1]
-.fl:
-    movzx   eax, byte [rsi]
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt_any
     test    al, al
-    jz      .nextarg
-    cmp     al, 'l'
-    je      .fl_l
-    cmp     al, 'w'
-    je      .fl_w
-    cmp     al, 'm'
-    je      .fl_m
+    jz      parsed
+    mov     ecx, FL_c
     cmp     al, 'c'
-    je      .fl_c
+    je      .flag
+    mov     ecx, FL_l
+    cmp     al, 'l'
+    je      .flag
+    mov     ecx, FL_L
     cmp     al, 'L'
-    je      .fl_L
-    inc     rsi
-    jmp     .fl
-.fl_l:
-    or      qword [optflags], FL_l
-    inc     rsi
-    jmp     .fl
-.fl_w:
-    or      qword [optflags], FL_w
-    inc     rsi
-    jmp     .fl
-.fl_m:
-    or      qword [optflags], FL_m
-    inc     rsi
-    jmp     .fl
-.fl_c:
-    or      qword [optflags], FL_c
-    inc     rsi
-    jmp     .fl
-.fl_L:
-    or      qword [optflags], FL_L
-    inc     rsi
-    jmp     .fl
-.isfile:
-    mov     rcx, [nfiles]
-    mov     [files + rcx*8], rdi
-    inc     qword [nfiles]
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
+    je      .flag
+    mov     ecx, FL_m
+    cmp     al, 'm'
+    je      .flag
+    mov     ecx, FL_w
+    cmp     al, 'w'
+    je      .flag
+    usage   1, "wc [-clLmw] [FILE...]"
+.flag:
+    or      [optflags], rcx
+    jmp     .options
 
 parsed:
     cmp     qword [optflags], 0
     jne     .haveflags
     mov     qword [optflags], FL_l | FL_w | FL_c
 .haveflags:
-    mov     rax, [nfiles]
+    mov     rax, [opt_argc]
+    sub     rax, [opt_idx]
+    mov     [nfiles], rax
     mov     [optc], rax
 
 ;spacew = 7 unless optc==1, or (optc==0 and a single field)
@@ -198,39 +162,20 @@ parsed:
     call    do_wc_and_print
     jmp     totals_out
 .files:
-    mov     qword [fi], 0
-.floop:
-    mov     rax, [fi]
-    cmp     rax, [nfiles]
-    jge     totals_out
-    mov     rcx, [fi]
-    mov     rdi, [files + rcx*8]
-    cmp     byte [rdi], '-'
-    jne     .open
-    cmp     byte [rdi + 1], 0
-    jne     .open
-    mov     rsi, rdi                    ;name "-"
-    mov     rdi, STDIN_FILENO
-    jmp     .call
-.open:
-    mov     [tmpname], rdi
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
+    call    next_arg
     test    rax, rax
-    js      .openfail
-    mov     rsi, [tmpname]
+    jz      totals_out
+    mov     rbx, rax
     mov     rdi, rax
-.call:
+    call    open_in
+    jc      .openfail
+    mov     rdi, rax
+    mov     rsi, rbx
     call    do_wc_and_print
-.fnext:
-    inc     qword [fi]
-    jmp     .floop
+    jmp     .files
 .openfail:
-    write   STDERR_FILENO, err_msg, err_len
     mov     byte [had_err], 1
-    jmp     .fnext
+    jmp     .files
 
 totals_out:
     cmp     qword [nfiles], 1
@@ -239,10 +184,8 @@ totals_out:
     mov     rsi, total_str
     call    print_lengths
 .end:
-    movzx   eax, byte [had_err]
-    mov     rdi, rax
-    mov     rax, SYS_EXIT
-    syscall
+    movzx   edi, byte [had_err]
+    jmp     finish_rdi
 
 ; do_wc_and_print: rdi = fd, rsi = name (0 = stdin, no name printed).
 do_wc_and_print:
@@ -337,12 +280,8 @@ do_wc_and_print:
     jbe     .noclose
     mov     [totals + 32], rax
 .noclose:
-;close non-stdin fd
     mov     rdi, [dw_fd]
-    cmp     rdi, STDIN_FILENO
-    je      .print
-    mov     rax, SYS_CLOSE
-    syscall
+    call    close_in
 .print:
     mov     rdi, lengths
     mov     rsi, [dw_name]
@@ -371,9 +310,20 @@ wc_refill:
     sub     rdx, [dw_len]
     syscall
     test    rax, rax
-    jle     .eof                        ;end of input or read error
+    js      .error
+    jz      .eof
     add     [dw_len], rax
     jmp     .more
+.error:
+    cmp     rax, -EINTR
+    je      .more
+    mov     rdi, [dw_name]
+    test    rdi, rdi
+    jnz     .named
+    mov     rdi, dash
+.named:
+    call    warn_errno
+    mov     byte [had_err], 1
 .eof:
     mov     qword [dw_eof], 1
 .ret:
@@ -566,74 +516,28 @@ print_lengths:
     jz      .next
     cmp     qword [pl_first], 1
     je      .noprefix
-    mov     byte [pl_sp], ' '
-    write   STDOUT_FILENO, pl_sp, 1
+    mov     al, ' '
+    call    out_byte
 .noprefix:
     mov     qword [pl_first], 0
     mov     rax, [pl_i]
     mov     rcx, [pl_base]
     mov     rdi, [rcx + rax*8]
-    mov     rsi, [spacew]
-    call    print_num_padded
+    mov     rax, rdi
+    mov     r8, [spacew]
+    mov     r9b, ' '
+    call    out_uint_pad
 .next:
     inc     qword [pl_i]
     jmp     .loop
 .name:
     cmp     qword [pl_name], 0
     je      .nl
-    mov     byte [pl_sp], ' '
-    write   STDOUT_FILENO, pl_sp, 1
+    mov     al, ' '
+    call    out_byte
     mov     rsi, [pl_name]
-    call    print_cstr
+    call    out_str
 .nl:
-    mov     byte [pl_sp], WHITESPACE_NL
-    write   STDOUT_FILENO, pl_sp, 1
-    ret
-
-; print_num_padded: rdi = value, rsi = min field width (space-padded).
-print_num_padded:
-    mov     rax, rdi
-    lea     rcx, [numbuf + 31]
-    mov     r8, 10
-    xor     r9, r9
-.d:
-    xor     rdx, rdx
-    div     r8
-    add     dl, '0'
-    dec     rcx
-    mov     [rcx], dl
-    inc     r9
-    test    rax, rax
-    jnz     .d
-    mov     [pl_digptr], rcx
-    mov     [pl_diglen], r9
-    mov     rax, rsi
-    sub     rax, r9
-    jle     .digits
-    mov     [pl_padn], rax
-.pad:
-    mov     byte [pl_sp], ' '
-    write   STDOUT_FILENO, pl_sp, 1
-    dec     qword [pl_padn]
-    jnz     .pad
-.digits:
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rsi, [pl_digptr]
-    mov     rdx, [pl_diglen]
-    syscall
-    ret
-
-; print_cstr: rsi = NUL-terminated string -> stdout.
-print_cstr:
-    xor     rdx, rdx
-.len:
-    cmp     byte [rsi + rdx], 0
-    je      .out
-    inc     rdx
-    jmp     .len
-.out:
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    syscall
+    mov     al, 10
+    call    out_byte
     ret
