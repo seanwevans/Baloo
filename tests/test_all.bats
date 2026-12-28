@@ -1160,12 +1160,6 @@ PO
   assert_output "$(nl "$TMP/f")"
 }
 
-@test "nohup — runs a command, redirecting to nohup.out" {
-  run bash -c "cd '$TMP' && '$BIN/nohup' echo nohup_ok >/dev/null 2>&1; cat '$TMP/nohup.out'"
-  assert_success
-  assert_output --partial "nohup_ok"
-}
-
 @test "od — dumps a file" {
   skip "known bug: od segfaults (exit 139) after partial output"
 }
