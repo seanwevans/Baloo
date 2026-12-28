@@ -33,7 +33,8 @@
     %define SRCCAP 4194304
     %define LINECAP 65536
     %define OUTCAP 65536
-    %define PATHCAP 4096
+    %define PATHCAP 4098                ;one more than any path that works
+    %define ARGCAP 131072               ;no argument or variable is longer
     %define DIRCAP 65536
     %define MAXPATHS 64
     %define MAXSECTS 16
@@ -55,7 +56,7 @@ section .bss
     manpathcnt  resq 1
 sections    resq MAXSECTS
 sectioncnt  resq 1
-    pathtext    resb PATHCAP
+    pathtext    resb ARGCAP
 
     opt_k       resq 1
     opt_M       resq 1
@@ -506,13 +507,16 @@ base_name:
     ret
 
 ; path_append: add the NUL terminated rsi to pathbuf, which rdi says is
-; already that long. rax is the new length.
+; already that long. rax is the new length. What does not fit is dropped, and
+; then the path is too long for the kernel.
 path_append:
     xor     rcx, rcx
 .byte:
     movzx   eax, byte [rsi + rcx]
     test    al, al
     jz      .done
+    cmp     rdi, PATHCAP - 1
+    jae     .done
     mov     [pathbuf + rdi], al
     inc     rdi
     inc     rcx
@@ -889,8 +893,11 @@ exec_on_path:
     jz      .last
     cmp     al, ':'
     je      .try
+    cmp     r13, PATHCAP - 2
+    jae     .long
     mov     [pathbuf + r13], al
     inc     r13
+.long:
     inc     r12
     jmp     .component
 .try:
@@ -1374,7 +1381,9 @@ copy_name:
     test    cl, cl
     jz      .out
     inc     rax
-    jmp     .byte
+    cmp     rax, PATHCAP - 1
+    jb      .byte
+    mov     byte [rdi + rax], 0
 .out:
     ret
 
