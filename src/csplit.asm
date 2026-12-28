@@ -11,7 +11,7 @@
 ;   -s  do not print the sizes of files
 ;   -z  leave out empty files
 ;
-; See include/bre.inc for the regular expressions.
+; See include/regex.inc for the regular expressions.
 
     %include "include/sysdefs.inc"
 
@@ -20,7 +20,7 @@
     %include "include/util.inc"
     %include "include/permute.inc"
     %include "include/slurp.inc"
-    %include "include/bre.inc"
+    %include "include/regex.inc"
 
     %define PATHCAP 4096
 
@@ -224,7 +224,8 @@ parse_pattern:
     mov     rsi, rbx
     sub     rdx, rbx
     dec     rdx
-    call    bre_compile
+    xor     edi, edi
+    call    rx_compile
     jc      .badregex
     mov     [regex], rax
 .repetition:
@@ -380,7 +381,8 @@ split_at_match:
 .whole:
     sub     rdx, rsi
     mov     rdi, [regex]
-    call    bre_search
+    xor     ecx, ecx
+    call    rx_search
     jc      .line
     mov     rax, [current]
     add     rax, [number]
