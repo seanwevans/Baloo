@@ -1122,10 +1122,6 @@ PO
   assert_output "apples"
 }
 
-@test "ngettext — selects singular form" {
-  skip "known bug: ngettext segfaults (exit 139) when N is 1"
-}
-
 @test "nl — numbers lines" {
   printf 'a\n\nb\n' >"$TMP/f"
   run "$BIN/nl" "$TMP/f"

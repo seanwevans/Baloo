@@ -1,77 +1,41 @@
-; src/ngettext.asm
+; src/ngettext.asm -- ngettext(1): choose between singular and plural text.
+; Usage: ngettext MSGID MSGID-PLURAL COUNT
+; Prints MSGID when COUNT is 1 and MSGID-PLURAL otherwise. Message catalogs are
+; not consulted, so this is what a program shows without a translation.
 
     %include "include/sysdefs.inc"
 
-section .bss
+    %define PROG "ngettext"
 
-section .data
-    newline     db WHITESPACE_NL
-    err_msg     db "ngettext: missing operand", 10
-    err_len     equ $ - err_msg
+    %include "include/util.inc"
 
 section .text
 global _start
 
 _start:
-    mov     rsi, rsp                    ;argc pointer
-    mov     rdi, [rsi]
-    cmp     rdi, 4
-    jl      missing_operand
-
-    add     rsi, 8                      ;skip argc
-    add     rsi, 8                      ;skip argv[0]
-    mov     r8, [rsi]                   ;singular msgid
-    add     rsi, 8
-    mov     r9, [rsi]                   ;plural msgid
-    add     rsi, 8
-    mov     rdi, [rsi]                  ;n argument
-    call    atoi
-    mov     rdx, rax
-
-    cmp     rdx, 1
-    jne     .use_plural
-
-    mov     rsi, r8
-    call    strlen
-    mov     rdx, rbx
-    write   STDOUT_FILENO, rsi, rdx
-    write   STDOUT_FILENO, newline, 1
-    exit    0
-
-.use_plural:
-    mov     rsi, r9
-    call    strlen
-    mov     rdx, rbx
-    write   STDOUT_FILENO, rsi, rdx
-    write   STDOUT_FILENO, newline, 1
-    exit    0
-
-missing_operand:
-    write   STDERR_FILENO, err_msg, err_len
-    exit    1
-
-; Convert string in RDI to integer in RAX (returns 0 on error)
-atoi:
-    xor     rax, rax
-    xor     rcx, rcx
-
-atoi_loop:
-    movzx   r8, byte [rdi + rcx]
-    test    r8, r8
-    jz      atoi_done
-    cmp     r8, '0'
-    jl      atoi_error
-    cmp     r8, '9'
-    jg      atoi_error
-    imul    rax, 10
-    sub     r8, '0'
-    add     rax, r8
-    inc     rcx
-    jmp     atoi_loop
-
-atoi_done:
-    ret
-
-atoi_error:
-    xor     rax, rax
-    ret
+    args_init
+    call    next_arg
+    mov     rbx, rax                    ;singular
+    call    next_arg
+    mov     r12, rax                    ;plural
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+    mov     r13, rax
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    mov     rdi, r13
+    call    parse_uint
+    jc      .badcount
+    cmp     rax, 1
+    cmove   r12, rbx
+    mov     rsi, r12
+    call    out_str
+    mov     al, 10
+    call    out_byte
+    finish  0
+.badcount:
+    die     1, "invalid count"
+.usage:
+    usage   1, "ngettext MSGID MSGID-PLURAL COUNT"
