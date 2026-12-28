@@ -88,3 +88,110 @@ EOF
   assert_output --partial "divide by zero"
   assert_output --partial "ok"
 }
+
+@test "m4: format" {
+    cat > "$TMP/in" <<'EOF'
+format(`[%d|%5d|%-5d|%05d|%x|%#o|%c]', 1, -2, 3, 4, 255, 8, 65)
+format(`[%s|%5s|%-5s|%.2s|%%]', abc, abc, abc, abc)
+format(`[%.2f|%10.3e|%g|%*d]', 1.5, 12345.678, 0.0001, 4, 7)
+EOF
+    run "$BIN/m4" "$TMP/in"
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "[1|   -2|3    |00004|ff|010|A]" ]
+    [ "${lines[1]}" = "[abc|  abc|abc  |ab|%]" ]
+    [ "${lines[2]}" = "[1.50| 1.235e+04|0.0001|   7]" ]
+}
+
+@test "m4: regexp and patsubst" {
+    cat > "$TMP/in" <<'EOF'
+regexp(`GNUs not Unix', `\<[a-z]\w+') regexp(`abc', `x')
+regexp(`GNUs not Unix', `\w\(\w+\)$', `*** \& *** \1 ***')
+patsubst(`GNUs not Unix', `\w+', `(\&)')
+patsubst(`one
+two', `^', `> ')
+patsubst(`GNUs not Unix', `[A-Z][a-z]+')
+EOF
+    run "$BIN/m4" "$TMP/in"
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "5 -1" ]
+    [ "${lines[1]}" = "*** Unix *** nix ***" ]
+    [ "${lines[2]}" = "(GNUs) (not) (Unix)" ]
+    [ "${lines[3]}" = "> one" ]
+    [ "${lines[4]}" = "> two" ]
+    [ "${lines[5]}" = "GN not " ]
+}
+
+@test "m4: definitions are frozen and loaded again" {
+    cat > "$TMP/f" <<'EOF'
+define(`a',`one $1')pushdef(`a',`two $1')define(`l',defn(`len'))dnl
+changequote([,])divert(3)kept
+EOF
+    "$BIN/m4" -F "$TMP/state" "$TMP/f"
+    grep -q '^V1$' "$TMP/state"
+    printf 'divert(0)a(x) popdef([a])a(y) l([abc])\n' > "$TMP/in"
+    run "$BIN/m4" -R "$TMP/state" "$TMP/in"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$(printf 'two x one y 3\nkept')" ]
+    echo V9 > "$TMP/state"
+    run "$BIN/m4" -R "$TMP/state" "$TMP/in"
+    [ "$status" -eq 63 ]
+}
+
+@test "m4: traces" {
+    cat > "$TMP/in" <<'EOF'
+define(`f',`<$1>')f(`a', 2)f
+EOF
+    cat > "$TMP/want" <<'EOF'
+m4trace:in:1: -1- f(`a', `2') -> `<a>'
+m4trace:in:1: -1- f -> `<>'
+EOF
+    cd "$TMP"
+    run "$BIN/m4" -daeqfl -t f -o log in
+    [ "$status" -eq 0 ]
+    [ "$output" = "<a><>" ]
+    cmp log want
+    cat > in <<'EOF'
+debugmode(`c')traceon(`len')len(ab)
+EOF
+    run "$BIN/m4" in
+    [ "${lines[0]}" = "m4trace: -1- len ..." ]
+    [ "${lines[1]}" = "m4trace: -1- len -> ???" ]
+    [ "${lines[2]}" = "m4trace: -1- len(...)" ]
+}
+
+@test "m4: #line lines, limits and errors" {
+    printf 'a\ndefine(`x'"'"',`1\n2'"'"')dnl\nx\nb\n' > "$TMP/in"
+    cd "$TMP"
+    run "$BIN/m4" -s in
+    [ "$output" = "$(printf '#line 1 "in"\na\n#line 4\n1\n#line 4\n2\nb')" ]
+    echo 'define(`r'"'"',`r(r)'"'"')r' > in
+    run "$BIN/m4" -L 20 in
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"recursion limit of 20 exceeded"* ]]
+    echo 'len(a,b)c' > in
+    run "$BIN/m4" -E in
+    [ "$status" -eq 1 ]
+    [ "${lines[1]}" = "1c" ]
+    run "$BIN/m4" -EE in
+    [ "$status" -eq 1 ]
+    [ "${#lines[@]}" -eq 1 ]
+    run "$BIN/m4" -Q in
+    [ "$status" -eq 0 ]
+    [ "$output" = "1c" ]
+}
+
+@test "m4: -G takes the GNU extensions away" {
+    echo 'define(`f'"'"',`$11'"'"')f(a) format(b) unix.' > "$TMP/in"
+    run "$BIN/m4" -G "$TMP/in"
+    [ "$status" -eq 0 ]
+    [ "$output" = "a1 format(b) ." ]
+}
+
+@test "m4: runs Autoconf" {
+    command -v autoconf > /dev/null || skip "no autoconf"
+    cd "$TMP"
+    printf 'AC_INIT([demo],[1.0])\nAC_PROG_CC\nAC_CONFIG_FILES([Makefile])\nAC_OUTPUT\n' > configure.ac
+    M4="$BIN/m4" autoconf -o configure
+    grep -q "PACKAGE_VERSION='1.0'" configure
+    sh -n configure
+}
