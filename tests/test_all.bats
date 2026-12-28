@@ -1033,8 +1033,15 @@ PO
 }
 
 @test "lp — accepts input" {
-  run bash -c "echo page | '$BIN/lp'"
+  : >"$TMP/printer"
+  run bash -c "echo page | HOME='$TMP' '$BIN/lp' -d '$TMP/printer'"
   assert_success
+  assert_output "request id is printer-1 (1 file(s))"
+  for _ in {1..100}; do
+    [ -s "$TMP/printer" ] && break
+    sleep 0.1
+  done
+  assert_equal "$(cat "$TMP/printer")" "page"
 }
 
 @test "man — shows documentation" {
