@@ -12,15 +12,29 @@
 ; local mbox delivery rather than handing the message to a mail transfer
 ; agent.
 ;
+; A line of the body that starts with "From " would begin another message, so
+; it gets a ">" in front, and so does one that has some of those already. The
+; mailbox is locked with flock(2) while it changes, and gets its old size back
+; when the message cannot be written completely.
+;
 ; Interactive reading of a mailbox, the tilde escapes, Cc/Bcc, MIME, and
 ; handing off to an MTA are out of scope.
 
     %include "include/sysdefs.inc"
 
+    %define PROG "mailx"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+    %include "include/lines.inc"
+
+    %define SYS_FLOCK 73
+    %define LOCK_EX 2
+    %define SEEK_END 2
+    %define MSG_CAP 65536
+
 section .bss
-    bodybuf     resb 1048576
-    msgbuf      resb 1100000
-    mboxpath    resb 4096
+    reader      resb LR_SIZE
     date_scr    resb 32
 
     as_days     resq 1
@@ -31,13 +45,13 @@ section .bss
     as_mon      resq 1
     as_day      resq 1
 
-    subject_ptr resq 1
-    mbox_ptr    resq 1
-    sender_ptr  resq 1
-    rcpts       resq 256
-    nrcpt       resq 1
-    body_len    resq 1
-    envp_ptr    resq 1
+    subject     resq 1
+    mailbox     resq 1
+    sender      resq 1
+    box_fd      resq 1
+    old_size    resq 1
+    msg_len     resq 1
+    msg_mem     resb MSG_CAP
 
 section .data
     s_from      db "From ", 0
@@ -48,275 +62,310 @@ section .data
     mail_pre    db "MAIL=", 0
     var_mail    db "/var/mail/", 0
     default_user db "user", 0
+    optstring   db "f:s:", 0
     wday_names  db "SunMonTueWedThuFriSat"
     mon_names   db "JanFebMarAprMayJunJulAugSepOctNovDec"
-    norcpt_msg  db "mailx: no recipients specified", 10
-    norcpt_len  equ $ - norcpt_msg
-    open_msg    db "mailx: cannot open mailbox", 10
-    open_len    equ $ - open_msg
 
 section .text
 global _start
 
 _start:
-    pop     rbx                         ;argc
-    mov     r12, rsp                    ;argv pointer
-    lea     r13, [r12 + rbx*8 + 8]      ;envp
-    mov     [envp_ptr], r13
-
-    mov     qword [subject_ptr], 0
-    mov     qword [mbox_ptr], 0
-    mov     qword [nrcpt], 0
-
-    mov     rcx, 1
-.parse:
-    cmp     rcx, rbx
-    jae     .parsed
-    mov     rsi, [r12 + rcx*8]
-    cmp     byte [rsi], '-'
-    jne     .rcpt
-    cmp     byte [rsi + 1], 0
-    je      .rcpt
-    mov     al, [rsi + 1]
+    args_init
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    test    al, al
+    jz      .parsed
+    cmp     al, '?'
+    je      .usage
+    mov     rdx, [opt_arg]
     cmp     al, 's'
-    je      .opt_s
-    cmp     al, 'f'
-    je      .opt_f
-    inc     rcx                         ;ignore other options
-    jmp     .parse
-
-.opt_s:
-    cmp     byte [rsi + 2], 0
-    je      .s_sep
-    lea     rax, [rsi + 2]
-    mov     [subject_ptr], rax
-    inc     rcx
-    jmp     .parse
-.s_sep:
-    inc     rcx
-    cmp     rcx, rbx
-    jae     .parsed
-    mov     rax, [r12 + rcx*8]
-    mov     [subject_ptr], rax
-    inc     rcx
-    jmp     .parse
-
-.opt_f:
-    cmp     byte [rsi + 2], 0
-    je      .f_sep
-    lea     rax, [rsi + 2]
-    mov     [mbox_ptr], rax
-    inc     rcx
-    jmp     .parse
-.f_sep:
-    inc     rcx
-    cmp     rcx, rbx
-    jae     .parsed
-    mov     rax, [r12 + rcx*8]
-    mov     [mbox_ptr], rax
-    inc     rcx
-    jmp     .parse
-
-.rcpt:
-    mov     rax, [nrcpt]
-    mov     [rcpts + rax*8], rsi
-    inc     rax
-    mov     [nrcpt], rax
-    inc     rcx
-    jmp     .parse
-
+    je      .subject
+    mov     [mailbox], rdx
+    jmp     .options
+.subject:
+    mov     [subject], rdx
+    jmp     .options
 .parsed:
-    cmp     qword [nrcpt], 0
-    je      .no_rcpt
+    call    next_arg
+    mov     r12, rax                    ;the first recipient
+    test    rax, rax
+    jz      .norcpt
 
 ; sender = $LOGNAME or $USER or "user"
     mov     rdi, logname_pre
-    mov     rsi, [envp_ptr]
-    call    __find_env
-    test    rax, rax
+    call    variable
     jnz     .have_sender
     mov     rdi, user_pre
-    mov     rsi, [envp_ptr]
-    call    __find_env
-    test    rax, rax
+    call    variable
     jnz     .have_sender
     mov     rax, default_user
 .have_sender:
-    mov     [sender_ptr], rax
+    mov     [sender], rax
 
-; read the message body from standard input
-    xor     rdi, rdi
-    mov     rsi, bodybuf
-    mov     rdx, 1048576
-    call    slurp
-    mov     [body_len], rax
-
-; choose the destination mailbox
-    cmp     qword [mbox_ptr], 0
-    jne     .build_msg
+; the mailbox
+    cmp     qword [mailbox], 0
+    jne     .open
     mov     rdi, mail_pre
-    mov     rsi, [envp_ptr]
-    call    __find_env
-    test    rax, rax
-    jz      .default_box
-    mov     [mbox_ptr], rax
-    jmp     .build_msg
-.default_box:
-    mov     rdi, mboxpath               ;/var/mail/<sender>
+    call    variable
+    jnz     .have_box
+    mov     rdi, [sender]               ;/var/mail/<sender>
+    call    length
+    lea     rdi, [rax + 16]
+    call    xalloc
+    mov     rdi, rax
     mov     rsi, var_mail
-    call    app_strz_to
-    mov     rsi, [sender_ptr]
-    call    app_strz_to
-    mov     byte [rdi], 0
-    mov     qword [mbox_ptr], mboxpath
+    call    copy
+    mov     rsi, [sender]
+    call    copy
+.have_box:
+    mov     [mailbox], rax
+.open:
+    mov     eax, SYS_OPEN
+    mov     rdi, [mailbox]
+    mov     esi, O_WRONLY | O_CREAT | O_APPEND
+    mov     edx, 0o600
+    syscall
+    test    rax, rax
+    js      .boxfail
+    mov     [box_fd], rax
+.lock:
+    mov     eax, SYS_FLOCK
+    mov     rdi, [box_fd]
+    mov     esi, LOCK_EX
+    syscall
+    cmp     rax, -EINTR
+    je      .lock
+    mov     eax, SYS_LSEEK              ;fails for what is not a file
+    mov     rdi, [box_fd]
+    xor     esi, esi
+    mov     edx, SEEK_END
+    syscall
+    mov     [old_size], rax
 
-;------------------------------------------------------------------
-; compose the mbox message in msgbuf
-;------------------------------------------------------------------
-.build_msg:
-    mov     rbx, msgbuf
-
-    mov     rsi, s_from                 ;"From "
-    call    app_strz
-    mov     rsi, [sender_ptr]
-    call    app_strz
+    mov     rsi, s_from                 ;envelope: "From SENDER DATE"
+    call    msg_str
+    mov     rsi, [sender]
+    call    msg_str
     mov     al, ' '
-    call    app_byte
-
-    mov     rax, SYS_TIME               ;date for the envelope and header
-    xor     rdi, rdi
+    call    msg_byte
+    mov     eax, SYS_TIME
+    xor     edi, edi
     syscall
     mov     rdi, rax
+    push    r12
     call    format_asctime
+    pop     r12
     mov     rsi, date_scr
-    mov     rcx, 24
-    call    app_mem
+    mov     edx, 24
+    call    msg_buf
     mov     al, 10
-    call    app_byte
+    call    msg_byte
 
-    mov     rsi, s_to                   ;the To header and recipients
-    call    app_strz
-    xor     r14, r14
-.to_loop:
-    cmp     r14, [nrcpt]
-    jae     .to_done
-    test    r14, r14
-    jz      .to_nospace
+    mov     rsi, s_to
+    call    msg_str
+.recipient:
+    mov     rsi, r12
+    call    msg_str
+    call    next_arg
+    mov     r12, rax
+    test    rax, rax
+    jz      .to_done
     mov     al, ' '
-    call    app_byte
-.to_nospace:
-    mov     rsi, [rcpts + r14*8]
-    call    app_strz
-    inc     r14
-    jmp     .to_loop
+    call    msg_byte
+    jmp     .recipient
 .to_done:
     mov     al, 10
-    call    app_byte
-
-    cmp     qword [subject_ptr], 0      ;the Subject header when given
+    call    msg_byte
+    cmp     qword [subject], 0
     je      .no_subject
     mov     rsi, s_subject
-    call    app_strz
-    mov     rsi, [subject_ptr]
-    call    app_strz
+    call    msg_str
+    mov     rsi, [subject]
+    call    msg_str
     mov     al, 10
-    call    app_byte
+    call    msg_byte
 .no_subject:
-
-    mov     al, 10                      ;blank line before the body
-    call    app_byte
-
-    mov     rsi, bodybuf                ;body
-    mov     rcx, [body_len]
-    call    app_mem
-
-    mov     rcx, [body_len]             ;ensure the body ends with a newline
-    test    rcx, rcx
-    jz      .add_nl
-    cmp     byte [bodybuf + rcx - 1], 10
-    je      .body_nl_ok
-.add_nl:
     mov     al, 10
-    call    app_byte
-.body_nl_ok:
-    mov     al, 10                      ;blank line separates mbox messages
-    call    app_byte
+    call    msg_byte
 
-;------------------------------------------------------------------
-; append the message to the mailbox
-;------------------------------------------------------------------
-    mov     rax, SYS_OPEN
-    mov     rdi, [mbox_ptr]
-    mov     rsi, O_WRONLY | O_CREAT | O_APPEND
-    mov     rdx, 384                    ;0600
+    xor     ebx, ebx                    ;1 once there is a line
+.body:
+    mov     rdi, reader
+    call    lr_next
+    jc      .end
+    mov     ebx, 1
+    mov     r12, rsi
+    mov     r13, rdx
+    call    is_from
+    jne     .line
+    mov     al, '>'
+    call    msg_byte
+.line:
+    mov     rsi, r12
+    mov     rdx, r13
+    call    msg_buf
+    mov     al, 10
+    call    msg_byte
+    jmp     .body
+.end:
+    mov     rax, [reader + LR_ERR]
+    test    rax, rax
+    js      .readfail
+    test    ebx, ebx
+    jnz     .separate
+    mov     al, 10
+    call    msg_byte
+.separate:                              ;an empty line goes between messages
+    mov     al, 10
+    call    msg_byte
+    call    msg_flush
+    mov     eax, SYS_CLOSE
+    mov     rdi, [box_fd]
     syscall
     test    rax, rax
-    js      .open_err
-    mov     r15, rax
-    mov     rax, SYS_WRITE
-    mov     rdi, r15
-    mov     rsi, msgbuf
-    mov     rdx, rbx
-    sub     rdx, msgbuf
-    syscall
-    mov     rax, SYS_CLOSE
-    mov     rdi, r15
-    syscall
-    exit    0
+    js      .boxfail
+    finish  0
+.readfail:
+    push    rax
+    call    msg_undo
+    pop     rax
+    xor     edi, edi
+    call    warn_errno
+    finish  1
+.boxfail:
+    mov     rdi, [mailbox]
+    call    warn_errno
+    finish  1
+.norcpt:
+    die     1, "no recipients specified"
+.usage:
+    usage   1, "mailx [-s SUBJECT] [-f MAILBOX] RECIPIENT..."
 
-.no_rcpt:
-    write   STDERR_FILENO, norcpt_msg, norcpt_len
-    exit    1
-.open_err:
-    write   STDERR_FILENO, open_msg, open_len
-    exit    1
+; variable: rax = the variable rdi, ZF set when it is not there or empty
+variable:
+    mov     rsi, [opt_envp]
+    call    __find_env
+    test    rax, rax
+    jz      .out
+    cmp     byte [rax], 0
+.out:
+    ret
 
-;------------------------------------------------------------------
-; app_strz - append the NUL-terminated string at rsi to [rbx].
-; app_mem  - append rcx bytes at rsi to [rbx].
-; app_byte - append al to [rbx]. All advance rbx.
-;------------------------------------------------------------------
-app_strz:
-    mov     al, [rsi]
-    test    al, al
-    jz      .done
-    mov     [rbx], al
-    inc     rbx
+length:
+    xor     eax, eax
+.char:
+    cmp     byte [rdi + rax], 0
+    je      .out
+    inc     rax
+    jmp     .char
+.out:
+    ret
+
+; copy: the string rsi to rdi, which is left at its end
+copy:
+    mov     cl, [rsi]
+    mov     [rdi], cl
+    test    cl, cl
+    jz      .out
     inc     rsi
-    jmp     app_strz
-.done:
-    ret
-
-app_mem:
-    test    rcx, rcx
-    jz      .done
-.l:
-    mov     al, [rsi]
-    mov     [rbx], al
-    inc     rsi
-    inc     rbx
-    dec     rcx
-    jnz     .l
-.done:
-    ret
-
-app_byte:
-    mov     [rbx], al
-    inc     rbx
-    ret
-
-;------------------------------------------------------------------
-; app_strz_to - append the NUL-terminated string at rsi to [rdi].
-;------------------------------------------------------------------
-app_strz_to:
-    mov     al, [rsi]
-    test    al, al
-    jz      .done
-    mov     [rdi], al
     inc     rdi
+    jmp     copy
+.out:
+    ret
+
+; is_from: ZF set when the line rsi, rdx starts with "From ", or that after ">"
+is_from:
+    test    rdx, rdx
+    jz      .no
+    cmp     byte [rsi], '>'
+    jne     .word
     inc     rsi
-    jmp     app_strz_to
-.done:
+    dec     rdx
+    jmp     is_from
+.word:
+    cmp     rdx, 5
+    jb      .no
+    cmp     dword [rsi], 'From'
+    jne     .out
+    cmp     byte [rsi + 4], ' '
+.out:
+    ret
+.no:
+    or      eax, 1
+    ret
+
+; msg_str, msg_buf, msg_byte: add the string rsi, the rdx bytes at rsi, or al to
+; the message. A newline inside a string would make up a header, so it becomes
+; a space.
+msg_str:
+    push    rbx
+    mov     rbx, rsi
+.char:
+    mov     al, [rbx]
+    inc     rbx
+    test    al, al
+    jz      .out
+    cmp     al, 10
+    jne     .put
+    mov     al, ' '
+.put:
+    call    msg_byte
+    jmp     .char
+.out:
+    pop     rbx
+    ret
+
+msg_buf:
+    push    rbx
+    push    r12
+    mov     rbx, rsi
+    mov     r12, rdx
+.char:
+    test    r12, r12
+    jz      .out
+    mov     al, [rbx]
+    inc     rbx
+    dec     r12
+    call    msg_byte
+    jmp     .char
+.out:
+    pop     r12
+    pop     rbx
+    ret
+
+msg_byte:
+    mov     rcx, [msg_len]
+    mov     [msg_mem + rcx], al
+    inc     rcx
+    mov     [msg_len], rcx
+    cmp     rcx, MSG_CAP
+    jae     msg_flush
+    ret
+
+msg_flush:
+    mov     rdi, [box_fd]
+    mov     rsi, msg_mem
+    mov     rdx, [msg_len]
+    mov     qword [msg_len], 0
+    call    write_all
+    jc      .fail
+    ret
+.fail:
+    push    rax
+    call    msg_undo
+    pop     rax
+    jmp     _start.boxfail
+
+; msg_undo: take what there is of the message out of the mailbox
+msg_undo:
+    mov     rsi, [old_size]
+    test    rsi, rsi
+    js      .out
+    mov     eax, SYS_FTRUNCATE
+    mov     rdi, [box_fd]
+    syscall
+.out:
     ret
 
 ;------------------------------------------------------------------
@@ -525,27 +574,4 @@ put4:
     mov     [rdi + 2], al
     add     dl, '0'
     mov     [rdi + 3], dl
-    ret
-
-;------------------------------------------------------------------
-; slurp - read fd rdi into [rsi] up to rdx bytes; rax = byte count.
-;------------------------------------------------------------------
-slurp:
-    mov     r10, rsi
-    mov     r11, rdx
-    xor     r9, r9
-.rd:
-    mov     rdx, r11
-    sub     rdx, r9
-    jz      .done
-    mov     rax, SYS_READ
-    mov     rsi, r10
-    add     rsi, r9
-    syscall
-    test    rax, rax
-    jle     .done
-    add     r9, rax
-    jmp     .rd
-.done:
-    mov     rax, r9
     ret
