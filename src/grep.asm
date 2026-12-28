@@ -49,7 +49,7 @@
     %define BIGSTACK (1 << 28)
     %define MAXGROUPS 10
     %define MAXDEPTH 128
-    %define WALKMAX 64
+    %define WALKMAX 2050                ;a path cannot name more levels
     %define PATHCAP 4096
     %define DIRCAP 32768
     %define READCAP 262144
@@ -4385,9 +4385,6 @@ walk_path:
     test    al, al
     jnz     .out
 .enter:
-    mov     rax, [walkdepth]
-    cmp     rax, WALKMAX
-    jae     .out
     mov     rax, SYS_OPEN
     mov     rdi, pathbuf
     mov     rsi, O_RDONLY | O_DIRECTORY_FLAG
@@ -4421,6 +4418,8 @@ walk_path:
     test    al, al
     jnz     .nextentry
     mov     [pathlen], r14
+    cmp     r14, PATHCAP - 258          ;room for the longest name there is
+    ja      .toolong
     mov     byte [pathbuf + r14], '/'
     lea     rdi, [pathbuf + r14 + 1]
     lea     rsi, [r15 + rbx + 19]
@@ -4433,6 +4432,11 @@ walk_path:
     xor     rdi, rdi
     call    walk_path
     pop     rbx
+    jmp     .nextentry
+.toolong:
+    mov     byte [pathbuf + r14], 0
+    mov     rdi, pathbuf
+    call    report_missing
 .nextentry:
     movzx   eax, word [r15 + rbx + 16]
     add     rbx, rax

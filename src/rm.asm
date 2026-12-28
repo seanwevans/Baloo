@@ -29,11 +29,11 @@
 
     %define PATHCAP 4096
     %define DIRCAP 32768
-    %define MAXDEPTH 64
+    %define MAXDEPTH (PATHCAP / 2 + 2)  ;a path cannot name more levels
     %define OUTCAP 16384
 
 section .bss
-    pathbuf     resb PATHCAP
+    pathbuf     resb PATHCAP + 8
     pathlen     resq 1
     dirbufs     resb MAXDEPTH * DIRCAP
     depth       resq 1
@@ -61,6 +61,7 @@ section .data
     e_cannot    db ": cannot remove", 10
     e_cannot_l  equ $ - e_cannot
     e_generic   db ": cannot remove", 10, 0
+    e_toolong   db ": File name too long", 10, 0
     e_noent     db ": No such file or directory", 10, 0
     e_isdir     db ": Is a directory", 10, 0
     e_notempty  db ": Directory not empty", 10, 0
@@ -456,6 +457,7 @@ empty_directory:
     mov     rdi, r14
     lea     rsi, [r13 + rbx + 19]
     call    path_join
+    jc      .toolong
     push    rbx
     call    remove_path
     pop     rbx
@@ -463,6 +465,18 @@ empty_directory:
     movzx   eax, word [r13 + rbx + 16]
     add     rbx, rax
     jmp     .entry
+.toolong:
+    mov     byte [pathbuf + r14], 0
+    call    out_flush
+    write   STDERR_FILENO, e_prefix, e_prefix_l
+    mov     rdi, pathbuf
+    call    err_bytes_nonl
+    mov     rdi, 36                     ;ENAMETOOLONG
+    call    err_reason
+    mov     qword [exitcode], 1
+    mov     rax, [depth]
+    mov     byte [childfail + rax], 1
+    jmp     .nextentry
 .closedir:
     mov     rax, SYS_CLOSE
     mov     rdi, r15
@@ -504,10 +518,15 @@ is_dot_name:
 ; ---------------------------------------------------------------------------
 ; Paths.
 ; ---------------------------------------------------------------------------
+; An operand that does not fit is cut to a length the kernel refuses.
 path_set:
     xor     rcx, rcx
 .byte:
     movzx   eax, byte [rdi + rcx]
+    cmp     rcx, PATHCAP
+    jb      .fits
+    xor     eax, eax
+.fits:
     mov     [pathbuf + rcx], al
     test    al, al
     jz      .done
@@ -528,11 +547,15 @@ path_set:
     ret
 
 ; path_join: pathbuf, rdi long, gains a slash and the name rsi.
+; CF set when that is too long.
 path_join:
     mov     byte [pathbuf + rdi], '/'
     inc     rdi
     xor     rcx, rcx
 .byte:
+    lea     rax, [rdi + rcx]
+    cmp     rax, PATHCAP
+    jae     .long
     movzx   eax, byte [rsi + rcx]
     mov     [pathbuf + rdi + rcx], al
     test    al, al
@@ -542,6 +565,10 @@ path_join:
 .done:
     add     rdi, rcx
     mov     [pathlen], rdi
+    clc
+    ret
+.long:
+    stc
     ret
 
 base_name:
@@ -641,6 +668,11 @@ err_reason:
     je      .denied
     cmp     rdi, 1
     je      .perm
+    cmp     rdi, 36
+    je      .toolong
+    jmp     .say
+.toolong:
+    mov     rbx, e_toolong
     jmp     .say
 .noent:
     mov     rbx, e_noent
