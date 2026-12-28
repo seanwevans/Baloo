@@ -4,29 +4,29 @@
 ;             [--show-function-line=RE] [--unchanged-line-format=FMT]
 ;             [--old-line-format=FMT] [--new-line-format=FMT] FILE1 FILE2
 ;
-; The common subsequence is found with Hunt-Szymanski rather than the usual
-; edit-distance walk: each line is hashed, every line of the second file is
-; looked up among the first file's lines with the same hash, and a threshold
-; table extended by binary search. That costs about (matches + lines) log
-; lines, so a hundred thousand lines against a quarter of them stays quick,
-; where an edit-distance algorithm would be quadratic in the difference.
+; Files and lines can be of any size. See match_lines for how they are compared.
+; When one operand is a directory, the file of the same name in it is taken.
 ;
 ; Exit status is 0 when the files match, 1 when they differ and 2 when diff
 ; could not do the comparison at all.
 
     %include "include/sysdefs.inc"
 
+    %define PROG "diff"
+
+    %include "include/util.inc"
+
     %define SYS_LSTAT 6
     %define SYS_FSTAT 5
 
-    %define FILECAP (16 * 1024 * 1024)
-    %define MAXLINES 200000
-    %define HASHBITS 18
-    %define HASHSIZE (1 << HASHBITS)
-    %define HASHMASK (HASHSIZE - 1)
-    %define MAXNODES 1000000
-    %define MAXEDITS (2 * MAXLINES)
-    %define MAXHUNKS 100000
+    %define SYS_MMAP_ID 9
+    %define SYS_MUNMAP_ID 11
+    %define SYS_MREMAP_ID 25
+    %define PROT_RW 3
+    %define MAP_ANON 0x22               ;private and anonymous
+    %define READ_MIN 61440              ;64 KB with what grab adds
+
+    %define MAXCOST 4096                ;how long to look for a shortest way
     %define OUTCAP 262144
     %define OUTHIGH (OUTCAP - 8192)
     %define PATHCAP 4096
@@ -34,9 +34,8 @@
     %define MAXELEM 256
     %define MAXCLASS 32
     %define DIRCAP 65536
-    %define MAXNAMES 20000
-    %define NAMEARENA (4 * 1024 * 1024)
-    %define LISTARENA (2 * 1024 * 1024)
+    %define NAMEARENA (128 * 1024 * 1024)
+    %define LISTARENA (64 * 1024 * 1024)
 
     %define ST_MODE 24
     %define S_IFMT 0o170000
@@ -66,22 +65,48 @@
     .d_name     resb 1
     endstruc
 
+    struc side                          ;one of the files
+    .text       resq 1
+    .size       resq 1
+    .lines      resq 1                  ;how many
+    .offs       resq 1                  ;the address of each
+    .lens       resq 1
+    .ids        resq 1                  ;a number that equal lines share
+    .changed    resq 1                  ;a byte that is 1 if it is
+    .kept       resq 1                  ;the numbers of those to compare
+    .real       resq 1                  ;and which lines they are
+    .nkept      resq 1
+    .nonl       resq 1                  ;1 if the last one has no newline
+.size_of:
+    endstruc
+
 section .bss
-    fileA       resb FILECAP
-    fileB       resb FILECAP
-    offA        resq MAXLINES
-    lenA        resq MAXLINES
-    hashA       resq MAXLINES
-    offB        resq MAXLINES
-    lenB        resq MAXLINES
-    hashB       resq MAXLINES
-    chain       resq MAXLINES
-    buckets     resq HASHSIZE
-    thresh      resq (MAXLINES + 2)
-    linkk       resq (MAXLINES + 2)
-    nodes       resq (3 * MAXNODES)
-    edits       resb MAXEDITS
-    hunks       resq (6 * MAXHUNKS)
+    sideA       resb side.size_of
+    sideB       resb side.size_of
+    maps        resq 2 * 32             ;address and size of what grab got
+    nmaps       resq 1
+    table       resq 1                  ;hash, text, length and number of lines
+    table_mask  resq 1
+    seen        resq 1                  ;bit 0 and 1: which sides have a line
+    last_id     resd 1
+    forward     resq 1                  ;for find_middle
+    backward    resq 1
+    dmin        resq 1
+    dmax        resq 1
+    fmin        resq 1
+    fmax        resq 1
+    bmin        resq 1
+    bmax        resq 1
+    cost        resq 1
+    odd         resb 1
+    in_dir      resb 1                  ;1 below the operands
+    errno       resq 1
+    at_edit     resq 1                  ;where the last hunk ended
+    at_a        resq 1
+    at_b        resq 1
+    edits       resq 1                  ;the script, a byte for each line
+    nruns       resq 1                  ;runs of changes in it
+    hunks       resq 1
     outbuf      resb OUTCAP
     pathA       resb PATHCAP
     pathB       resb PATHCAP
@@ -92,9 +117,6 @@ section .bss
     namearena   resb NAMEARENA
     listarena   resb LISTARENA
     listfree    resq 1
-    pairA       resq MAXLINES
-    pairB       resq MAXLINES
-    hash_out    resq 1
     rx_compiled resq 1
     chg_edit    resq 1
     chg_a       resq 1
@@ -112,14 +134,8 @@ section .bss
     nclass      resq 1
     rx_subj     resq 1
     rx_len      resq 1
-    nlinesA     resq 1
-    nlinesB     resq 1
-    lenAfile    resq 1
-    lenBfile    resq 1
     nedits      resq 1
     nhunks      resq 1
-    nnodes      resq 1
-    lcslen      resq 1
     outlen      resq 1
     ctxlines    resq 1
     labelA      resq 1
@@ -176,6 +192,8 @@ section .data
     s_lt        db "< ", 0
     s_gt        db "> ", 0
     s_diffhdr   db "diff ", 0
+    s_minusr    db "-r ", 0
+    s_common    db "Common subdirectories: ", 0
 
     t_regular   db "regular file", 0
     t_symlink   db "symbolic link", 0
@@ -186,8 +204,7 @@ section .data
     t_socket    db "socket", 0
     t_unknown   db "special file", 0
 
-    e_open_pre  db "diff: ", 0
-    e_open_post db ": No such file or directory", 10, 0
+    s_nonl      db 10, "\ No newline at end of file", 10, 0
     e_badopt    db "diff: unrecognized option", 10
     e_badopt_len equ $ - e_badopt
     e_usage     db "Usage: diff [-u] [-q] [-r] FILE1 FILE2", 10
@@ -394,11 +411,10 @@ add_label:
 add_operand:
     mov     rcx, [noperands]
     cmp     rcx, 2
-    jae     .out
+    jae     bad_usage
     mov     [operand1 + rcx * 8], rdi
     inc     rcx
     mov     [noperands], rcx
-.out:
     ret
 
 opt_value:
@@ -474,14 +490,18 @@ ready:
 ; comparing something with itself, "-" included, has nothing to report
     mov     rdi, [operand1]
     mov     rsi, [operand2]
-    call    streq
+    call    same_str
     test    al, al
     jnz     .done
+    call    into_directory
     call    compare_paths
 .done:
-    call    out_flush
-    movzx   edi, byte [status]
-    mov     rax, SYS_EXIT
+    call    put_flush
+    movzx   edi, byte [status]          ;2 after an error, whatever else
+    mov     eax, 2
+    cmp     edi, eax
+    cmova   edi, eax
+    mov     eax, SYS_EXIT
     syscall
 
 ; ---------------------------------------------------------------------------
@@ -508,6 +528,22 @@ compare_paths:
     jne     .checkB
     cmp     rbx, S_IFDIR
     jne     .mismatch
+    cmp     byte [in_dir], 0
+    je      .walk
+    cmp     byte [opt_recurse], 0
+    jne     .walk
+    mov     rsi, s_common
+    call    put_str
+    mov     rsi, pathA
+    call    put_str
+    mov     rsi, s_and
+    call    put_str
+    mov     rsi, pathB
+    call    put_str
+    mov     al, WHITESPACE_NL
+    call    put_char
+    jmp     .out
+.walk:
     call    compare_dirs
     jmp     .out
 .checkB:
@@ -539,54 +575,97 @@ compare_paths:
     call    read_link
     mov     rdi, linkbufA
     mov     rsi, linkbufB
-    call    streq
+    call    same_str
     test    al, al
     jnz     .out
-    mov     byte [status], 1
+    or      byte [status], 1
     mov     rsi, s_symlinks
-    call    out_str
+    call    put_str
     mov     rsi, pathA
-    call    out_str
+    call    put_str
     mov     rsi, s_and
-    call    out_str
+    call    put_str
     mov     rsi, pathB
-    call    out_str
+    call    put_str
     mov     rsi, s_differ
-    call    out_str
+    call    put_str
     jmp     .out
 .mismatch:
-    mov     byte [status], 1
+    or      byte [status], 1
     mov     rsi, s_file1
-    call    out_str
+    call    put_str
     mov     rsi, pathA
-    call    out_str
+    call    put_str
     mov     rsi, s_isa
-    call    out_str
+    call    put_str
     mov     eax, [stA + ST_MODE]
     call    type_name
-    call    out_str
+    call    put_str
     mov     rsi, s_while
-    call    out_str
+    call    put_str
     mov     rsi, pathB
-    call    out_str
+    call    put_str
     mov     rsi, s_isa
-    call    out_str
+    call    put_str
     mov     eax, [stB + ST_MODE]
     call    type_name
-    call    out_str
+    call    put_str
     mov     al, WHITESPACE_NL
-    call    out_char
+    call    put_char
     jmp     .out
 .missingA:
     mov     rdi, pathA
     call    warn_missing
-    mov     byte [status], 2
+    or      byte [status], 2
     jmp     .out
 .missingB:
     mov     rdi, pathB
     call    warn_missing
-    mov     byte [status], 2
+    or      byte [status], 2
     jmp     .out
+
+; into_directory: a file is compared with the one of the same name in a
+; directory
+into_directory:
+    mov     rdi, pathA
+    mov     rsi, stA
+    call    stat_path
+    test    al, al
+    jz      .out
+    mov     rdi, pathB
+    mov     rsi, stB
+    call    stat_path
+    test    al, al
+    jz      .out
+    mov     eax, [stA + ST_MODE]
+    and     eax, S_IFMT
+    mov     ecx, [stB + ST_MODE]
+    and     ecx, S_IFMT
+    mov     rdi, pathA
+    mov     rdx, pathAlen
+    mov     rsi, pathB
+    cmp     eax, ecx
+    je      .out
+    cmp     eax, S_IFDIR
+    je      .name
+    mov     rdi, pathB
+    mov     rdx, pathBlen
+    mov     rsi, pathA
+    cmp     ecx, S_IFDIR
+    jne     .out
+.name:
+    cmp     word [rsi], '-'             ;standard input has no name
+    je      .out
+    mov     rax, rsi
+.base:
+    cmp     byte [rax], 0
+    je      path_push
+    inc     rax
+    cmp     byte [rax - 1], '/'
+    cmove   rsi, rax
+    jmp     .base
+.out:
+    ret
 
 ; stat_path: stat rdi into rsi, honouring --no-dereference and reading "-"
 ; from standard input. al = 1 on success.
@@ -614,6 +693,7 @@ stat_path:
     mov     al, 1
     ret
 .fail:
+    mov     [errno], rax
     xor     al, al
     ret
 
@@ -672,498 +752,909 @@ read_link:
     mov     byte [rsi], 0
     ret
 
+; warn_missing: report the error in [errno] for the file rdi
 warn_missing:
     push    rdi
-    mov     rsi, e_open_pre
-    call    err_str
-    pop     rsi
-    call    err_str
-    mov     rsi, e_open_post
-    jmp     err_str
-
-err_str:
-    push    rsi
-    mov     rdi, rsi
-    call    strlen_z
-    mov     rdx, rax
-    pop     rsi
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    syscall
-    ret
+    call    put_flush
+    pop     rdi
+    mov     rax, [errno]
+    jmp     warn_errno
 
 ; ---------------------------------------------------------------------------
 ; compare_files: load both sides, match them up and print whatever the
 ; selected output mode wants.
 ; ---------------------------------------------------------------------------
 compare_files:
+    push    rbx
+    mov     rbx, sideA
     mov     rdi, pathA
-    mov     rsi, fileA
-    call    slurp
-    cmp     rax, -1
-    je      .failA
-    mov     [lenAfile], rax
-    mov     rdi, fileA
-    mov     rsi, rax
-    mov     rdx, offA
-    mov     rcx, lenA
-    mov     r8, hashA
-    call    split_lines
-    mov     [nlinesA], rax
-
+    call    load_file
+    jc      .out
+    mov     rbx, sideB
     mov     rdi, pathB
-    mov     rsi, fileB
-    call    slurp
-    cmp     rax, -1
-    je      .failB
-    mov     [lenBfile], rax
-    mov     rdi, fileB
-    mov     rsi, rax
-    mov     rdx, offB
-    mov     rcx, lenB
-    mov     r8, hashB
-    call    split_lines
-    mov     [nlinesB], rax
-
-    call    build_lcs
-    call    build_edits
+    call    load_file
+    jc      .out
+    cmp     byte [have_fmt], 0          ;this prints lines in common, too
+    jne     .match
+    mov     rcx, [sideA + side.size]
+    cmp     rcx, [sideB + side.size]
+    jne     .match
+    mov     rsi, [sideA + side.text]
+    mov     rdi, [sideB + side.text]
+    test    rcx, rcx
+    repe    cmpsb
+    je      .out
+.match:
+    mov     rbx, sideA
+    call    index_lines
+    mov     rbx, sideB
+    call    index_lines
+    call    match_lines
     cmp     byte [have_fmt], 0
     jne     .lineformat
-    call    any_change
-    test    al, al
-    jz      .same
-    mov     byte [status], 1
+    cmp     qword [nruns], 0
+    je      .out
+    or      byte [status], 1
     cmp     byte [opt_brief], 0
     je      .full
     mov     rsi, s_files
-    call    out_str
+    call    put_str
     mov     rsi, pathA
-    call    out_str
+    call    put_str
     mov     rsi, s_and
-    call    out_str
+    call    put_str
     mov     rsi, pathB
-    call    out_str
+    call    put_str
     mov     rsi, s_differ
-    call    out_str
-    ret
+    call    put_str
+    jmp     .out
 .full:
     call    build_hunks
     cmp     byte [opt_unified], 0
     jne     .unified
+    cmp     byte [in_dir], 0            ;say which files these are
+    je      .normal
+    mov     rsi, s_diffhdr
+    call    put_str
+    cmp     byte [opt_recurse], 0
+    je      .names
+    mov     rsi, s_minusr
+    call    put_str
+.names:
+    mov     rsi, pathA
+    call    put_str
+    mov     al, WHITESPACE_SPACE
+    call    put_char
+    mov     rsi, pathB
+    call    put_str
+    mov     al, WHITESPACE_NL
+    call    put_char
+.normal:
     call    print_normal
-    ret
+    jmp     .out
 .unified:
     call    print_unified
-    ret
+    jmp     .out
 .lineformat:
-    call    any_change
-    test    al, al
-    jz      .fmtprint
-    mov     byte [status], 1
+    cmp     qword [nruns], 0
+    je      .fmtprint
+    or      byte [status], 1
 .fmtprint:
     call    print_line_formats
-    ret
-.same:
-    ret
-.failA:
-    mov     rdi, pathA
-    call    warn_missing
-    mov     byte [status], 2
-    ret
-.failB:
-    mov     rdi, pathB
-    call    warn_missing
-    mov     byte [status], 2
-    ret
-
-; any_change: al = 1 when the edit script is not all matches.
-any_change:
-    xor     rcx, rcx
-.scan:
-    cmp     rcx, [nedits]
-    jge     .no
-    cmp     byte [edits + rcx], ED_KEEP
-    jne     .yes
-    inc     rcx
-    jmp     .scan
-.yes:
-    mov     al, 1
-    ret
-.no:
-    xor     al, al
-    ret
-
-; ---------------------------------------------------------------------------
-; slurp: read the whole of rdi into rsi. "-" reads standard input. rax is the
-; byte count, or -1 when the file could not be opened.
-; ---------------------------------------------------------------------------
-slurp:
-    push    rbx
-    push    r12
-    push    r13
-    mov     r12, rsi
-    cmp     byte [rdi], '-'
-    jne     .open
-    cmp     byte [rdi + 1], 0
-    jne     .open
-    mov     r13, STDIN_FILENO
-    jmp     .read
-.open:
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
-    test    rax, rax
-    js      .fail
-    mov     r13, rax
-.read:
-    xor     rbx, rbx
-.chunk:
-    mov     rdx, FILECAP
-    sub     rdx, rbx
-    jz      .close
-    mov     rax, SYS_READ
-    mov     rdi, r13
-    lea     rsi, [r12 + rbx]
-    syscall
-    test    rax, rax
-    jle     .close
-    add     rbx, rax
-    jmp     .chunk
-.close:
-    cmp     r13, STDIN_FILENO
-    je      .done
-    mov     rax, SYS_CLOSE
-    mov     rdi, r13
-    syscall
-.done:
-    mov     rax, rbx
-    pop     r13
-    pop     r12
+.out:
     pop     rbx
+    jmp     release
+
+; ---------------------------------------------------------------------------
+; grab: rdi bytes of zeroed memory -> rax, until the next call of release.
+; ---------------------------------------------------------------------------
+grab:
+    add     rdi, 4096
+    push    rdi
+    mov     rsi, rdi
+    xor     edi, edi
+    mov     edx, PROT_RW
+    mov     r10d, MAP_ANON
+    or      r8, -1
+    xor     r9d, r9d
+    mov     eax, SYS_MMAP_ID
+    syscall
+    pop     rcx
+    cmp     rax, -4096
+    ja      no_memory
+    mov     rdx, [nmaps]
+    inc     qword [nmaps]
+    shl     rdx, 4
+    mov     [maps + rdx], rax
+    mov     [maps + rdx + 8], rcx
     ret
-.fail:
-    mov     rax, -1
-    pop     r13
-    pop     r12
+no_memory:
+    call    put_flush
+    die     2, "out of memory"
+
+release:
+    push    rbx
+    mov     rbx, [nmaps]
+.next:
+    dec     rbx
+    js      .out
+    mov     rcx, rbx
+    shl     rcx, 4
+    mov     rdi, [maps + rcx]
+    mov     rsi, [maps + rcx + 8]
+    mov     eax, SYS_MUNMAP_ID
+    syscall
+    jmp     .next
+.out:
+    mov     qword [nmaps], 0
     pop     rbx
     ret
 
 ; ---------------------------------------------------------------------------
-; split_lines: index the rsi bytes at rdi into the offset, length and hash
-; arrays at rdx, rcx and r8. rax is the line count. With
-; --strip-trailing-cr the carriage return is dropped before hashing, so the
-; two line endings compare equal.
+; load_file: read all of the file rdi for the side rbx; "-" is standard
+; input. CF is set after an error, which has been reported.
 ; ---------------------------------------------------------------------------
-split_lines:
-    push    rbx
+load_file:
     push    r12
     push    r13
     push    r14
     push    r15
-    mov     r12, rdi                    ;text
-    mov     r13, rsi                    ;length
-    mov     r14, rdx                    ;offsets
-    mov     r15, rcx                    ;lengths
-    mov     [hash_out], r8
-    xor     rbx, rbx                    ;cursor
-    xor     r9, r9                      ;line count
-.line:
-    cmp     rbx, r13
-    jae     .done
-    cmp     r9, MAXLINES
-    jae     .done
-    mov     [r14 + r9 * 8], rbx
-    mov     rcx, rbx
-.scan:
-    cmp     rcx, r13
-    jae     .end
-    cmp     byte [r12 + rcx], WHITESPACE_NL
-    je      .end
-    inc     rcx
-    jmp     .scan
+    mov     r15, rdi
+    xor     r13d, r13d                  ;descriptor
+    cmp     word [rdi], '-'             ;and the end of the string
+    je      .opened
+    mov     eax, SYS_OPEN
+    xor     esi, esi
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .failed
+    mov     r13, rax
+.opened:
+    mov     edi, READ_MIN
+    call    grab
+    mov     r12, [nmaps]                ;where that has been noted down
+    dec     r12
+    shl     r12, 4
+    xor     r14d, r14d                  ;bytes read
+.read:
+    mov     rdx, [maps + r12 + 8]
+    sub     rdx, r14
+    jz      .grow
+    mov     rsi, [maps + r12]
+    add     rsi, r14
+    mov     rdi, r13
+    xor     eax, eax                    ;read(2)
+    syscall
+    cmp     rax, -EINTR
+    je      .read
+    test    rax, rax
+    js      .unread
+    jz      .end
+    add     r14, rax
+    jmp     .read
+.grow:
+    mov     rdi, [maps + r12]
+    mov     rsi, r14
+    lea     rdx, [r14*2]
+    mov     r10d, 1                     ;MREMAP_MAYMOVE
+    mov     eax, SYS_MREMAP_ID
+    syscall
+    cmp     rax, -4096
+    ja      no_memory
+    mov     [maps + r12], rax
+    shl     qword [maps + r12 + 8], 1
+    jmp     .read
 .end:
-    mov     rax, rcx
-    sub     rax, rbx                    ;length without the newline
+    mov     rax, [maps + r12]
+    mov     [rbx + side.text], rax
+    mov     [rbx + side.size], r14
+    call    .close
+    clc
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.unread:
+    push    rax
+    call    .close
+    pop     rax
+.failed:
+    mov     [errno], rax
+    mov     rdi, r15
+    call    warn_missing
+    or      byte [status], 2
+    stc
+    jmp     .out
+.close:
+    test    r13, r13
+    jz      .closed
+    mov     eax, SYS_CLOSE
+    mov     rdi, r13
+    syscall
+.closed:
+    ret
+
+; ---------------------------------------------------------------------------
+; index_lines: find the lines of the side rbx. With --strip-trailing-cr a
+; carriage return at the end is dropped, so the two line endings compare equal.
+; ---------------------------------------------------------------------------
+index_lines:
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, [rbx + side.text]
+    mov     r13, [rbx + side.size]
+    add     r13, r12
+    mov     byte [rbx + side.nonl], 0
+    xor     r14d, r14d                  ;number of lines
+    mov     rdi, r12
+.count:
+    mov     rcx, r13
+    sub     rcx, rdi
+    jz      .counted
+    mov     al, 10
+    repne   scasb
+    setne   [rbx + side.nonl]
+    inc     r14
+    jmp     .count
+.counted:
+    mov     [rbx + side.lines], r14
+    lea     rdi, [r14*8]
+    call    grab
+    mov     [rbx + side.offs], rax
+    lea     rdi, [r14*8]
+    call    grab
+    mov     [rbx + side.lens], rax
+    lea     rdi, [r14*4]
+    call    grab
+    mov     [rbx + side.ids], rax
+    lea     rdi, [r14*4]
+    call    grab
+    mov     [rbx + side.kept], rax
+    lea     rdi, [r14*8]
+    call    grab
+    mov     [rbx + side.real], rax
+    lea     rdi, [r14 + 2]
+    call    grab
+    inc     rax                         ;0 in front of it, and after it
+    mov     [rbx + side.changed], rax
+    mov     r8, [rbx + side.offs]
+    mov     r9, [rbx + side.lens]
+    mov     rdi, r12
+    xor     edx, edx
+.line:
+    cmp     rdx, r14
+    jae     .out
+    mov     [r8 + rdx*8], rdi
+    mov     rcx, r13
+    sub     rcx, rdi
+    mov     al, 10
+    mov     rsi, rdi
+    repne   scasb
+    lea     rax, [rdi - 1]
+    je      .ended
+    mov     rax, rdi
+.ended:
     cmp     byte [opt_stripcr], 0
     je      .store
-    test    rax, rax
-    jz      .store
-    mov     rdx, rbx
-    add     rdx, rax
-    dec     rdx
-    cmp     byte [r12 + rdx], 13
+    cmp     rax, rsi
+    je      .store
+    cmp     byte [rax - 1], 13
     jne     .store
     dec     rax
 .store:
-    mov     [r15 + r9 * 8], rax
-    push    rcx
-    push    r9
-    lea     rdi, [r12 + rbx]
-    mov     rsi, rax
-    call    hash_line
-    pop     r9
-    pop     rcx
-    mov     rdx, [hash_out]
-    mov     [rdx + r9 * 8], rax
-    inc     r9
-    lea     rbx, [rcx + 1]              ;past the newline
+    sub     rax, rsi
+    mov     [r9 + rdx*8], rax
+    inc     rdx
     jmp     .line
-.done:
-    mov     rax, r9
-    pop     r15
+.out:
     pop     r14
     pop     r13
     pop     r12
-    pop     rbx
-    ret
-
-; hash_line: FNV-1a over the rsi bytes at rdi.
-hash_line:
-    mov     rax, 0xcbf29ce484222325
-    mov     r10, 0x100000001b3
-    xor     rcx, rcx
-.byte:
-    cmp     rcx, rsi
-    jae     .out
-    movzx   edx, byte [rdi + rcx]
-    xor     rax, rdx
-    mul     r10
-    inc     rcx
-    jmp     .byte
-.out:
-    ret
-
-; line_equal: are line r8 of A and line r9 of B the same text?
-line_equal:
-    mov     rax, [hashA + r8 * 8]
-    cmp     rax, [hashB + r9 * 8]
-    jne     .no
-    mov     rcx, [lenA + r8 * 8]
-    cmp     rcx, [lenB + r9 * 8]
-    jne     .no
-    mov     rsi, [offA + r8 * 8]
-    add     rsi, fileA
-    mov     rdi, [offB + r9 * 8]
-    add     rdi, fileB
-    xor     rdx, rdx
-.byte:
-    cmp     rdx, rcx
-    jae     .yes
-    mov     al, [rsi + rdx]
-    cmp     al, [rdi + rdx]
-    jne     .no
-    inc     rdx
-    jmp     .byte
-.yes:
-    mov     al, 1
-    ret
-.no:
-    xor     al, al
     ret
 
 ; ---------------------------------------------------------------------------
-; build_lcs: Hunt-Szymanski. Every line of A is filed under its hash; then
-; each line of B walks its matching A positions from the highest down,
-; extending a table of "smallest A index ending a common run of length k".
-; Because that table is sorted, the right k is a binary search away.
+; match_lines: find a shortest way, or for very different files a short one,
+; to make the first side the second. The result is [edits], [nedits] and
+; [nruns], the number of places where they differ.
+;
+; Equal lines get the same number. Those that only one side has are changes,
+; and the rest is compared with the algorithm from E. Myers, "An O(ND)
+; Difference Algorithm and its Variations", in the variant that needs only
+; linear space.
 ; ---------------------------------------------------------------------------
-build_lcs:
+match_lines:
     push    rbx
+    push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    xor     rcx, rcx
-.clearbuckets:
-    cmp     rcx, HASHSIZE
-    jae     .fill
-    mov     qword [buckets + rcx * 8], -1
+    mov     r12, [sideA + side.lines]
+    add     r12, [sideB + side.lines]
+    mov     eax, 16
+.size:
+    add     rax, rax
+    cmp     rax, r12
+    jbe     .size
+    add     rax, rax
+    lea     rcx, [rax - 1]
+    mov     [table_mask], rcx
+    mov     rdi, rax
+    shl     rdi, 5
+    call    grab
+    mov     [table], rax
+    lea     rdi, [r12 + 1]
+    call    grab
+    mov     [seen], rax
+    mov     dword [last_id], 0
+    mov     rbx, sideA
+    mov     ebp, 1
+    call    number_lines
+    mov     rbx, sideB
+    mov     ebp, 2
+    call    number_lines
+    mov     rbx, sideA
+    call    keep_common
+    mov     rbx, sideB
+    call    keep_common
+
+    mov     r12, [sideA + side.nkept]
+    add     r12, [sideB + side.nkept]
+    lea     rdi, [r12*8 + 24]
+    call    grab
+    mov     rcx, [sideB + side.nkept]   ;indexes start at -(that + 1)
+    lea     rax, [rax + rcx*8 + 8]
+    mov     [forward], rax
+    lea     rdi, [r12*8 + 24]
+    call    grab
+    mov     rcx, [sideB + side.nkept]
+    lea     rax, [rax + rcx*8 + 8]
+    mov     [backward], rax
+    xor     r12d, r12d
+    mov     r13, [sideA + side.nkept]
+    xor     r14d, r14d
+    mov     r15, [sideB + side.nkept]
+    call    compare_range
+    mov     rdi, sideA
+    mov     rsi, sideB
+    call    shift_changes
+    mov     rdi, sideB
+    mov     rsi, sideA
+    call    shift_changes
+
+    mov     rdi, [sideA + side.lines]
+    add     rdi, [sideB + side.lines]
+    call    grab
+    mov     [edits], rax
+    mov     rdi, rax
+    mov     rsi, [sideA + side.changed]
+    mov     rdx, [sideB + side.changed]
+    mov     r8, [sideA + side.lines]
+    add     r8, rsi
+    mov     r9, [sideB + side.lines]
+    add     r9, rdx
+    xor     ecx, ecx                    ;number of runs
+    mov     ah, ED_KEEP                 ;the one before
+.edit:
+    mov     al, ED_DEL
+    cmp     byte [rsi], 0
+    jne     .deleted
+    mov     al, ED_INS
+    cmp     byte [rdx], 0
+    jne     .inserted
+    cmp     rsi, r8
+    jae     .edited
+    mov     al, ED_KEEP
+    inc     rsi
+    inc     rdx
+    jmp     .store
+.deleted:
+    inc     rsi
+    jmp     .changed
+.inserted:
+    inc     rdx
+.changed:
+    cmp     ah, ED_KEEP
+    jne     .store
     inc     rcx
-    jmp     .clearbuckets
-.fill:
-; prepend each A line to its bucket so the chain runs from high index to low
-    xor     rbx, rbx
-.fileline:
-    cmp     rbx, [nlinesA]
-    jge     .init
-    mov     rax, [hashA + rbx * 8]
-    and     rax, HASHMASK
-    mov     rcx, [buckets + rax * 8]
-    mov     [chain + rbx * 8], rcx
-    mov     [buckets + rax * 8], rbx
-    inc     rbx
-    jmp     .fileline
-.init:
-    mov     qword [thresh], -1
-    mov     qword [linkk], 0
-    mov     qword [lcslen], 0
-    mov     qword [nnodes], 1           ;node 0 is the empty chain
-    xor     r15, r15                    ;line of B
-.bline:
-    cmp     r15, [nlinesB]
-    jge     .done
-    mov     rax, [hashB + r15 * 8]
-    and     rax, HASHMASK
-    mov     r14, [buckets + rax * 8]
-.candidate:
-    cmp     r14, 0
-    jl      .bnext
-    mov     r8, r14
-    mov     r9, r15
-    call    line_equal
-    test    al, al
-    jz      .chainnext
-    call    extend_thresh
-.chainnext:
-    mov     r14, [chain + r14 * 8]
-    jmp     .candidate
-.bnext:
-    inc     r15
-    jmp     .bline
-.done:
+.store:
+    stosb
+    mov     ah, al
+    jmp     .edit
+.edited:
+    mov     [nruns], rcx
+    sub     rdi, [edits]
+    mov     [nedits], rdi
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 
-; extend_thresh: A line r14 matches B line r15. Find where it fits in the
-; threshold table and record the link if it improves on what is there.
-extend_thresh:
-    push    rbx
-    push    r12
-    push    r13
-    mov     rbx, 1                      ;low
-    mov     r12, [lcslen]               ;high
-.search:
-    cmp     rbx, r12
-    jg      .found
-    mov     rax, rbx
-    add     rax, r12
-    shr     rax, 1                      ;mid
-    mov     rcx, [thresh + rax * 8]
+; number_lines: number the lines of the side rbx, whose bit for [seen] is ebp
+number_lines:
+    xor     r12d, r12d
+.line:
+    cmp     r12, [rbx + side.lines]
+    jae     .out
+    mov     rcx, [rbx + side.offs]
+    mov     r13, [rcx + r12*8]
+    mov     rcx, [rbx + side.lens]
+    mov     r14, [rcx + r12*8]
+    mov     rax, 0xcbf29ce484222325     ;FNV-1a
+    mov     r8, 0x100000001b3
+    xor     ecx, ecx
+.byte:
     cmp     rcx, r14
-    jge     .high
-    lea     rbx, [rax + 1]
-    jmp     .search
-.high:
-    lea     r12, [rax - 1]
-    jmp     .search
+    jae     .hashed
+    movzx   edx, byte [r13 + rcx]
+    xor     rax, rdx
+    imul    rax, r8
+    inc     rcx
+    jmp     .byte
+.hashed:
+    lea     rcx, [r12 + 1]              ;a last line that does not end is
+    cmp     rcx, [rbx + side.lines]     ;different from one that does
+    jne     .mixed
+    movzx   ecx, byte [rbx + side.nonl]
+    shl     rcx, 63
+    or      r14, rcx
+.mixed:
+    mov     rdx, rax
+    shr     rdx, 32
+    xor     rdx, rax
+.probe:
+    and     rdx, [table_mask]
+    mov     r9, rdx
+    shl     r9, 5
+    add     r9, [table]
+    mov     r10d, [r9 + 24]
+    test    r10d, r10d
+    jz      .new
+    cmp     rax, [r9]
+    jne     .other
+    cmp     r14, [r9 + 16]
+    jne     .other
+    mov     rcx, r14
+    btr     rcx, 63
+    mov     rsi, r13
+    mov     rdi, [r9 + 8]
+    cmp     rcx, rcx                    ;for a length of 0
+    repe    cmpsb
+    je      .found
+.other:
+    inc     rdx
+    jmp     .probe
+.new:
+    inc     dword [last_id]
+    mov     r10d, [last_id]
+    mov     [r9], rax
+    mov     [r9 + 8], r13
+    mov     [r9 + 16], r14
+    mov     [r9 + 24], r10d
 .found:
-    mov     r13, rbx                    ;the run length this match can reach
-    cmp     r13, [lcslen]
-    jg      .place
-    mov     rcx, [thresh + r13 * 8]
-    cmp     r14, rcx
-    jge     .out                        ;an earlier match already ends here
-.place:
-    mov     [thresh + r13 * 8], r14
-    mov     rax, [nnodes]
-    cmp     rax, MAXNODES
-    jae     .out
-    mov     rcx, rax
-    imul    rcx, rcx, 3
-    mov     [nodes + rcx * 8], r14
-    mov     [nodes + rcx * 8 + 8], r15
-    mov     rdx, r13
-    dec     rdx
-    mov     rdx, [linkk + rdx * 8]
-    mov     [nodes + rcx * 8 + 16], rdx
-    mov     [linkk + r13 * 8], rax
-    inc     qword [nnodes]
-    cmp     r13, [lcslen]
-    jle     .out
-    mov     [lcslen], r13
+    mov     rcx, [rbx + side.ids]
+    mov     [rcx + r12*4], r10d
+    mov     rcx, [seen]
+    or      [rcx + r10], bpl
+    inc     r12
+    jmp     .line
 .out:
-    pop     r13
-    pop     r12
-    pop     rbx
     ret
 
-; ---------------------------------------------------------------------------
-; build_edits: turn the matched pairs into a flat script of keeps, deletes
-; and inserts. The chain runs backwards, so it is reversed into pairbuf
-; first.
-; ---------------------------------------------------------------------------
-build_edits:
-    push    rbx
-    push    r12
+; keep_common: mark the lines of the side rbx that the other one does not have
+; as changed, and list the others in kept and real
+keep_common:
+    xor     ecx, ecx
+    xor     edx, edx
+    mov     rsi, [rbx + side.ids]
+    mov     rdi, [seen]
+    mov     r8, [rbx + side.kept]
+    mov     r9, [rbx + side.real]
+    mov     r10, [rbx + side.changed]
+.line:
+    cmp     rcx, [rbx + side.lines]
+    jae     .out
+    mov     eax, [rsi + rcx*4]
+    cmp     byte [rdi + rax], 3
+    jne     .alone
+    mov     [r8 + rdx*4], eax
+    mov     [r9 + rdx*8], rcx
+    inc     rdx
+    inc     rcx
+    jmp     .line
+.alone:
+    mov     byte [r10 + rcx], 1
+    inc     rcx
+    jmp     .line
+.out:
+    mov     [rbx + side.nkept], rdx
+    ret
+
+; compare_range: mark the changes between the kept lines r12 up to r13 of the
+; first side and r14 up to r15 of the second one
+compare_range:
+    mov     rsi, [sideA + side.kept]
+    mov     rdi, [sideB + side.kept]
+.front:
+    cmp     r12, r13
+    jae     .rest
+    cmp     r14, r15
+    jae     .rest
+    mov     eax, [rsi + r12*4]
+    cmp     eax, [rdi + r14*4]
+    jne     .back
+    inc     r12
+    inc     r14
+    jmp     .front
+.back:
+    mov     eax, [rsi + r13*4 - 4]
+    cmp     eax, [rdi + r15*4 - 4]
+    jne     .split
+    dec     r13
+    dec     r15
+    cmp     r12, r13
+    jae     .rest
+    cmp     r14, r15
+    jb      .back
+.rest:                                  ;at least one side is used up
+    mov     rcx, [sideA + side.real]
+    mov     rdx, [sideA + side.changed]
+.deleted:
+    cmp     r12, r13
+    jae     .second
+    mov     rax, [rcx + r12*8]
+    mov     byte [rdx + rax], 1
+    inc     r12
+    jmp     .deleted
+.second:
+    mov     rcx, [sideB + side.real]
+    mov     rdx, [sideB + side.changed]
+.inserted:
+    cmp     r14, r15
+    jae     .out
+    mov     rax, [rcx + r14*8]
+    mov     byte [rdx + rax], 1
+    inc     r14
+    jmp     .inserted
+.out:
+    ret
+.split:
+    call    find_middle
     push    r13
-    mov     rax, [lcslen]
-    mov     rcx, [linkk + rax * 8]
-    mov     rbx, rax                    ;fill pairbuf from the end
-.walk:
-    test    rcx, rcx
-    jz      .emit
-    dec     rbx
-    mov     rax, rcx
-    imul    rax, rax, 3
-    mov     rdx, [nodes + rax * 8]
-    mov     [pairA + rbx * 8], rdx
-    mov     rdx, [nodes + rax * 8 + 8]
-    mov     [pairB + rbx * 8], rdx
-    mov     rcx, [nodes + rax * 8 + 16]
-    jmp     .walk
-.emit:
-    mov     qword [nedits], 0
-    xor     r12, r12                    ;line of A
-    xor     r13, r13                    ;line of B
-    mov     rbx, 0
-.pair:
-    cmp     rbx, [lcslen]
-    jge     .tail
-    mov     rax, [pairA + rbx * 8]
-.delto:
-    cmp     r12, rax
-    jge     .insto
-    mov     dl, ED_DEL
-    call    push_edit
-    inc     r12
-    mov     rax, [pairA + rbx * 8]
-    jmp     .delto
-.insto:
-    mov     rax, [pairB + rbx * 8]
-    cmp     r13, rax
-    jge     .keep
-    mov     dl, ED_INS
-    call    push_edit
-    inc     r13
-    jmp     .insto
-.keep:
-    mov     dl, ED_KEEP
-    call    push_edit
-    inc     r12
-    inc     r13
-    inc     rbx
-    jmp     .pair
-.tail:
-    cmp     r12, [nlinesA]
-    jge     .tailins
-    mov     dl, ED_DEL
-    call    push_edit
-    inc     r12
-    jmp     .tail
-.tailins:
-    cmp     r13, [nlinesB]
-    jge     .out
-    mov     dl, ED_INS
-    call    push_edit
-    inc     r13
-    jmp     .tailins
-.out:
-    pop     r13
+    push    r15
+    push    rax
+    push    rdx
+    mov     r13, rax
+    mov     r15, rdx
+    call    compare_range
+    pop     r14
     pop     r12
-    pop     rbx
+    pop     r15
+    pop     r13
+    jmp     compare_range
+
+; find_middle: a point rax, rdx that a shortest way through the range r12 to
+; r15 goes through, found by walking from both ends. Diagonal d has the points
+; where the difference of both positions is d; [forward] and [backward] hold
+; how far each of them has been followed.
+find_middle:
+    mov     rbx, [forward]
+    mov     rbp, [backward]
+    mov     rax, r12
+    sub     rax, r15
+    mov     [dmin], rax
+    mov     rax, r13
+    sub     rax, r14
+    mov     [dmax], rax
+    mov     rax, r12
+    sub     rax, r14
+    mov     [fmin], rax
+    mov     [fmax], rax
+    mov     [rbx + rax*8], r12
+    mov     rcx, r13
+    sub     rcx, r15
+    mov     [bmin], rcx
+    mov     [bmax], rcx
+    mov     [rbp + rcx*8], r13
+    sub     rax, rcx
+    and     eax, 1
+    mov     [odd], al
+    mov     qword [cost], 0
+.step:
+    inc     qword [cost]
+    mov     rax, [fmin]                 ;one more diagonal on each end, unless
+    cmp     rax, [dmin]                 ;that is outside
+    jle     .fmin
+    dec     rax
+    mov     qword [rbx + rax*8 - 8], -1
+    jmp     .fminset
+.fmin:
+    inc     rax
+.fminset:
+    mov     [fmin], rax
+    mov     rax, [fmax]
+    cmp     rax, [dmax]
+    jge     .fmax
+    inc     rax
+    mov     qword [rbx + rax*8 + 8], -1
+    jmp     .fmaxset
+.fmax:
+    dec     rax
+.fmaxset:
+    mov     [fmax], rax
+    mov     r8, rax
+.forward:
+    cmp     r8, [fmin]
+    jl      .turn
+    mov     r9, [rbx + r8*8 - 8]
+    inc     r9
+    cmp     r9, [rbx + r8*8 + 8]
+    cmovl   r9, [rbx + r8*8 + 8]
+    mov     r10, r9
+    sub     r10, r8
+.fsame:
+    cmp     r9, r13
+    jge     .fend
+    cmp     r10, r15
+    jge     .fend
+    mov     eax, [rsi + r9*4]
+    cmp     eax, [rdi + r10*4]
+    jne     .fend
+    inc     r9
+    inc     r10
+    jmp     .fsame
+.fend:
+    mov     [rbx + r8*8], r9
+    cmp     byte [odd], 0
+    je      .fnext
+    cmp     r8, [bmin]
+    jl      .fnext
+    cmp     r8, [bmax]
+    jg      .fnext
+    cmp     [rbp + r8*8], r9
+    jle     .met
+.fnext:
+    sub     r8, 2
+    jmp     .forward
+
+.turn:
+    mov     rcx, 0x7FFFFFFFFFFFFFFF
+    mov     rax, [bmin]
+    cmp     rax, [dmin]
+    jle     .bmin
+    dec     rax
+    mov     [rbp + rax*8 - 8], rcx
+    jmp     .bminset
+.bmin:
+    inc     rax
+.bminset:
+    mov     [bmin], rax
+    mov     rax, [bmax]
+    cmp     rax, [dmax]
+    jge     .bmax
+    inc     rax
+    mov     [rbp + rax*8 + 8], rcx
+    jmp     .bmaxset
+.bmax:
+    dec     rax
+.bmaxset:
+    mov     [bmax], rax
+    mov     r8, rax
+.backward:
+    cmp     r8, [bmin]
+    jl      .check
+    mov     r9, [rbp + r8*8 + 8]
+    dec     r9
+    cmp     r9, [rbp + r8*8 - 8]
+    cmovge  r9, [rbp + r8*8 - 8]
+    mov     r10, r9
+    sub     r10, r8
+.bsame:
+    cmp     r9, r12
+    jle     .bend
+    cmp     r10, r14
+    jle     .bend
+    mov     eax, [rsi + r9*4 - 4]
+    cmp     eax, [rdi + r10*4 - 4]
+    jne     .bend
+    dec     r9
+    dec     r10
+    jmp     .bsame
+.bend:
+    mov     [rbp + r8*8], r9
+    cmp     byte [odd], 0
+    jne     .bnext
+    cmp     r8, [fmin]
+    jl      .bnext
+    cmp     r8, [fmax]
+    jg      .bnext
+    cmp     r9, [rbx + r8*8]
+    jle     .met
+.bnext:
+    sub     r8, 2
+    jmp     .backward
+.met:
+    mov     rax, r9
+    mov     rdx, r10
     ret
 
-push_edit:
-    mov     rax, [nedits]
-    cmp     rax, MAXEDITS
+.check:                                 ;when this takes too long, go to the
+    cmp     qword [cost], MAXCOST       ;point that is farthest from its end
+    jb      .step
+    or      r11, -1                     ;sum of the positions of the best one
+    mov     r8, [fmax]
+.fbest:
+    cmp     r8, [fmin]
+    jl      .fchosen
+    mov     r9, [rbx + r8*8]
+    cmp     r9, r13
+    cmovg   r9, r13
+    mov     r10, r9
+    sub     r10, r8
+    cmp     r10, r15
+    jle     .finside
+    mov     r10, r15
+    lea     r9, [r10 + r8]
+.finside:
+    lea     rcx, [r9 + r10]
+    cmp     rcx, r11
+    jle     .fworse
+    mov     r11, rcx
+    mov     rax, r9
+.fworse:
+    sub     r8, 2
+    jmp     .fbest
+.fchosen:
+    mov     rdx, r11
+    sub     rdx, rax
+    sub     r11, r12                    ;how far that is
+    sub     r11, r14
+    push    r11
+    push    rax
+    push    rdx
+    mov     r11, 0x7FFFFFFFFFFFFFFF
+    mov     r8, [bmax]
+.bbest:
+    cmp     r8, [bmin]
+    jl      .bchosen
+    mov     r9, [rbp + r8*8]
+    cmp     r9, r12
+    cmovl   r9, r12
+    mov     r10, r9
+    sub     r10, r8
+    cmp     r10, r14
+    jge     .binside
+    mov     r10, r14
+    lea     r9, [r10 + r8]
+.binside:
+    lea     rcx, [r9 + r10]
+    cmp     rcx, r11
+    jge     .bworse
+    mov     r11, rcx
+    mov     rax, r9
+.bworse:
+    sub     r8, 2
+    jmp     .bbest
+.bchosen:
+    mov     r8, rax
+    mov     r9, r11
+    sub     r9, rax
+    lea     rcx, [r13 + r15]
+    sub     rcx, r11
+    pop     rdx
+    pop     rax
+    pop     r11
+    cmp     rcx, r11
+    jl      .use
+    mov     rax, r8
+    mov     rdx, r9
+.use:
+    ret
+
+; shift_changes: a run of changes in the side rdi can be moved when the lines
+; at both ends are equal. Join runs that way, and put them next to those of the
+; other side rsi, or else as far down as possible.
+shift_changes:
+    mov     rbx, [rdi + side.changed]
+    mov     rbp, [rsi + side.changed]
+    mov     r10, [rdi + side.lines]
+    mov     rsi, [rdi + side.ids]
+    xor     r8d, r8d                    ;position
+    xor     r9d, r9d                    ;the matching one on the other side
+.run:
+    cmp     r8, r10
     jae     .out
-    mov     [edits + rax], dl
-    inc     qword [nedits]
+    cmp     byte [rbx + r8], 0
+    jne     .begin
+.over:
+    inc     r9
+    cmp     byte [rbp + r9 - 1], 0
+    jne     .over
+    inc     r8
+    jmp     .run
+.begin:
+    mov     r12, r8                     ;start of the run
+.end:
+    inc     r8
+    cmp     byte [rbx + r8], 0
+    jne     .end
+.other:
+    cmp     byte [rbp + r9], 0
+    je      .move
+    inc     r9
+    jmp     .other
+.move:
+    mov     r11, r8
+    sub     r11, r12                    ;its length
+.up:
+    test    r12, r12
+    jz      .top
+    mov     eax, [rsi + r12*4 - 4]
+    cmp     eax, [rsi + r8*4 - 4]
+    jne     .top
+    dec     r12
+    mov     byte [rbx + r12], 1
+    dec     r8
+    mov     byte [rbx + r8], 0
+.joinup:
+    cmp     byte [rbx + r12 - 1], 0
+    je      .upother
+    dec     r12
+    jmp     .joinup
+.upother:
+    dec     r9
+    cmp     byte [rbp + r9], 0
+    jne     .upother
+    jmp     .up
+.top:
+    mov     r13, r10                    ;last end that is next to a change there
+    cmp     byte [rbp + r9 - 1], 0
+    cmovne  r13, r8
+.down:
+    cmp     r8, r10
+    je      .bottom
+    mov     eax, [rsi + r12*4]
+    cmp     eax, [rsi + r8*4]
+    jne     .bottom
+    mov     byte [rbx + r12], 0
+    inc     r12
+    mov     byte [rbx + r8], 1
+    inc     r8
+.joindown:
+    cmp     byte [rbx + r8], 0
+    je      .downother
+    inc     r8
+    jmp     .joindown
+.downother:
+    inc     r9
+    cmp     byte [rbp + r9], 0
+    je      .down
+    mov     r13, r8
+    jmp     .downother
+.bottom:
+    mov     rax, r8
+    sub     rax, r12
+    cmp     rax, r11
+    jne     .move
+.return:
+    cmp     r13, r8
+    jae     .run
+    dec     r12
+    mov     byte [rbx + r12], 1
+    dec     r8
+    mov     byte [rbx + r8], 0
+.returnother:
+    dec     r9
+    cmp     byte [rbp + r9], 0
+    jne     .returnother
+    jmp     .return
 .out:
     ret
 
@@ -1178,11 +1669,19 @@ build_hunks:
     push    r14
     push    r15
     mov     qword [nhunks], 0
+    mov     qword [at_edit], 0
+    mov     qword [at_a], 0
+    mov     qword [at_b], 0
+    mov     rax, [nruns]
+    imul    rdi, rax, 48
+    call    grab
+    mov     [hunks], rax
     xor     rbx, rbx                    ;edit index
 .find:
     cmp     rbx, [nedits]
     jge     .out
-    cmp     byte [edits + rbx], ED_KEEP
+    mov     rdi, [edits]
+    cmp     byte [rdi + rbx], ED_KEEP
     je      .skip
 ; a change starts here: back off by the context, then run forward
     mov     r12, rbx
@@ -1195,7 +1694,8 @@ build_hunks:
 .extend:
     cmp     r13, [nedits]
     jge     .close
-    cmp     byte [edits + r13], ED_KEEP
+    mov     rdi, [edits]
+    cmp     byte [rdi + r13], ED_KEEP
     jne     .advance
 ; count how many matches follow: two contexts' worth ends the hunk
     mov     r14, r13
@@ -1203,7 +1703,8 @@ build_hunks:
 .run:
     cmp     r14, [nedits]
     jge     .runend
-    cmp     byte [edits + r14], ED_KEEP
+    mov     rdi, [edits]
+    cmp     byte [rdi + r14], ED_KEEP
     jne     .runend
     inc     r15
     inc     r14
@@ -1252,13 +1753,14 @@ record_hunk:
     push    r13
     mov     r12, rdi
     mov     r13, rsi
-    xor     r8, r8                      ;A lines before the hunk
-    xor     r9, r9                      ;B lines before the hunk
-    xor     rcx, rcx
+    mov     r8, [at_a]                  ;A lines before the hunk
+    mov     r9, [at_b]                  ;B lines before the hunk
+    mov     rcx, [at_edit]
 .count:
     cmp     rcx, r12
     jge     .measure
-    movzx   eax, byte [edits + rcx]
+    mov     rdi, [edits]
+    movzx   eax, byte [rdi + rcx]
     cmp     al, ED_INS
     je      .cins
     inc     r8
@@ -1278,7 +1780,8 @@ record_hunk:
 .span:
     cmp     rcx, r13
     jge     .store
-    movzx   eax, byte [edits + rcx]
+    mov     rdi, [edits]
+    movzx   eax, byte [rdi + rcx]
     cmp     al, ED_INS
     je      .sins
     inc     r10
@@ -1292,18 +1795,21 @@ record_hunk:
     inc     rcx
     jmp     .span
 .store:
+    mov     [at_edit], r13
+    lea     rax, [r8 + r10]
+    mov     [at_a], rax
+    lea     rax, [r9 + r11]
+    mov     [at_b], rax
     mov     rax, [nhunks]
-    cmp     rax, MAXHUNKS
-    jae     .out
-    imul    rbx, rax, 6
-    mov     [hunks + rbx * 8], r12
-    mov     [hunks + rbx * 8 + 8], r13
-    mov     [hunks + rbx * 8 + 16], r8
-    mov     [hunks + rbx * 8 + 24], r9
-    mov     [hunks + rbx * 8 + 32], r10
-    mov     [hunks + rbx * 8 + 40], r11
+    imul    rbx, rax, 48
+    add     rbx, [hunks]
+    mov     [rbx], r12
+    mov     [rbx + 8], r13
+    mov     [rbx + 16], r8
+    mov     [rbx + 24], r9
+    mov     [rbx + 32], r10
+    mov     [rbx + 40], r11
     inc     qword [nhunks]
-.out:
     pop     r13
     pop     r12
     pop     rbx
@@ -1319,64 +1825,74 @@ print_unified:
     push    r14
     push    r15
     mov     rsi, s_minus3
-    call    out_str
+    call    put_str
     mov     rsi, pathA
     cmp     qword [nlabels], 1
     jb      .nameA
     mov     rsi, [labelA]
 .nameA:
-    call    out_str
+    call    put_str
     mov     al, WHITESPACE_NL
-    call    out_char
+    call    put_char
     mov     rsi, s_plus3
-    call    out_str
+    call    put_str
     mov     rsi, pathB
     cmp     qword [nlabels], 2
     jb      .nameB
     mov     rsi, [labelB]
 .nameB:
-    call    out_str
+    call    put_str
     mov     al, WHITESPACE_NL
-    call    out_char
+    call    put_char
     xor     rbx, rbx
 .hunk:
     cmp     rbx, [nhunks]
     jge     .out
     imul    r12, rbx, 6
     mov     rsi, s_at
-    call    out_str
-    mov     rax, [hunks + r12 * 8 + 16]
-    mov     rcx, [hunks + r12 * 8 + 32]
+    call    put_str
+    mov     rax, [hunks]
+    mov     rax, [rax + r12 * 8 + 16]
+    mov     rcx, [hunks]
+    mov     rcx, [rcx + r12 * 8 + 32]
     call    out_range
     mov     rsi, s_atplus
-    call    out_str
-    mov     rax, [hunks + r12 * 8 + 24]
-    mov     rcx, [hunks + r12 * 8 + 40]
+    call    put_str
+    mov     rax, [hunks]
+    mov     rax, [rax + r12 * 8 + 24]
+    mov     rcx, [hunks]
+    mov     rcx, [rcx + r12 * 8 + 40]
     call    out_range
     mov     rsi, s_atend
-    call    out_str
+    call    put_str
     cmp     qword [funcre], 0
     je      .noheader
-    mov     rdi, [hunks + r12 * 8 + 16]
+    mov     rdi, [hunks]
+    mov     rdi, [rdi + r12 * 8 + 16]
     call    function_line
 .noheader:
     mov     al, WHITESPACE_NL
-    call    out_char
+    call    put_char
 ; the body, walking the edits and the two line cursors together
-    mov     r13, [hunks + r12 * 8]      ;edit cursor
-    mov     r14, [hunks + r12 * 8 + 16] ;line of A
-    mov     r15, [hunks + r12 * 8 + 24] ;line of B
+    mov     r13, [hunks]
+    mov     r13, [r13 + r12 * 8]        ;edit cursor
+    mov     r14, [hunks]
+    mov     r14, [r14 + r12 * 8 + 16]   ;line of A
+    mov     r15, [hunks]
+    mov     r15, [r15 + r12 * 8 + 24]   ;line of B
 .body:
-    mov     rax, [hunks + r12 * 8 + 8]
+    mov     rax, [hunks]
+    mov     rax, [rax + r12 * 8 + 8]
     cmp     r13, rax
     jge     .nexthunk
-    movzx   eax, byte [edits + r13]
+    mov     rdi, [edits]
+    movzx   eax, byte [rdi + r13]
     cmp     al, ED_DEL
     je      .del
     cmp     al, ED_INS
     je      .ins
     mov     al, WHITESPACE_SPACE
-    call    out_char
+    call    put_char
     mov     rdi, r14
     call    out_lineA
     inc     r14
@@ -1384,14 +1900,14 @@ print_unified:
     jmp     .bnext
 .del:
     mov     al, '-'
-    call    out_char
+    call    put_char
     mov     rdi, r14
     call    out_lineA
     inc     r14
     jmp     .bnext
 .ins:
     mov     al, '+'
-    call    out_char
+    call    put_char
     mov     rdi, r15
     call    out_lineB
     inc     r15
@@ -1417,20 +1933,20 @@ out_range:
     test    rbx, rbx
     jz      .empty
     inc     rax
-    call    out_num
+    call    put_num
     cmp     rbx, 1
     je      .out
     mov     al, ','
-    call    out_char
+    call    put_char
     mov     rax, rbx
-    call    out_num
+    call    put_num
     jmp     .out
 .empty:
-    call    out_num
+    call    put_num
     mov     al, ','
-    call    out_char
+    call    put_char
     xor     rax, rax
-    call    out_num
+    call    put_num
 .out:
     pop     rbx
     ret
@@ -1453,10 +1969,11 @@ function_line:
 .scan:
     cmp     rbx, 0
     jl      .out
-    mov     rax, [offA + rbx * 8]
-    add     rax, fileA
+    mov     rax, [sideA + side.offs]
+    mov     rax, [rax + rbx * 8]
     mov     [rx_subj], rax
-    mov     rax, [lenA + rbx * 8]
+    mov     rax, [sideA + side.lens]
+    mov     rax, [rax + rbx * 8]
     mov     [rx_len], rax
     call    regex_search
     test    al, al
@@ -1465,7 +1982,7 @@ function_line:
     jmp     .scan
 .found:
     mov     al, WHITESPACE_SPACE
-    call    out_char
+    call    put_char
     mov     rdi, rbx
     call    out_lineA_nonl
 .out:
@@ -1487,14 +2004,19 @@ print_normal:
     jge     .out
     imul    r12, rbx, 6
 ; the normal form has no context, so walk the changes inside this hunk
-    mov     r13, [hunks + r12 * 8]
-    mov     r14, [hunks + r12 * 8 + 16]
-    mov     r15, [hunks + r12 * 8 + 24]
+    mov     r13, [hunks]
+    mov     r13, [r13 + r12 * 8]
+    mov     r14, [hunks]
+    mov     r14, [r14 + r12 * 8 + 16]
+    mov     r15, [hunks]
+    mov     r15, [r15 + r12 * 8 + 24]
 .scan:
-    mov     rax, [hunks + r12 * 8 + 8]
+    mov     rax, [hunks]
+    mov     rax, [rax + r12 * 8 + 8]
     cmp     r13, rax
     jge     .nexthunk
-    cmp     byte [edits + r13], ED_KEEP
+    mov     rdi, [edits]
+    cmp     byte [rdi + r13], ED_KEEP
     jne     .change
     inc     r13
     inc     r14
@@ -1507,10 +2029,12 @@ print_normal:
     xor     r8, r8                      ;deleted lines
     xor     r9, r9                      ;inserted lines
 .span:
-    mov     rax, [hunks + r12 * 8 + 8]
+    mov     rax, [hunks]
+    mov     rax, [rax + r12 * 8 + 8]
     cmp     r13, rax
     jge     .emit
-    movzx   eax, byte [edits + r13]
+    mov     rdi, [edits]
+    movzx   eax, byte [rdi + r13]
     cmp     al, ED_KEEP
     je      .emit
     cmp     al, ED_DEL
@@ -1557,12 +2081,12 @@ emit_normal_change:
     jne     .cmd
     mov     al, 'd'
 .cmd:
-    call    out_char
+    call    put_char
     mov     rax, [chg_b]
     mov     rcx, [chg_inss]
     call    out_side_range
     mov     al, WHITESPACE_NL
-    call    out_char
+    call    put_char
     cmp     qword [chg_dels], 0
     je      .inserts
     mov     rbx, [chg_a]
@@ -1572,7 +2096,7 @@ emit_normal_change:
     cmp     rbx, r12
     jge     .between
     mov     rsi, s_lt
-    call    out_str
+    call    put_str
     mov     rdi, rbx
     call    out_lineA
     inc     rbx
@@ -1581,7 +2105,7 @@ emit_normal_change:
     cmp     qword [chg_inss], 0
     jz      .out
     mov     rsi, s_sep3
-    call    out_str
+    call    put_str
 .inserts:
     cmp     qword [chg_inss], 0
     je      .out
@@ -1592,7 +2116,7 @@ emit_normal_change:
     cmp     rbx, r12
     jge     .out
     mov     rsi, s_gt
-    call    out_str
+    call    put_str
     mov     rdi, rbx
     call    out_lineB
     inc     rbx
@@ -1615,16 +2139,16 @@ out_side_range:
     mov     r12, rax
     add     r12, rbx
     dec     r12                         ;last line of the run
-    call    out_num
+    call    put_num
     cmp     rbx, 1
     je      .out
     mov     al, ','
-    call    out_char
+    call    put_char
     mov     rax, r12
-    call    out_num
+    call    put_num
     jmp     .out
 .empty:
-    call    out_num
+    call    put_num
 .out:
     pop     r12
     pop     rbx
@@ -1644,7 +2168,8 @@ print_line_formats:
 .step:
     cmp     rbx, [nedits]
     jge     .out
-    movzx   eax, byte [edits + rbx]
+    mov     rdi, [edits]
+    movzx   eax, byte [rdi + rbx]
     cmp     al, ED_DEL
     je      .del
     cmp     al, ED_INS
@@ -1729,10 +2254,10 @@ emit_format:
     jmp     .scan
 .newline:
     mov     al, WHITESPACE_NL
-    call    out_char
+    call    put_char
     jmp     .scan
 .literal:
-    call    out_char
+    call    put_char
     jmp     .scan
 .out:
     pop     r13
@@ -1871,6 +2396,7 @@ both_sides:
     mov     rsi, rbx
     mov     rdx, pathBlen
     call    path_push
+    mov     byte [in_dir], 1
     call    compare_paths
     mov     [pathAlen], r12
     mov     byte [pathA + r12], 0
@@ -1887,17 +2413,17 @@ report_only:
     push    r12
     mov     rbx, rdi
     mov     r12, rsi
-    mov     byte [status], 1
+    or      byte [status], 1
     mov     rsi, s_onlyin
-    call    out_str
+    call    put_str
     mov     rsi, rbx
-    call    out_str
+    call    put_str
     mov     rsi, s_onlysep
-    call    out_str
+    call    put_str
     mov     rsi, r12
-    call    out_str
+    call    put_str
     mov     al, WHITESPACE_NL
-    call    out_char
+    call    put_char
     pop     r12
     pop     rbx
     ret
@@ -1912,12 +2438,13 @@ read_dir_names:
     push    r15
     mov     r15, rsi
     xor     r14, r14
+    push    rdi
     mov     rax, SYS_OPEN
     mov     rsi, O_RDONLY
     xor     rdx, rdx
     syscall
     test    rax, rax
-    js      .out
+    js      .unopened
     mov     r13, rax
 .batch:
     mov     rax, SYS_GETDENTS64
@@ -1926,7 +2453,8 @@ read_dir_names:
     mov     rdx, DIRCAP
     syscall
     test    rax, rax
-    jle     .close
+    jz      .close
+    js      .unread
     mov     r12, rax
     xor     rbx, rbx
 .entry:
@@ -1948,18 +2476,28 @@ read_dir_names:
     lea     rax, [r15 + r14 * 8 + 8]
     mov     rcx, listarena + LISTARENA
     cmp     rax, rcx
-    jae     .entry                      ;no room left to remember it
-    call    intern_name                 ;-> rax, or 0 when the arena is full
-    test    rax, rax
-    jz      .entry
+    jae     no_memory
+    call    intern_name                 ;-> rax
     mov     [r15 + r14 * 8], rax
     inc     r14
     jmp     .entry
+.unread:
+    mov     [errno], rax
+    mov     rdi, [rsp]
+    call    warn_missing
+    or      byte [status], 2
 .close:
     mov     rax, SYS_CLOSE
     mov     rdi, r13
     syscall
+    jmp     .out
+.unopened:
+    mov     [errno], rax
+    mov     rdi, [rsp]
+    call    warn_missing
+    or      byte [status], 2
 .out:
+    pop     rdi
     mov     rax, r14
     pop     r15
     pop     r14
@@ -1968,8 +2506,7 @@ read_dir_names:
     pop     rbx
     ret
 
-; intern_name: copy the name at rsi into the arena. rax is its address, or 0
-; when there is no room.
+; intern_name: copy the name at rsi into the arena. rax is its address.
 intern_name:
     mov     rdi, [namefree]
     mov     rax, rdi
@@ -1978,7 +2515,7 @@ intern_name:
     lea     rdx, [rdi + rcx]
     mov     r8, namearena + NAMEARENA - 1
     cmp     rdx, r8
-    jae     .full
+    jae     no_memory
     mov     dl, [rsi + rcx]
     mov     [rdi + rcx], dl
     test    dl, dl
@@ -1988,9 +2525,6 @@ intern_name:
 .done:
     lea     rdx, [rdi + rcx + 1]
     mov     [namefree], rdx
-    ret
-.full:
-    xor     rax, rax
     ret
 
 ; sort_names: insertion sort of the rsi pointers at rdi, by name.
@@ -2399,28 +2933,48 @@ rx_elem:
 ; Output helpers.
 ; ---------------------------------------------------------------------------
 out_lineA:
-    call    out_lineA_nonl
-    mov     al, WHITESPACE_NL
-    jmp     out_char
-
+    mov     rsi, sideA
+    jmp     out_line
 out_lineB:
-    call    out_lineB_nonl
+    mov     rsi, sideB
+out_line:
+    push    rbx
+    push    r12
+    mov     rbx, rdi
+    mov     r12, rsi
+    call    out_text
+    inc     rbx
+    cmp     rbx, [r12 + side.lines]
+    jne     .newline
+    cmp     byte [r12 + side.nonl], 0
+    je      .newline
+    cmp     byte [have_fmt], 0
+    jne     .out
+    mov     rsi, s_nonl
+    call    put_str
+    jmp     .out
+.newline:
     mov     al, WHITESPACE_NL
-    jmp     out_char
+    call    put_char
+.out:
+    pop     r12
+    pop     rbx
+    ret
 
 out_lineA_nonl:
-    mov     rsi, [offA + rdi * 8]
-    add     rsi, fileA
-    mov     rdx, [lenA + rdi * 8]
-    jmp     out_bytes
-
+    mov     rsi, sideA
+    jmp     out_text
 out_lineB_nonl:
-    mov     rsi, [offB + rdi * 8]
-    add     rsi, fileB
-    mov     rdx, [lenB + rdi * 8]
-    jmp     out_bytes
+    mov     rsi, sideB
+; out_text: line rdi of the side rsi without its newline
+out_text:
+    mov     rdx, [rsi + side.lens]
+    mov     rdx, [rdx + rdi * 8]
+    mov     rsi, [rsi + side.offs]
+    mov     rsi, [rsi + rdi * 8]
+    jmp     put_bytes
 
-out_char:
+put_char:
     push    rcx
     mov     rcx, [outlen]
     mov     [outbuf + rcx], al
@@ -2428,12 +2982,12 @@ out_char:
     mov     [outlen], rcx
     cmp     rcx, OUTHIGH
     jb      .out
-    call    out_flush
+    call    put_flush
 .out:
     pop     rcx
     ret
 
-out_bytes:
+put_bytes:
     push    rbx
     push    r12
     push    r13
@@ -2444,7 +2998,7 @@ out_bytes:
     cmp     rbx, r13
     jae     .out
     mov     al, [r12 + rbx]
-    call    out_char
+    call    put_char
     inc     rbx
     jmp     .copy
 .out:
@@ -2453,32 +3007,32 @@ out_bytes:
     pop     rbx
     ret
 
-out_str:
+put_str:
     push    rbx
     mov     rbx, rsi
 .copy:
     mov     al, [rbx]
     test    al, al
     jz      .out
-    call    out_char
+    call    put_char
     inc     rbx
     jmp     .copy
 .out:
     pop     rbx
     ret
 
-out_num:
+put_num:
     push    rbx
     mov     rdi, numbuf
     call    u64_to_dec
     mov     rdx, rdi
     mov     rsi, numbuf
     sub     rdx, rsi
-    call    out_bytes
+    call    put_bytes
     pop     rbx
     ret
 
-out_flush:
+put_flush:
     push    rdi
     push    rsi
     push    rdx
@@ -2491,12 +3045,13 @@ out_flush:
     mov     rax, SYS_WRITE
     mov     rdi, STDOUT_FILENO
     syscall
+    cmp     rax, -EINTR
+    je      .write
     test    rax, rax
-    jle     .done
+    js      .failed
     add     rsi, rax
     sub     rdx, rax
     jnz     .write
-.done:
     mov     qword [outlen], 0
 .out:
     pop     rcx
@@ -2504,6 +3059,12 @@ out_flush:
     pop     rsi
     pop     rdi
     ret
+.failed:
+    mov     rdi, .stdout
+    call    warn_errno
+    exit    2
+.stdout:
+    db "standard output", 0
 
 u64_to_dec:
     push    rbx
@@ -2528,7 +3089,7 @@ u64_to_dec:
     pop     rbx
     ret
 
-streq:
+same_str:
     push    rdi
     push    rsi
 .scan:
