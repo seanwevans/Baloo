@@ -64,8 +64,6 @@
     %define SYS_MKNOD       133
     %define SYS_STATFS      137
 
-    %define SYS_GETHOSTID   142
-
     %define SYS_CHROOT      161
     %define SYS_SYNC        162
     %define SYS_SETXATTR    188
