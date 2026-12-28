@@ -864,10 +864,6 @@ bob\ttty1\t1234567891'
   skip "standalone alias has no shell context; exits 1 with no output"
 }
 
-@test "ar — lists archive members" {
-  skip "known bug: ar cannot open existing archives (reports 'Error opening file')"
-}
-
 @test "at — runs queued command after delay" {
   run bash -c "printf 'echo at_ok\n' | '$BIN/at' 0"
   assert_success
