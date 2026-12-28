@@ -1,1605 +1,1595 @@
-; src/sort.asm -- sort(1): order lines of text.
-; Usage: sort [-nrfbdiuscCsz] [-t X] [-k KEY]... [-o FILE] [FILE...]
+; src/sort.asm -- sort(1): sort lines.
+; Usage: sort [-bcCdfghiMmnrsuVxz] [-t C] [-o FILE] [-k KEY]... [FILE...]
+;   -b  ignore blanks at the start  -n  by number, like -12.5
+;   -d  only blanks, letters and    -g  by floating point number, like 1e3
+;       digits count                -h  by number with a unit, like 2K
+;   -f  ignore case                 -M  by month, JAN to DEC
+;   -i  only printable characters   -V  by version, with numbers in the text
+;       count                       -x  by hexadecimal number
+;   -r  reversed
+;   -k  F[.C][OPTIONS][,F[.C][OPTIONS]]: sort by the text from field and
+;       character to field and character, with options as above. Without any,
+;       the global ones apply
+;   -t  fields are separated by C instead of by blanks before them
+;   -c  only check whether the input is sorted, -C without a message
+;   -m  merge files that are sorted (done by sorting)
+;   -o  write to FILE, which can also be an input
+;   -s  leave lines with equal keys in their order
+;   -u  print only the first of equal lines
+;   -z  lines end in NUL instead of newline
 ;
-; Lines are read into memory (growable, see include/slurp.inc), compared by the -k key list (or the whole line),
-; and emitted with a stable merge sort. Each key extracts a field range and is
-; compared numerically (-n) or as text, optionally case-folded (-f); a final
-; whole-line comparison breaks ties unless -s. -c/-C check order instead of
-; sorting, -u drops duplicates, -o redirects output. -g is a general numeric
-; compare (floats with NaN/inf ordering).
+; Characters are bytes, as in the C locale. All input is held in memory. The
+; exit status is 1 when -c finds disorder, and 2 for errors.
 
     %include "include/sysdefs.inc"
+
+    %define PROG "sort"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
     %include "include/slurp.inc"
 
-    %define KEYCAP 65536
-    %define OBUFCAP 65536
+    %define SYS_DUP2_ID 33
 
-    %define F_N 1
-    %define F_R 2
-    %define F_F 4
-    %define F_G 8
-    %define F_B 16
-    %define F_BB 32
-    %define F_D 64
-    %define F_I 128
-    %define F_M 256
-    %define F_X 512
-    %define F_V 1024
+; how to compare
+    %define F_n 1
+    %define F_g 2
+    %define F_h 4
+    %define F_M 8
+    %define F_x 16
+    %define F_V 32
+    %define F_d 64
+    %define F_i 128
+    %define F_f 256
+    %define F_b 512                     ;for the start of a key
+    %define F_be 1024                   ;for its end
+    %define F_r 2048
+    %define F_COPY F_d | F_i | F_f
+
+    struc key
+    .sfield     resq 1                  ;fields and characters to skip
+    .schar      resq 1
+    .efield     resq 1                  ;-1 for the end of the line
+    .echar      resq 1
+    .flags      resq 1
+.size:
+    endstruc
+
+    struc line                          ;an entry of the table to sort
+    .start      resq 1
+    .length     resq 1
+.size:
+    endstruc
 
 section .bss
-    lines_p     resq 1                  ;line pointer table (xalloc)
-    tmp_p       resq 1                  ;merge scratch table (xalloc)
-    keyx        resb KEYCAP
-    keyy        resb KEYCAP
-    numbuf      resb 32
-    nlb         resb 1
-    obuf        resb OBUFCAP
-    olen        resq 1
-
-    files       resq 256
-    nfiles      resq 1
-    linecount   resq 1
-    inlen       resq 1
-
-    gflags      resq 1
-    u_flag      resb 1
-    c_flag      resb 1
-    C_flag      resb 1
-    s_flag      resb 1
-    z_flag      resb 1
-    tsep        resq 1                  ;separator char, or -1
-    ofile       resq 1
-
-    k_r0        resq 32
-    k_r1        resq 32
-    k_r2        resq 32
-    k_r3        resq 32
-    k_flags     resq 32
-    nkeys       resq 1
-
-    ck_x        resq 1
-    ck_y        resq 1
-    ck_ki       resq 1
-    ck_kf       resq 1
-    ck_xd       resq 1
-    ck_yd       resq 1
-
-    gk_src      resq 1
-    gk_flags    resq 1
-    gk_dest     resq 1
-    gk_r0       resq 1
-    gk_r1       resq 1
-    gk_r2       resq 1
-    gk_r3       resq 1
-    gk_len      resq 1
-    gk_start    resq 1
-    gk_end      resq 1
-
-    pk_slot     resq 1
-    pk_flags    resq 1
-    pk_idx      resq 1
-
-    ms_n        resq 1
-    ms_width    resq 1
-    ms_bi       resq 1
-    ms_lo       resq 1
-    ms_mid      resq 1
-    ms_hi       resq 1
-    ms_i        resq 1
-    ms_j        resq 1
-    ms_k        resq 1
-
-    ded_i       resq 1
-    ded_j       resq 1
-    chk_i       resq 1
-    wl_i        resq 1
-    wl_ptr      resq 1
-    out_fd      resq 1
-    in_fd       resq 1
-
-    cv_x        resq 1
-    cv_y        resq 1
-    cv_xend     resq 1
-    cv_yend     resq 1
-    cv_dx       resq 1
-    cv_dy       resq 1
-    sd_start    resq 1
-    sd_tmp      resq 1
+    keys        resq 1
+    keys_end    resq 1
+global_f    resq 1
+    lines       resq 1
+    nlines      resq 1
+    spare       resq 1                  ;a second table, for merging
+    copy_a      resq 1                  ;room for the longest line
+    copy_b      resq 1
+    outfile     resq 1
+    opt_c       resb 1
+    opt_s       resb 1
+    opt_u       resb 1
+    status      resb 1
 
 section .data
-    chkmsg      db "sort: Check line "
-    chkmsg_len  equ $ - chkmsg
-    ten         dq 0x4024000000000000
-    tenth       dq 0x3FB999999999999A
-    signbit     dq 0x8000000000000000
+    delim       db 10
+    separator   dq -1
+
+section .rodata
+    optstring   db "bcCdfghiMmnrsuVxzk:o:t:S:T:", 0
+    letters     db "nghMxVdifr"
+    values      dw F_n, F_g, F_h, F_M, F_x, F_V, F_d, F_i, F_f, F_r
+    NLETTERS    equ values - letters
+    units       db "KMGTPEZYRQ"
+    NUNITS      equ $ - units
+    months      db "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC"
+    dash        db "-", 0
+    align 8
+    ten         dq 10.0
 
 section .text
 global _start
 
 _start:
-    mov     qword [gflags], 0
-    mov     byte [u_flag], 0
-    mov     byte [c_flag], 0
-    mov     byte [C_flag], 0
-    mov     byte [s_flag], 0
-    mov     byte [z_flag], 0
-    mov     qword [tsep], -1
-    mov     qword [ofile], 0
-    mov     qword [nkeys], 0
-    mov     qword [nfiles], 0
-    mov     qword [linecount], 0
-
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-
-parse:
-    cmp     r12, 0
-    je      after_parse
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .file
-    cmp     byte [rdi + 1], 0
-    je      .file                       ;lone "-" operand
-    cmp     byte [rdi + 1], '-'
-    je      .longopt
-    lea     rsi, [rdi + 1]
-.oc:
-    movzx   eax, byte [rsi]
+    args_init
+    mov     rdi, [opt_argc]             ;at most as many keys as arguments
+    inc     rdi
+    imul    rdi, key.size
+    call    xalloc
+    mov     [keys], rax
+    mov     [keys_end], rax
+.options:
+    mov     rdi, optstring
+    call    getopt_any
     test    al, al
-    jz      .nextarg
-    cmp     al, 'n'
-    je      .f_n
-    cmp     al, 'r'
-    je      .f_r
-    cmp     al, 'f'
-    je      .f_f
-    cmp     al, 'g'
-    je      .f_g
-    cmp     al, 'd'
-    je      .f_d
-    cmp     al, 'i'
-    je      .f_i
-    cmp     al, 'M'
-    je      .f_M
-    cmp     al, 'x'
-    je      .f_x
-    cmp     al, 'V'
-    je      .f_V
+    jz      .parsed
+    call    flag
+    jc      .other
+    or      [global_f], rdx
+    jmp     .options
+.other:
+    mov     rdi, [opt_arg]
     cmp     al, 'b'
-    je      .f_b
-    cmp     al, 'u'
-    je      .f_u
+    je      .blanks
     cmp     al, 'c'
-    je      .f_c
+    je      .check
     cmp     al, 'C'
-    je      .f_C
-    cmp     al, 's'
-    je      .f_s
-    cmp     al, 'z'
-    je      .f_z
-    cmp     al, 'm'
-    je      .f_ign
-    cmp     al, 't'
-    je      .a_t
-    cmp     al, 'o'
-    je      .a_o
+    je      .check
     cmp     al, 'k'
-    je      .a_k
+    je      .key
+    cmp     al, 'm'
+    je      .options
+    cmp     al, 'o'
+    je      .output
+    cmp     al, 's'
+    je      .stable
     cmp     al, 'S'
-    je      .a_ign
+    je      .options
+    cmp     al, 't'
+    je      .separator
     cmp     al, 'T'
-    je      .a_ign
-    jmp     exit2                       ;unknown option
-.f_n:
-    or      qword [gflags], F_N
-    inc     rsi
-    jmp     .oc
-.f_r:
-    or      qword [gflags], F_R
-    inc     rsi
-    jmp     .oc
-.f_f:
-    or      qword [gflags], F_F
-    inc     rsi
-    jmp     .oc
-.f_g:
-    or      qword [gflags], F_G
-    inc     rsi
-    jmp     .oc
-.f_d:
-    or      qword [gflags], F_D
-    inc     rsi
-    jmp     .oc
-.f_i:
-    or      qword [gflags], F_I
-    inc     rsi
-    jmp     .oc
-.f_M:
-    or      qword [gflags], F_M
-    inc     rsi
-    jmp     .oc
-.f_x:
-    or      qword [gflags], F_X
-    inc     rsi
-    jmp     .oc
-.f_V:
-    or      qword [gflags], F_V
-    inc     rsi
-    jmp     .oc
-.f_b:
-    or      qword [gflags], F_B | F_BB
-    inc     rsi
-    jmp     .oc
-.f_u:
-    mov     byte [u_flag], 1
-    inc     rsi
-    jmp     .oc
-.f_c:
-    mov     byte [c_flag], 1
-    inc     rsi
-    jmp     .oc
-.f_C:
-    mov     byte [C_flag], 1
-    inc     rsi
-    jmp     .oc
-.f_s:
-    mov     byte [s_flag], 1
-    inc     rsi
-    jmp     .oc
-.f_z:
-    mov     byte [z_flag], 1
-    inc     rsi
-    jmp     .oc
-.f_ign:
-    inc     rsi
-    jmp     .oc
-.a_t:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .t_here
-    add     r13, 8
-    dec     r12
-    mov     rsi, [r13]
-.t_here:
-    movzx   eax, byte [rsi]
-    mov     [tsep], rax
-    jmp     .nextarg
-.a_o:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .o_here
-    add     r13, 8
-    dec     r12
-    mov     rsi, [r13]
-.o_here:
-    mov     [ofile], rsi
-    jmp     .nextarg
-.a_k:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .k_here
-    add     r13, 8
-    dec     r12
-    mov     rsi, [r13]
-.k_here:
-    mov     rdi, rsi
+    je      .options
+    cmp     al, 'u'
+    je      .unique
+    cmp     al, 'z'
+    jne     .usage
+    mov     byte [delim], 0
+    jmp     .options
+.blanks:
+    or      qword [global_f], F_b | F_be
+    jmp     .options
+.check:
+    mov     [opt_c], al
+    jmp     .options
+.key:
     call    parse_key
-    jmp     .nextarg
-.a_ign:
-    inc     rsi
-    cmp     byte [rsi], 0
-    jne     .nextarg
-    add     r13, 8
-    dec     r12
-    jmp     .nextarg
-.longopt:
-    cmp     byte [rdi + 2], 0
-    je      .file                       ;"--" ends options
-    jmp     exit2                       ;unknown long option
-.file:
-    mov     rcx, [nfiles]
-    mov     [files + rcx*8], rdi
-    inc     qword [nfiles]
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
-
-after_parse:
-    cmp     byte [u_flag], 1
-    jne     .nou
-    mov     byte [s_flag], 1            ;-u implies -s
-.nou:
-    cmp     qword [nkeys], 0
-    jne     .haskeys
-    mov     qword [k_r0], 1             ;default: whole-line key
-    mov     qword [k_r1], 0
-    mov     qword [k_r2], 0
-    mov     qword [k_r3], 0
-    mov     qword [k_flags], 0
-    mov     qword [nkeys], 1
-.haskeys:
-    xor     r15, r15                    ;total bytes read
-    cmp     qword [nfiles], 0
-    jne     .files
-    mov     qword [in_fd], STDIN_FILENO
-    call    read_fd
-    jmp     .split
-.files:
-    xor     r14, r14
-.floop:
-    cmp     r14, [nfiles]
-    jge     .split
-    mov     rdi, [files + r14*8]
-    cmp     byte [rdi], '-'
-    jne     .openf
+    jmp     .options
+.output:
+    mov     [outfile], rdi
+    jmp     .options
+.stable:
+    mov     byte [opt_s], 1
+    jmp     .options
+.unique:
+    mov     byte [opt_u], 1
+    jmp     .options
+.separator:
+    movzx   eax, byte [rdi]
+    test    al, al
+    jz      .badseparator
     cmp     byte [rdi + 1], 0
-    jne     .openf
-    mov     qword [in_fd], STDIN_FILENO
-    jmp     .readf
-.openf:
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
+    je      .set
+    cmp     word [rdi], 0x305C          ;\0
+    jne     .badseparator
+    cmp     byte [rdi + 2], 0
+    jne     .badseparator
+    xor     eax, eax
+.set:
+    mov     [separator], rax
+    jmp     .options
+
+.parsed:
+    call    settle_keys
+    cmp     byte [opt_c], 0
+    je      .files
+    mov     rax, [opt_argc]
+    sub     rax, [opt_idx]
+    cmp     rax, 1
+    ja      .extra
+.files:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
+.file:
+    mov     rbx, rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
+    mov     r12, rax
+    mov     rdi, rax
+    call    slurp_append
+    mov     rdi, r12
+    call    close_in
+    mov     rax, [slurp_err]
+    test    rax, rax
+    js      .unreadable
+    mov     rax, [slurp_len]            ;end the last line, for which there is
+    test    rax, rax                    ;always room
+    jz      .next
+    mov     rcx, [slurp_ptr]
+    mov     dl, [delim]
+    cmp     dl, [rcx + rax - 1]
+    je      .next
+    mov     [rcx + rax], dl
+    inc     qword [slurp_len]
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    call    split
+    cmp     byte [opt_c], 0
+    jne     check
+    call    sort
+    cmp     qword [outfile], 0
+    je      .print
+    mov     eax, SYS_OPEN
+    mov     rdi, [outfile]
+    mov     esi, O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 0o666
     syscall
     test    rax, rax
-    js      .fnext
-    mov     [in_fd], rax
-.readf:
-    call    read_fd
-    mov     rdi, [in_fd]
-    cmp     rdi, STDIN_FILENO
-    je      .fnext
-    mov     rax, SYS_CLOSE
+    js      .badoutput
+    mov     rdi, rax
+    mov     esi, STDOUT_FILENO
+    mov     eax, SYS_DUP2_ID
     syscall
-.fnext:
-    inc     r14
-    jmp     .floop
+.print:
+    call    print
+    finish  0
+.badoutput:
+    mov     rbx, [outfile]
+.unreadable:
+    mov     rdi, rbx
+    call    warn_errno
+.failed:
+    finish  2
+.extra:
+    die     2, "-c takes only one file"
+.badseparator:
+    die     2, "the separator has to be a single byte"
+.usage:
+    usage   2, "sort [-bcCdfghiMmnrsuVxz] [-t C] [-o FILE] [-k KEY]... [FILE...]"
 
-.split:
-    mov     [inlen], r15
-    cmp     qword [slurp_ptr], 0
-    jne     .havebuf
-    xor     rdi, rdi                    ;no readable input: an empty buffer
-    call    xalloc
-    mov     [slurp_ptr], rax
-.havebuf:
-    mov     rbx, [slurp_ptr]            ;input base (stable from here on)
-    mov     byte [rbx + r15], 0         ;slurp leaves a spare byte
-;size the line tables: one slot per newline, plus an unterminated last line
-    xor     rcx, rcx
-    xor     rdx, rdx
-.cnt:
-    cmp     rdx, r15
-    jge     .cntdone
-    cmp     byte [rbx + rdx], WHITESPACE_NL
-    jne     .cntnext
-    inc     rcx
-.cntnext:
+; flag: al = letter -> rdx = its F_ value. CF set when it has none.
+flag:
+    xor     ecx, ecx
+.next:
+    cmp     al, [letters + rcx]
+    je      .found
+    inc     ecx
+    cmp     ecx, NLETTERS
+    jb      .next
+    stc
+    ret
+.found:
+    movzx   edx, word [values + rcx*2]
+    clc
+    ret
+
+; parse_key: add the key that the string rdi describes
+parse_key:
+    push    rbx
+    mov     rsi, rdi
+    mov     rbx, [keys_end]
+    add     qword [keys_end], key.size
+    or      qword [rbx + key.efield], -1
+    call    .number
+    dec     rax
+    js      .bad
+    mov     [rbx + key.sfield], rax
+    cmp     byte [rsi], '.'
+    jne     .start
+    inc     rsi
+    call    .number
+    dec     rax
+    js      .bad
+    mov     [rbx + key.schar], rax
+.start:
+    mov     r8d, F_b
+    call    .flags
+    test    al, al
+    jz      .out
+    cmp     al, ','
+    jne     .bad
+    call    .number
+    dec     rax
+    js      .bad
+    mov     [rbx + key.efield], rax
+    cmp     byte [rsi], '.'
+    jne     .end
+    inc     rsi
+    call    .number
+    mov     [rbx + key.echar], rax
+.end:
+    mov     r8d, F_be
+    call    .flags
+    test    al, al
+    jnz     .bad
+    cmp     qword [rbx + key.echar], 0
+    jne     .out
+    inc     qword [rbx + key.efield]    ;all of that field
+.out:
+    pop     rbx
+    ret
+.bad:
+    die     2, "invalid key"
+.flags:                                 ;until something else -> al
+    lodsb
+    mov     edx, r8d
+    cmp     al, 'b'
+    je      .add
+    call    flag
+    jc      .stop
+.add:
+    or      [rbx + key.flags], rdx
+    jmp     .flags
+.stop:
+    ret
+.number:                                ;at rsi -> rax
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .bad
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .numbered
+    inc     rsi
+    lea     rax, [rax + rax*4]
+    lea     rax, [rcx + rax*2]
+    bt      rax, 58
+    jnc     .digit
+    shr     rax, 1                      ;beyond any line
+    jmp     .digit
+.numbered:
+    ret
+
+; settle_keys: give the global options to keys without any, make a key of them
+; if there is none, and check them
+settle_keys:
+    mov     rdx, [global_f]
+    mov     rbx, [keys]
+    cmp     rbx, [keys_end]
+    jne     .key
+    test    rdx, ~F_r
+    jz      .out                        ;whole lines will do
+    add     qword [keys_end], key.size
+    or      qword [rbx + key.efield], -1
+.key:
+    mov     rax, [rbx + key.flags]
+    test    rax, rax
+    jnz     .check
+    mov     rax, rdx
+    mov     [rbx + key.flags], rax
+.check:
+    mov     ecx, eax
+    and     ecx, F_n | F_g | F_h | F_M | F_x
+    test    eax, F_V | F_d | F_i
+    jz      .count
+    or      ecx, F_V
+.count:
+    lea     esi, [rcx - 1]
+    test    ecx, esi                    ;at most one of them
+    jnz     .incompatible
+    add     rbx, key.size
+    cmp     rbx, [keys_end]
+    jb      .key
+.out:
+    ret
+.incompatible:
+    die     2, "incompatible options for a key"
+
+; split: make the table of lines
+split:
+    mov     rdi, [slurp_ptr]
+    mov     r8, [slurp_len]
+    add     r8, rdi
+    xor     edx, edx                    ;count them
+    mov     al, [delim]
+.count:
+    mov     rcx, r8
+    sub     rcx, rdi
+    jz      .counted
+    repne   scasb
     inc     rdx
-    jmp     .cnt
-.cntdone:
-    lea     rdi, [rcx * 8 + 8]
+    jmp     .count
+.counted:
+    mov     [nlines], rdx
+    push    r8
+    lea     rdi, [rdx + 1]
+    shl     rdi, 4                      ;line.size
     push    rdi
     call    xalloc
-    mov     [lines_p], rax
+    mov     [lines], rax
     pop     rdi
     call    xalloc
-    mov     [tmp_p], rax
-    xor     r14, r14                    ;line start
-    xor     r15, r15                    ;pos
-.sl:
-    cmp     r15, [inlen]
-    jge     .stail
-    cmp     byte [rbx + r15], WHITESPACE_NL
-    jne     .sadv
-    mov     byte [rbx + r15], 0
-    mov     rax, [linecount]
-    lea     rcx, [rbx + r14]
-    mov     r11, [lines_p]
-    mov     [r11 + rax*8], rcx
-    inc     qword [linecount]
-    lea     r14, [r15 + 1]
-.sadv:
-    inc     r15
-    jmp     .sl
-.stail:
-    cmp     r14, [inlen]
-    jge     .ready
-    mov     rax, [linecount]
-    lea     rcx, [rbx + r14]
-    mov     r11, [lines_p]
-    mov     [r11 + rax*8], rcx
-    inc     qword [linecount]
-.ready:
-    cmp     byte [c_flag], 1
-    je      do_check
-    cmp     byte [C_flag], 1
-    je      do_check
-
-    call    do_sort
-
-    cmp     byte [u_flag], 1
-    jne     output
-    mov     qword [ded_j], 0
-    mov     qword [ded_i], 1
-.dl:
-    mov     rax, [ded_i]
-    cmp     rax, [linecount]
-    jge     .ddone
-    mov     rax, [ded_j]
-    mov     r11, [lines_p]
-    mov     rdi, [r11 + rax*8]
-    mov     rax, [ded_i]
-    mov     r11, [lines_p]
-    mov     rsi, [r11 + rax*8]
-    call    compare_keys
-    test    rax, rax
-    jnz     .keep
-    inc     qword [ded_i]
-    jmp     .dl
-.keep:
-    inc     qword [ded_j]
-    mov     rax, [ded_i]
-    mov     r11, [lines_p]
-    mov     rcx, [r11 + rax*8]
-    mov     rax, [ded_j]
-    mov     r11, [lines_p]
-    mov     [r11 + rax*8], rcx
-    inc     qword [ded_i]
-    jmp     .dl
-.ddone:
-    cmp     qword [linecount], 0
-    je      output
-    mov     rax, [ded_j]
-    inc     rax
-    mov     [linecount], rax
-
-output:
-    mov     qword [out_fd], STDOUT_FILENO
-    cmp     qword [ofile], 0
-    je      .wl
-    mov     rax, SYS_OPEN
-    mov     rdi, [ofile]
-    mov     rsi, O_CREAT | O_TRUNC | O_WRONLY
-    mov     rdx, 0o666
-    syscall
-    mov     [out_fd], rax
-.wl:
-    mov     rax, [wl_i]
-    cmp     rax, [linecount]
-    jge     .wdone
-    mov     r11, [lines_p]
-    mov     rdi, [r11 + rax*8]
-    mov     [wl_ptr], rdi
-    call    strlen_z
-    mov     rdx, rax
-    mov     rsi, [wl_ptr]
-    call    out_put
-    mov     byte [nlb], WHITESPACE_NL
-    mov     rsi, nlb
-    mov     rdx, 1
-    call    out_put
-    inc     qword [wl_i]
-    jmp     .wl
-.wdone:
-    call    out_flush
-    xor     rdi, rdi
-    mov     rax, SYS_EXIT
-    syscall
-
-; out_put: rsi = ptr, rdx = length -> buffered [out_fd].
-; Clobbers rax, rcx, rdx, rsi, rdi, r11.
-out_put:
-    test    rdx, rdx
+    mov     [spare], rax
+    pop     r8
+    mov     rsi, [lines]
+    mov     rdi, [slurp_ptr]
+    mov     al, [delim]
+    xor     edx, edx                    ;longest
+.next:
+    mov     rcx, r8
+    sub     rcx, rdi
     jz      .done
-    mov     rax, OBUFCAP
-    sub     rax, [olen]
-    cmp     rdx, rax
-    jbe     .copy
-    push    rsi
-    push    rdx
-    call    out_flush
+    mov     [rsi + line.start], rdi
+    mov     r9, rdi
+    repne   scasb
+    mov     rcx, rdi
+    sub     rcx, r9
+    dec     rcx
+    mov     [rsi + line.length], rcx
+    cmp     rcx, rdx
+    cmova   rdx, rcx
+    add     rsi, line.size
+    jmp     .next
+.done:
+    lea     rdi, [rdx + 1]
+    push    rdi
+    call    xalloc
+    mov     [copy_a], rax
+    pop     rdi
+    call    xalloc
+    mov     [copy_b], rax
+    ret
+
+; check: the end of the program for -c and -C
+check:
+    mov     rbx, [lines]
+    mov     r12, [nlines]
+    mov     r13d, 1                     ;line number
+.next:
+    inc     r13
+    cmp     r13, r12
+    ja      .sorted
+    mov     rdi, rbx
+    add     rbx, line.size
+    mov     rsi, rbx
+    call    compare
+    movzx   ecx, byte [opt_u]           ;with -u, equal lines are wrong too
+    add     eax, ecx
+    jle     .next
+    cmp     byte [opt_c], 'C'
+    je      .disorder
+    mov     rsi, .text
+    call    err_str
+    mov     rax, r13
+    call    fmt_uint
+    mov     edi, STDERR_FILENO
+    call    write_all
+    mov     rsi, .separator
+    call    err_str
+    mov     rsi, [rbx + line.start]
+    mov     rdx, [rbx + line.length]
+    mov     edi, STDERR_FILENO
+    call    write_all
+    mov     rsi, .newline
+    call    err_str
+.disorder:
+    finish  1
+.sorted:
+    finish  0
+.text:
+    db PROG, ": disorder in line ", 0
+.separator:
+    db ": ", 0
+.newline:
+    db 10, 0
+
+; print: print the lines, with -u only one of those that are equal
+print:
+    mov     rbx, [lines]
+    mov     r12, [nlines]
+    mov     r13, rbx                    ;the last printed one
+    shl     r12, 4
+    add     r12, rbx
+    cmp     rbx, r12
+    je      .out
+.line:
+    mov     r13, rbx
+    mov     rsi, [rbx + line.start]
+    mov     rdx, [rbx + line.length]
+    inc     rdx                         ;with its delimiter
+    call    out_buf
+.next:
+    add     rbx, line.size
+    cmp     rbx, r12
+    jae     .out
+    cmp     byte [opt_u], 0
+    je      .line
+    mov     rdi, r13
+    mov     rsi, rbx
+    call    compare
+    test    eax, eax
+    jnz     .line
+    jmp     .next
+.out:
+    ret
+
+; sort: sort the table, by merging runs of 1, 2, 4, ... lines into the spare
+; one and back. Within: rbx, r12 = positions in two runs, r13, r14 = their
+; ends, r15 = position in the output
+sort:
+    push    rbp
+    mov     rbp, line.size              ;length of the runs
+.pass:
+    mov     rax, [nlines]
+    shl     rax, 4
+    cmp     rbp, rax
+    jae     .done
+    mov     rbx, [lines]
+    mov     r15, [spare]
+    add     rax, rbx
+    push    rax                         ;end of the table
+.pair:
+    lea     r12, [rbx + rbp]
+    cmp     r12, [rsp]
+    cmova   r12, [rsp]
+    mov     r13, r12
+    lea     r14, [r12 + rbp]
+    cmp     r14, [rsp]
+    cmova   r14, [rsp]
+    cmp     r12, r14                    ;in order already? Then only copy
+    je      .merge
+    lea     rdi, [r12 - line.size]
+    mov     rsi, r12
+    call    compare
+    test    eax, eax
+    jg      .merge
+    mov     r13, r14
+    mov     r12, r14
+.merge:
+    cmp     rbx, r13
+    jae     .second
+    cmp     r12, r14
+    jae     .first
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    compare
+    test    eax, eax
+    jg      .second
+    movdqu  xmm0, [rbx]
+    add     rbx, line.size
+    jmp     .store
+.first:
+    mov     rsi, rbx                    ;the rest of one run
+    mov     rcx, r13
+    jmp     .rest
+.second:
+    cmp     r12, r14
+    jae     .merged
+    cmp     rbx, r13
+    jae     .last
+    movdqu  xmm0, [r12]
+    add     r12, line.size
+.store:
+    movdqu  [r15], xmm0
+    add     r15, line.size
+    jmp     .merge
+.last:
+    mov     rsi, r12
+    mov     rcx, r14
+.rest:
+    mov     rdi, r15
+    sub     rcx, rsi
+    rep     movsb
+    mov     r15, rdi
+.merged:
+    mov     rbx, r14
+    cmp     rbx, [rsp]
+    jb      .pair
+    pop     rax
+    mov     rax, [lines]
+    mov     rcx, [spare]
+    mov     [lines], rcx
+    mov     [spare], rax
+    add     rbp, rbp
+    jmp     .pass
+.done:
+    pop     rbp
+    ret
+
+; compare: compare the lines that the entries rdi and rsi are for -> eax = -1,
+; 0 or 1
+compare:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     rbx, [keys]
+    cmp     rbx, [keys_end]
+    je      .whole
+.key:
+    mov     rdi, r13
+    call    find_key
+    mov     r14, rsi
+    mov     r15, rdx
+    mov     rdi, r12
+    call    find_key
+    mov     rdi, r14
+    mov     rcx, r15
+    mov     eax, [rbx + key.flags]
+    test    eax, F_COPY
+    jz      .ready
+    push    rdi
+    push    rcx
+    mov     rdi, [copy_a]
+    mov     rcx, rdx
+    call    filter
+    mov     r14, rdx
+    pop     rcx
+    pop     rsi
+    mov     rdi, [copy_b]
+    call    filter
+    mov     rcx, rdx
+    mov     rdi, [copy_b]
+    mov     rdx, r14
+    mov     rsi, [copy_a]
+    mov     eax, [rbx + key.flags]
+.ready:
+    mov     r8, by_number
+    test    eax, F_n
+    jnz     .by
+    mov     r8, by_unit
+    test    eax, F_h
+    jnz     .by
+    mov     r8, by_float
+    test    eax, F_g
+    jnz     .by
+    mov     r8, by_month
+    test    eax, F_M
+    jnz     .by
+    mov     r8, by_hex
+    test    eax, F_x
+    jnz     .by
+    mov     r8, by_version
+    test    eax, F_V
+    jnz     .by
+    mov     r8, by_text
+.by:
+    call    r8
+    test    eax, eax
+    jnz     .decided
+    add     rbx, key.size
+    cmp     rbx, [keys_end]
+    jb      .key
+    mov     cl, [opt_s]                 ;equal by all keys
+    or      cl, [opt_u]
+    jnz     .out
+.whole:
+    mov     rsi, [r12 + line.start]
+    mov     rdx, [r12 + line.length]
+    mov     rdi, [r13 + line.start]
+    mov     rcx, [r13 + line.length]
+    call    by_text
+    mov     rbx, global_f - key.flags
+.decided:
+    test    dword [rbx + key.flags], F_r
+    jz      .out
+    neg     eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; blank: ZF set when al is a blank
+blank:
+    cmp     al, ' '
+    je      .out
+    cmp     al, 9
+    je      .out
+    cmp     al, 10
+.out:
+    ret
+
+; find_key: the key rbx of the line rdi -> rsi, rdx. Clobbers rax, rcx, r8-r11.
+find_key:
+    mov     rsi, [rdi + line.start]
+    mov     r9, rsi
+    mov     r8, [rdi + line.length]
+    add     r8, rsi                     ;end of the line
+    mov     rdx, [separator]
+    mov     r10, [rbx + key.efield]
+    mov     r11, r8                     ;end of the key
+    cmp     r10, -1
+    je      .start
+    mov     rcx, r10
+    mov     r10, [rbx + key.echar]
+    call    .fields
+    test    r10, r10
+    jz      .ended
+    test    dword [rbx + key.flags], F_be
+    jz      .echar
+    call    .blanks
+.echar:
+    add     rsi, r10
+    cmp     rsi, r8
+    cmova   rsi, r8
+.ended:
+    mov     r11, rsi
+.start:
+    mov     rsi, r9
+    mov     rcx, [rbx + key.sfield]
+    mov     r10d, 1
+    call    .fields
+    test    dword [rbx + key.flags], F_b
+    jz      .schar
+    call    .blanks
+.schar:
+    add     rsi, [rbx + key.schar]
+    cmp     rsi, r8
+    cmova   rsi, r8
+    mov     rdx, r11
+    sub     rdx, rsi
+    jae     .out
+    xor     edx, edx
+.out:
+    ret
+.fields:                                ;skip rcx fields from rsi on, and the
+    cmp     rdx, -1                     ;last separator only if r10 is not 0
+    je      .words
+.field:
+    dec     rcx
+    js      .out
+.byte:
+    cmp     rsi, r8
+    jae     .out
+    cmp     [rsi], dl
+    je      .separator
+    inc     rsi
+    jmp     .byte
+.separator:
+    mov     rax, rcx
+    or      rax, r10
+    jz      .out
+    inc     rsi
+    jmp     .field
+.words:
+    dec     rcx
+    js      .out
+    call    .blanks
+.letter:
+    cmp     rsi, r8
+    jae     .out
+    mov     al, [rsi]
+    call    blank
+    je      .words
+    inc     rsi
+    jmp     .letter
+.blanks:
+    cmp     rsi, r8
+    jae     .out
+    mov     al, [rsi]
+    call    blank
+    jne     .out
+    inc     rsi
+    jmp     .blanks
+
+; filter: copy what counts of rcx bytes at rsi to rdi -> rdx = length.
+; Preserves rbx, r12-r15.
+filter:
+    mov     r9d, [rbx + key.flags]
+    mov     r8, rdi
+.next:
+    dec     rcx
+    js      .done
+    lodsb
+    test    r9d, F_d
+    jz      .printable
+    call    blank
+    je      .keep
+    mov     dl, al
+    sub     dl, '0'
+    cmp     dl, 9
+    jbe     .keep
+    mov     dl, al
+    or      dl, 32
+    sub     dl, 'a'
+    cmp     dl, 25
+    ja      .next
+    jmp     .keep
+.printable:
+    test    r9d, F_i
+    jz      .keep
+    mov     dl, al
+    sub     dl, ' '
+    cmp     dl, '~' - ' '
+    ja      .next
+.keep:
+    test    r9d, F_f
+    jz      .store
+    mov     dl, al
+    sub     dl, 'a'
+    cmp     dl, 25
+    ja      .store
+    sub     al, 32
+.store:
+    stosb
+    jmp     .next
+.done:
+    mov     rdx, rdi
+    sub     rdx, r8
+    ret
+
+; The functions below compare the text rsi, rdx to rdi, rcx -> eax = -1, 0, 1.
+; They preserve rbx and r12-r15.
+by_text:
+    mov     r8, rdx
+    cmp     rcx, rdx
+    cmovb   rdx, rcx                    ;the shorter length
+    xor     eax, eax
+.block:
+    lea     r9, [rax + 8]
+    cmp     r9, rdx
+    ja      .byte
+    mov     r10, [rsi + rax]
+    cmp     r10, [rdi + rax]
+    jne     .byte
+    mov     rax, r9
+    jmp     .block
+.byte:
+    cmp     rax, rdx
+    jae     .length
+    mov     r10b, [rsi + rax]
+    cmp     r10b, [rdi + rax]
+    jne     order
+    inc     rax
+    jmp     .byte
+.length:
+    cmp     r8, rcx
+; order: eax from the flags of an unsigned comparison
+order:
+    seta    al
+    setb    cl
+    sub     al, cl
+    movsx   eax, al
+    ret
+
+; skip_blanks: skip blanks in rsi, rdx
+skip_blanks:
+    test    rdx, rdx
+    jz      .out
+    mov     al, [rsi]
+    call    blank
+    jne     .out
+    inc     rsi
+    dec     rdx
+    jmp     skip_blanks
+.out:
+    ret
+
+; number: take apart the number at rsi, rdx: r8d = -1, 0 or 1 for its sign,
+; r9, r10 = its digits before the point, without leading zeros, r11, rax =
+; those after it, without trailing zeros. rsi, rdx: what follows
+number:
+    call    skip_blanks
+    mov     r8d, 1
+    test    rdx, rdx
+    jz      .digits
+    cmp     byte [rsi], '-'
+    jne     .digits
+    neg     r8d
+    inc     rsi
+    dec     rdx
+.digits:
+    mov     r9, rsi
+.zeros:
+    test    rdx, rdx
+    jz      .whole
+    cmp     byte [rsi], '0'
+    jne     .whole
+    inc     rsi
+    dec     rdx
+    jmp     .zeros
+.whole:
+    mov     r9, rsi
+    call    .skip
+    mov     r10, rsi
+    sub     r10, r9
+    mov     r11, rsi
+    xor     eax, eax
+    test    rdx, rdx
+    jz      .sign
+    cmp     byte [rsi], '.'
+    jne     .sign
+    inc     rsi
+    dec     rdx
+    mov     r11, rsi
+    call    .skip
+    mov     rax, rsi
+    sub     rax, r11
+.trailing:
+    jz      .sign
+    cmp     byte [r11 + rax - 1], '0'
+    jne     .sign
+    dec     rax
+    jmp     .trailing
+.sign:
+    push    rax
+    or      rax, r10
+    pop     rax
+    jnz     .out
+    xor     r8d, r8d
+.out:
+    ret
+.skip:
+    test    rdx, rdx
+    jz      .out
+    mov     al, [rsi]
+    sub     al, '0'
+    cmp     al, 9
+    ja      .out
+    inc     rsi
+    dec     rdx
+    jmp     .skip
+
+by_number:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbx
+    push    rdi
+    push    rcx
+    call    number
+    mov     ebx, r8d
+    mov     r12, r9
+    mov     r13, r10
+    mov     r14, r11
+    mov     r15, rax
     pop     rdx
     pop     rsi
-    cmp     rdx, OBUFCAP
-    jae     out_write                   ;too big to buffer: write it directly
-.copy:
-    lea     rdi, [obuf]
-    add     rdi, [olen]
-    mov     rcx, rdx
-    add     [olen], rdx
-    rep     movsb
-.done:
-    ret
-
-; out_flush: write out whatever obuf holds.
-out_flush:
-    mov     rdx, [olen]
-    mov     qword [olen], 0
-    lea     rsi, [obuf]
-; out_write: rsi = ptr, rdx = length -> [out_fd], resuming after short writes.
-out_write:
-    test    rdx, rdx
-    jz      .done
-    mov     rax, SYS_WRITE
-    mov     rdi, [out_fd]
-    syscall
-    test    rax, rax
-    jle     .done
-    add     rsi, rax
-    sub     rdx, rax
-    jmp     out_write
-.done:
-    ret
-
-do_check:
-    mov     qword [chk_i], 1
-.cl:
-    mov     rax, [chk_i]
-    cmp     rax, [linecount]
-    jge     .ok
-    mov     rax, [chk_i]
-    dec     rax
-    mov     r11, [lines_p]
-    mov     rdi, [r11 + rax*8]
-    mov     rax, [chk_i]
-    mov     r11, [lines_p]
-    mov     rsi, [r11 + rax*8]
-    call    compare_keys
-    cmp     byte [u_flag], 1
-    je      .chku
-    test    rax, rax
-    jg      .fail
-    jmp     .cnext
-.chku:
-    test    rax, rax
-    jns     .fail
-.cnext:
-    inc     qword [chk_i]
-    jmp     .cl
-.ok:
-    xor     rdi, rdi
-    mov     rax, SYS_EXIT
-    syscall
-.fail:
-    cmp     byte [C_flag], 1
-    je      .quiet
-    write   STDERR_FILENO, chkmsg, chkmsg_len
-    mov     rdi, [chk_i]
-    inc     rdi
-    call    print_dec_err
-    mov     byte [nlb], WHITESPACE_NL
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    mov     rsi, nlb
-    mov     rdx, 1
-    syscall
-.quiet:
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
-    syscall
-
-exit2:
-    mov     rdi, 2
-    mov     rax, SYS_EXIT
-    syscall
-
-; read_fd: read [in_fd] to EOF, appending to the input buffer; r15 = total.
-read_fd:
-    mov     rdi, [in_fd]
-    call    slurp_append                ;grows as needed; keeps r12-r15
-    mov     r15, rdx
-    ret
-
-; parse_key: rdi = key spec. Appends a key. Preserves r12/r13.
-parse_key:
-    mov     rax, [nkeys]
-    mov     [pk_slot], rax
-    mov     qword [k_r0 + rax*8], 0
-    mov     qword [k_r1 + rax*8], 0
-    mov     qword [k_r2 + rax*8], 0
-    mov     qword [k_r3 + rax*8], 0
-    mov     qword [pk_flags], 0
-    mov     qword [pk_idx], 0
-    mov     r11, rdi
-.while:
-    cmp     byte [r11], 0
-    je      .done
-    mov     rdi, r11
-    call    strtol_adv
-    mov     r11, rdx
-    call    store_range0
-    cmp     byte [r11], '.'
-    jne     .flags
-    inc     r11
-    mov     rdi, r11
-    call    strtol_adv
-    mov     r11, rdx
-    call    store_range1
-.flags:
-    movzx   eax, byte [r11]
-    test    al, al
-    jz      .done
-    cmp     al, ','
-    jne     .letter
-    cmp     qword [pk_idx], 0
-    jne     .keyerr
-    mov     qword [pk_idx], 1
-    inc     r11
-    jmp     .while
-.letter:
-    cmp     al, 'n'
-    je      .lN
-    cmp     al, 'r'
-    je      .lR
-    cmp     al, 'f'
-    je      .lF
-    cmp     al, 'g'
-    je      .lG
-    cmp     al, 'b'
-    je      .lB
-    cmp     al, 'd'
-    je      .lD
-    cmp     al, 'i'
-    je      .lI
-    cmp     al, 'M'
-    je      .lMo
-    cmp     al, 'x'
-    je      .lX
-    cmp     al, 'V'
-    je      .lV
-    jmp     .keyerr
-.lN:
-    or      qword [pk_flags], F_N
-    jmp     .lnext
-.lR:
-    or      qword [pk_flags], F_R
-    jmp     .lnext
-.lF:
-    or      qword [pk_flags], F_F
-    jmp     .lnext
-.lG:
-    or      qword [pk_flags], F_G
-    jmp     .lnext
-.lB:
-    cmp     qword [pk_idx], 0
-    jne     .lBB
-    or      qword [pk_flags], F_B
-    jmp     .lnext
-.lBB:
-    or      qword [pk_flags], F_BB
-    jmp     .lnext
-.lD:
-    or      qword [pk_flags], F_D
-    jmp     .lnext
-.lI:
-    or      qword [pk_flags], F_I
-    jmp     .lnext
-.lMo:
-    or      qword [pk_flags], F_M
-    jmp     .lnext
-.lX:
-    or      qword [pk_flags], F_X
-    jmp     .lnext
-.lV:
-    or      qword [pk_flags], F_V
-    jmp     .lnext
-.lnext:
-    inc     r11
-    jmp     .flags
-.done:
-    mov     rax, [pk_slot]
-    mov     rcx, [pk_flags]
-    mov     [k_flags + rax*8], rcx
-    inc     qword [nkeys]
-    ret
-.keyerr:
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
-    syscall
-
-store_range0:
-    mov     rcx, [pk_slot]
-    cmp     qword [pk_idx], 0
-    jne     .end
-    mov     [k_r0 + rcx*8], rax
-    ret
-.end:
-    mov     [k_r2 + rcx*8], rax
-    ret
-store_range1:
-    mov     rcx, [pk_slot]
-    cmp     qword [pk_idx], 0
-    jne     .end
-    mov     [k_r1 + rcx*8], rax
-    ret
-.end:
-    mov     [k_r3 + rcx*8], rax
-    ret
-
-; strtol_adv: rdi -> rax value, rdx = pointer after the number.
-strtol_adv:
-    xor     rax, rax
-    xor     r8, r8
-    cmp     byte [rdi], '-'
-    jne     .p
-    mov     r8, 1
-    inc     rdi
-    jmp     .d
-.p:
-    cmp     byte [rdi], '+'
-    jne     .d
-    inc     rdi
-.d:
-    movzx   ecx, byte [rdi]
-    sub     cl, '0'
-    cmp     cl, 9
-    ja      .done
-    imul    rax, rax, 10
-    movzx   rcx, cl
-    add     rax, rcx
-    inc     rdi
-    jmp     .d
-.done:
-    test    r8, r8
-    jz      .ret
-    neg     rax
-.ret:
-    mov     rdx, rdi
-    ret
-
-; do_sort: bottom-up stable merge sort over lines[0..linecount).
-do_sort:
-    mov     rax, [linecount]
-    mov     [ms_n], rax
-    mov     qword [ms_width], 1
-.wloop:
-    mov     rax, [ms_width]
-    cmp     rax, [ms_n]
-    jge     .done
-    mov     qword [ms_bi], 0
-.bloop:
-    mov     rax, [ms_bi]
-    cmp     rax, [ms_n]
-    jge     .wnext
-    mov     [ms_lo], rax
-    add     rax, [ms_width]
-    cmp     rax, [ms_n]
-    jbe     .mok
-    mov     rax, [ms_n]
-.mok:
-    mov     [ms_mid], rax
-    mov     rax, [ms_bi]
-    add     rax, [ms_width]
-    add     rax, [ms_width]
-    cmp     rax, [ms_n]
-    jbe     .hok
-    mov     rax, [ms_n]
-.hok:
-    mov     [ms_hi], rax
-    call    merge_run
-    mov     rax, [ms_bi]
-    add     rax, [ms_width]
-    add     rax, [ms_width]
-    mov     [ms_bi], rax
-    jmp     .bloop
-.wnext:
-    mov     rax, [ms_width]
-    add     rax, rax
-    mov     [ms_width], rax
-    jmp     .wloop
-.done:
-    ret
-
-; merge_run: merge lines[lo..mid) and [mid..hi) via tmp.
-merge_run:
-    mov     rax, [ms_lo]
-.cp:
-    cmp     rax, [ms_hi]
-    jge     .cpd
-    mov     r11, [lines_p]
-    mov     rcx, [r11 + rax*8]
-    mov     r11, [tmp_p]
-    mov     [r11 + rax*8], rcx
-    inc     rax
-    jmp     .cp
-.cpd:
-    mov     rax, [ms_lo]
-    mov     [ms_i], rax
-    mov     rax, [ms_mid]
-    mov     [ms_j], rax
-    mov     rax, [ms_lo]
-    mov     [ms_k], rax
-.ml:
-    mov     rax, [ms_i]
-    cmp     rax, [ms_mid]
-    jge     .leftdone
-    mov     rax, [ms_j]
-    cmp     rax, [ms_hi]
-    jge     .rightdone
-    mov     rax, [ms_i]
-    mov     r11, [tmp_p]
-    mov     rdi, [r11 + rax*8]
-    mov     rax, [ms_j]
-    mov     r11, [tmp_p]
-    mov     rsi, [r11 + rax*8]
-    call    compare_keys
-    test    rax, rax
-    jg      .takeright
-    mov     rax, [ms_i]
-    mov     r11, [tmp_p]
-    mov     rcx, [r11 + rax*8]
-    mov     rax, [ms_k]
-    mov     r11, [lines_p]
-    mov     [r11 + rax*8], rcx
-    inc     qword [ms_i]
-    inc     qword [ms_k]
-    jmp     .ml
-.takeright:
-    mov     rax, [ms_j]
-    mov     r11, [tmp_p]
-    mov     rcx, [r11 + rax*8]
-    mov     rax, [ms_k]
-    mov     r11, [lines_p]
-    mov     [r11 + rax*8], rcx
-    inc     qword [ms_j]
-    inc     qword [ms_k]
-    jmp     .ml
-.leftdone:
-    mov     rax, [ms_j]
-    cmp     rax, [ms_hi]
-    jge     .done
-    mov     r11, [tmp_p]
-    mov     rcx, [r11 + rax*8]
-    mov     rax, [ms_k]
-    mov     r11, [lines_p]
-    mov     [r11 + rax*8], rcx
-    inc     qword [ms_j]
-    inc     qword [ms_k]
-    jmp     .leftdone
-.rightdone:
-    mov     rax, [ms_i]
-    cmp     rax, [ms_mid]
-    jge     .done
-    mov     r11, [tmp_p]
-    mov     rcx, [r11 + rax*8]
-    mov     rax, [ms_k]
-    mov     r11, [lines_p]
-    mov     [r11 + rax*8], rcx
-    inc     qword [ms_i]
-    inc     qword [ms_k]
-    jmp     .rightdone
-.done:
-    ret
-
-; compare_keys: rdi = line x, rsi = line y -> rax signed order.
-compare_keys:
-    mov     [ck_x], rdi
-    mov     [ck_y], rsi
-    mov     qword [ck_ki], 0
-.kloop:
-    mov     rax, [ck_ki]
-    cmp     rax, [nkeys]
-    jge     .fallback
-    mov     rax, [k_flags + rax*8]
-    test    rax, rax
-    jnz     .havekf
-    mov     rax, [gflags]
-.havekf:
-    mov     [ck_kf], rax
-    mov     rdi, [ck_x]
-    mov     rsi, [ck_ki]
-    mov     rdx, [ck_kf]
-    mov     rcx, keyx
-    call    get_key_data
-    mov     [ck_xd], rax
-    mov     rdi, [ck_y]
-    mov     rsi, [ck_ki]
-    mov     rdx, [ck_kf]
-    mov     rcx, keyy
-    call    get_key_data
-    mov     [ck_yd], rax
-    mov     rdi, [ck_kf]
-    mov     rsi, [ck_xd]
-    mov     rdx, [ck_yd]
-    call    compare_values
-    test    rax, rax
-    jnz     .decided
-    inc     qword [ck_ki]
-    jmp     .kloop
-.decided:
-    mov     r8, [ck_kf]
-    jmp     .applyrev
-.fallback:
-    cmp     byte [s_flag], 1
-    je      .stable
-    mov     rdi, [ck_x]
-    mov     rsi, [ck_y]
-    call    strcmp_s
-    mov     r8, [gflags]
-    jmp     .applyrev
-.stable:
-    xor     rax, rax
-    mov     r8, [gflags]
-.applyrev:
-    test    r8, F_R
-    jz      .ret
-    neg     rax
-.ret:
-    ret
-
-; compare_values: rdi = flags, rsi = x, rdx = y -> rax signed order.
-compare_values:
-    mov     r8, rsi
-    mov     r9, rdx
-    test    rdi, F_G
-    jnz     compare_g
-    test    rdi, F_N
-    jnz     .num
-    test    rdi, F_F
-    jnz     .ci
-    mov     rdi, r8
-    mov     rsi, r9
-    jmp     strcmp_s
-.ci:
-    mov     rdi, r8
-    mov     rsi, r9
-    jmp     strcasecmp_s
-.num:
-    mov     rdi, r8
-    call    atoll
-    mov     r10, rax
+    call    number
+    cmp     ebx, r8d
+    jne     .signs
+    push    rax
+    push    r11
+    mov     rsi, r12
+    mov     rdx, r13
     mov     rdi, r9
-    call    atoll
-    cmp     r10, rax
-    jl      .lt
-    jg      .gt
-    xor     rax, rax
-    ret
-.lt:
-    mov     rax, -1
-    ret
-.gt:
-    mov     rax, 1
-    ret
-
-; compare_g: general-numeric compare of x (r8) and y (r9). Ordering is
-; not-a-number < NaN < -inf < finite numbers < +inf.
-compare_g:
-    mov     [cv_x], r8
-    mov     [cv_y], r9
-    mov     rdi, r8
-    call    my_strtod
-    mov     [cv_xend], rax
-    movsd   [cv_dx], xmm0
-    mov     rdi, [cv_y]
-    call    my_strtod
-    mov     [cv_yend], rax
-    movsd   [cv_dy], xmm0
-    mov     rax, [cv_xend]
-    cmp     rax, [cv_x]
-    jne     .xok
-    mov     rax, [cv_yend]              ;x parsed nothing
-    cmp     rax, [cv_y]
-    je      .zero
-    mov     rax, -1
-    ret
-.xok:
-    mov     rax, [cv_yend]
-    cmp     rax, [cv_y]
-    jne     .bothnum
-    mov     rax, 1                      ;y parsed nothing, x is a number
-    ret
-.bothnum:
-    movsd   xmm0, [cv_dx]
-    ucomisd xmm0, xmm0
-    jp      .xnan
-    movsd   xmm1, [cv_dy]
-    ucomisd xmm1, xmm1
-    jp      .ret1                       ;dy NaN, dx not
-    jmp     .checkinf
-.xnan:
-    movsd   xmm1, [cv_dy]
-    ucomisd xmm1, xmm1
-    jp      .zero                       ;both NaN
-    mov     rax, -1
-    ret
-.checkinf:
-    mov     rax, [cv_dx]
-    mov     rcx, 0x7FFFFFFFFFFFFFFF
-    and     rax, rcx
-    mov     rcx, 0x7FF0000000000000
-    cmp     rax, rcx
-    je      .xinf
-    mov     rax, [cv_dy]
-    mov     rcx, 0x7FFFFFFFFFFFFFFF
-    and     rax, rcx
-    mov     rcx, 0x7FF0000000000000
-    cmp     rax, rcx
-    je      .yinf
-    jmp     .finite
-.xinf:
-    mov     rax, [cv_dx]
-    test    rax, rax
-    js      .xneginf
-    mov     rax, [cv_dy]                ;+inf
-    mov     rcx, 0x7FF0000000000000
-    cmp     rax, rcx
-    je      .zero
-    mov     rax, 1
-    ret
-.xneginf:
-    mov     rax, [cv_dy]
-    mov     rcx, 0xFFF0000000000000
-    cmp     rax, rcx
-    je      .zero
-    mov     rax, -1
-    ret
-.yinf:
-    mov     rax, [cv_dy]                ;dx finite, dy inf
-    test    rax, rax
-    js      .ret1
-    mov     rax, -1
-    ret
-.finite:
-    movsd   xmm0, [cv_dx]
-    movsd   xmm1, [cv_dy]
-    ucomisd xmm0, xmm1
-    jb      .lt
-    ja      .ret1
-    xor     rax, rax
-    ret
-.lt:
-    mov     rax, -1
-    ret
-.ret1:
-    mov     rax, 1
-    ret
-.zero:
-    xor     rax, rax
+    mov     rcx, r10
+    cmp     r13, r10                    ;more digits, larger number
+    je      .digits
+    call    order
+    jmp     .whole
+.digits:
+    call    by_text
+.whole:
+    pop     rdi
+    pop     rcx
+    test    eax, eax
+    jnz     .decided
+    mov     rsi, r14
+    mov     rdx, r15
+    call    by_text
+.decided:
+    imul    eax, ebx
+    jmp     .out
+.signs:
+    mov     eax, 1
+    mov     ecx, -1
+    cmovl   eax, ecx
+.out:
+    pop     rbx
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
     ret
 
-; my_strtod: rdi -> xmm0 = value, rax = end pointer (== input when nothing
-; parsed). Recognizes inf/infinity/nan (any case) and decimal floats.
-my_strtod:
-    mov     [sd_start], rdi
-.ws:
-    movzx   eax, byte [rdi]
-    cmp     al, ' '
-    je      .wa
-    cmp     al, 9
-    jb      .sign
-    cmp     al, 13
-    jbe     .wa
+by_unit:
+    push    rbx
+    push    rsi
+    push    rdx
+    push    rdi
+    push    rcx
+    call    .unit
+    mov     ebx, eax
+    mov     rsi, [rsp + 8]
+    mov     rdx, [rsp]
+    call    .unit
+    cmp     ebx, eax
+    pop     rcx
+    pop     rdi
+    pop     rdx
+    pop     rsi
+    pop     rbx
+    je      by_number
+    mov     eax, 1
+    mov     ecx, -1
+    cmovl   eax, ecx
+    ret
+.unit:                                  ;the number of the unit, with the sign
+    call    number
+    xor     eax, eax
+    test    rdx, rdx
+    jz      .signed
+    mov     al, [rsi]
+    cmp     al, 'k'
+    jne     .search
+    mov     al, 'K'
+.search:
+    mov     rdi, units
+    mov     ecx, NUNITS + 1
+    repne   scasb
+    mov     eax, NUNITS + 1
+    sub     eax, ecx
+    cmp     ecx, 0                      ;0: not there
+    mov     ecx, 0
+    cmove   eax, ecx
+.signed:
+    imul    eax, r8d
+    ret
+
+by_month:
+    push    rdi
+    push    rcx
+    call    .month
+    pop     rdx
+    pop     rsi
+    push    rax
+    call    .month
+    pop     rcx
+    cmp     ecx, eax
+    jmp     order
+.month:                                 ;rsi, rdx -> eax, 0 for none
+    call    skip_blanks
+    xor     eax, eax
+    cmp     rdx, 3
+    jb      .out
+    movzx   ecx, word [rsi]
+    movzx   eax, byte [rsi + 2]
+    shl     eax, 16
+    or      ecx, eax
+    and     ecx, 0xDFDFDF               ;upper case
+    xor     eax, eax
+.next:
+    lea     r8d, [rax + rax*2]
+    mov     r9d, [months + r8]
+    and     r9d, 0xFFFFFF
+    inc     eax
+    cmp     r9d, ecx
+    je      .out
+    cmp     eax, 12
+    jb      .next
+    xor     eax, eax
+.out:
+    ret
+
+; hexdigit: al = character -> eax = its value. CF set when it is none.
+hexdigit:
+    movzx   eax, al
+    sub     eax, '0'
+    cmp     eax, 10
+    jb      .ok
+    or      eax, 32
+    sub     eax, 'a' - '0' - 10
+    cmp     eax, 10
+    jb      .none
+    cmp     eax, 16
+    jae     .none
+.ok:
+    clc
+    ret
+.none:
+    stc
+    ret
+
+by_hex:
+    push    rdi
+    push    rcx
+    call    .value
+    pop     rdx
+    pop     rsi
+    push    r8
+    call    .value
+    pop     rcx
+    cmp     rcx, r8
+    jmp     order
+.value:
+    call    skip_blanks
+    xor     r8d, r8d
+    cmp     rdx, 2
+    jb      .digit
+    movzx   eax, word [rsi]
+    or      eax, 0x2000
+    cmp     eax, "0x"
+    jne     .digit
+    add     rsi, 2
+    sub     rdx, 2
+.digit:
+    dec     rdx
+    js      .out
+    lodsb
+    call    hexdigit
+    jc      .out
+    shl     r8, 4
+    or      r8, rax
+    jmp     .digit
+.out:
+    ret
+
+; by_float: what is not a number comes first, then "nan"
+by_float:
+    push    rdi
+    push    rcx
+    call    float_at                    ;r8d = kind, st0 = value
+    pop     rdx
+    pop     rsi
+    push    r8
+    call    float_at
+    pop     rcx
+    cmp     ecx, r8d
+    jne     .kinds
+    fcomip  st0, st1                    ;the second with the first
+    fstp    st0
+    seta    al
+    setb    cl
+    sub     cl, al
+    movsx   eax, cl
+    ret
+.kinds:
+    fstp    st0
+    fstp    st0
+    jmp     order
+
+; float_at: read the number at rsi, rdx -> st0, and r8d = 0 when there is none,
+; 1 for nan (with st0 = 0) and 2 otherwise
+float_at:
+    push    rbx
+    push    r12
+    push    r13
+    call    skip_blanks
+    lea     r9, [rsi + rdx]             ;end
+    xor     r12d, r12d                  ;negative
+    cmp     rsi, r9
+    jae     .none
+    cmp     byte [rsi], '-'
+    je      .minus
+    cmp     byte [rsi], '+'
+    jne     .start
     jmp     .sign
-.wa:
-    inc     rdi
-    jmp     .ws
+.minus:
+    inc     r12d
 .sign:
-    xor     r10, r10
-    movzx   eax, byte [rdi]
-    cmp     al, '-'
-    jne     .chkp
-    mov     r10, 1
-    inc     rdi
-    jmp     .spec
-.chkp:
-    cmp     al, '+'
-    jne     .spec
-    inc     rdi
-.spec:
-    movzx   eax, byte [rdi]
-    or      al, 0x20
-    cmp     al, 'i'
-    je      .maybeinf
-    cmp     al, 'n'
-    je      .maybenan
-    jmp     .number
-.maybeinf:
-    mov     al, [rdi + 1]
-    or      al, 0x20
-    cmp     al, 'n'
-    jne     .notnum
-    mov     al, [rdi + 2]
-    or      al, 0x20
-    cmp     al, 'f'
-    jne     .notnum
-    add     rdi, 3
-    mov     al, [rdi]
-    or      al, 0x20
-    cmp     al, 'i'
-    jne     .infval
-    mov     al, [rdi + 1]
-    or      al, 0x20
-    cmp     al, 'n'
-    jne     .infval
-    mov     al, [rdi + 2]
-    or      al, 0x20
-    cmp     al, 'i'
-    jne     .infval
-    mov     al, [rdi + 3]
-    or      al, 0x20
-    cmp     al, 't'
-    jne     .infval
-    mov     al, [rdi + 4]
-    or      al, 0x20
-    cmp     al, 'y'
-    jne     .infval
-    add     rdi, 5
-.infval:
-    mov     rax, 0x7FF0000000000000
-    test    r10, r10
-    jz      .storeinf
-    mov     rax, 0xFFF0000000000000
-.storeinf:
-    movq    xmm0, rax
-    mov     rax, rdi
-    ret
-.maybenan:
-    mov     al, [rdi + 1]
-    or      al, 0x20
-    cmp     al, 'a'
-    jne     .notnum
-    mov     al, [rdi + 2]
-    or      al, 0x20
-    cmp     al, 'n'
-    jne     .notnum
-    add     rdi, 3
-    mov     rax, 0x7FF8000000000000
-    movq    xmm0, rax
-    mov     rax, rdi
-    ret
+    inc     rsi
+.start:
+    lea     rax, [rsi + 3]
+    cmp     rax, r9
+    ja      .number
+    movzx   ecx, word [rsi]
+    movzx   eax, byte [rsi + 2]
+    shl     eax, 16
+    or      ecx, eax
+    and     ecx, 0xDFDFDF
+    cmp     ecx, "NAN"
+    je      .nan
+    cmp     ecx, "INF"
+    je      .inf
+    movzx   eax, word [rsi]
+    or      eax, 0x2000
+    cmp     eax, "0x"
+    jne     .number
+    mov     al, [rsi + 2]
+    call    hexdigit
+    jc      .number
+    add     rsi, 2
+    fldz
+.hex:
+    cmp     rsi, r9
+    jae     .value
+    mov     al, [rsi]
+    call    hexdigit
+    jc      .value
+    inc     rsi
+    push    16
+    fimul   dword [rsp]
+    mov     [rsp], rax
+    fiadd   dword [rsp]
+    pop     rax
+    jmp     .hex
+.none:
+    fldz
+    xor     r8d, r8d
+    jmp     .out
+.nan:
+    fldz
+    mov     r8d, 1
+    jmp     .out
+.inf:
+    fld1
+    fldz
+    fdivp
+    jmp     .value
+
 .number:
-    xor     r8, r8                      ;digit-seen
-    pxor    xmm0, xmm0
-.intl:
-    movzx   eax, byte [rdi]
-    sub     al, '0'
-    cmp     al, 9
-    ja      .dot
-    mulsd   xmm0, [ten]
-    movzx   eax, al
-    cvtsi2sd xmm1, rax
-    addsd   xmm0, xmm1
-    mov     r8, 1
-    inc     rdi
-    jmp     .intl
-.dot:
-    xor     r9, r9                      ;fraction digits
-    movzx   eax, byte [rdi]
+    xor     ebx, ebx                    ;up to 19 digits
+    xor     r10d, r10d                  ;exponent
+    xor     r11d, r11d                  ;any digits
+    xor     r13d, r13d                  ;after the point
+.digit:
+    cmp     rsi, r9
+    jae     .digits
+    movzx   eax, byte [rsi]
     cmp     al, '.'
-    jne     .expo
-    inc     rdi
-.fracl:
-    movzx   eax, byte [rdi]
-    sub     al, '0'
-    cmp     al, 9
-    ja      .expo
-    mulsd   xmm0, [ten]
-    movzx   eax, al
-    cvtsi2sd xmm1, rax
-    addsd   xmm0, xmm1
-    inc     r9
-    mov     r8, 1
-    inc     rdi
-    jmp     .fracl
-.expo:
-    test    r8, r8
-    jz      .notnum
-    xor     r11, r11                    ;exponent
-    xor     rcx, rcx                    ;exponent sign
-    movzx   eax, byte [rdi]
-    or      al, 0x20
-    cmp     al, 'e'
+    je      .point
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .digits
+    inc     rsi
+    mov     r11d, 1
+    mov     rcx, 1000000000000000000
+    cmp     rbx, rcx
+    jae     .more
+    lea     rbx, [rbx + rbx*4]
+    lea     rbx, [rax + rbx*2]
+    sub     r10, r13
+    jmp     .digit
+.more:                                  ;further ones only scale it
+    inc     r10
+    sub     r10, r13
+    jmp     .digit
+.point:
+    test    r13d, r13d
+    jnz     .digits
+    inc     r13d
+    inc     rsi
+    jmp     .digit
+.digits:
+    test    r11d, r11d
+    jz      .none
+    lea     rax, [rsi + 1]
+    cmp     rax, r9
+    jae     .scale
+    mov     cl, [rsi]
+    or      cl, 32
+    cmp     cl, 'e'
     jne     .scale
-    mov     [sd_tmp], rdi
-    inc     rdi
-    movzx   eax, byte [rdi]
-    cmp     al, '-'
-    jne     .ep
-    mov     rcx, 1
-    inc     rdi
-    jmp     .edchk
-.ep:
-    cmp     al, '+'
-    jne     .edchk
-    inc     rdi
-.edchk:
-    movzx   eax, byte [rdi]
-    sub     al, '0'
-    cmp     al, 9
-    ja      .expbad
-.edl:
-    movzx   eax, byte [rdi]
-    sub     al, '0'
-    cmp     al, 9
-    ja      .expdone
-    imul    r11, r11, 10
-    movzx   eax, al
-    add     r11, rax
-    inc     rdi
-    jmp     .edl
-.expbad:
-    mov     rdi, [sd_tmp]
-    jmp     .scale
-.expdone:
-    test    rcx, rcx
-    jz      .scale
-    neg     r11
-.scale:
-    sub     r11, r9
-    test    r11, r11
-    jz      .apply
-    jns     .scaleup
-    neg     r11
-.scaledn:
-    mulsd   xmm0, [tenth]
-    dec     r11
-    jnz     .scaledn
-    jmp     .apply
-.scaleup:
-    mulsd   xmm0, [ten]
-    dec     r11
-    jnz     .scaleup
-.apply:
-    test    r10, r10
-    jz      .fin
-    movq    xmm1, [signbit]
-    xorpd   xmm0, xmm1
-.fin:
-    mov     rax, rdi
-    ret
-.notnum:
-    mov     rax, [sd_start]
-    pxor    xmm0, xmm0
-    ret
-
-; get_key_data: rdi = src, rsi = key index, rdx = flags, rcx = dest.
-; Returns rax = pointer to the key text (src or dest).
-get_key_data:
-    mov     [gk_src], rdi
-    mov     [gk_flags], rdx
-    mov     [gk_dest], rcx
-    mov     rax, [k_r0 + rsi*8]
-    mov     [gk_r0], rax
-    mov     rax, [k_r1 + rsi*8]
-    mov     [gk_r1], rax
-    mov     rax, [k_r2 + rsi*8]
-    mov     [gk_r2], rax
-    mov     rax, [k_r3 + rsi*8]
-    mov     [gk_r3], rax
-    cmp     qword [gk_r0], 1
-    jne     .full
-    cmp     qword [gk_r1], 0
-    jne     .full
-    cmp     qword [gk_r2], 0
-    jne     .full
-    cmp     qword [gk_r3], 0
-    jne     .full
-    mov     rax, [gk_flags]
-    test    rax, F_B | F_D | F_I | F_BB
-    jnz     .full
-    mov     rax, [gk_src]
-    ret
-.full:
-    mov     rdi, [gk_src]
-    call    strlen_z
-    mov     [gk_len], rax
-    mov     rax, [gk_r0]
-    test    rax, rax
-    jnz     .sf
-    mov     rax, [gk_len]
-    mov     [gk_end], rax
-    jmp     .setstart
-.sf:
-    mov     qword [gk_end], 0
-    mov     r10, 1
-.sfl:
-    cmp     r10, [gk_r0]
-    jge     .setstart
-    mov     rdi, [gk_src]
-    add     rdi, [gk_end]
-    call    skip_key
-    add     [gk_end], rax
-    inc     r10
-    jmp     .sfl
-.setstart:
-    mov     rax, [gk_end]
-    mov     [gk_start], rax
-    mov     rax, [gk_r2]
-    test    rax, rax
-    jnz     .ef
-    mov     rax, [gk_len]
-    mov     [gk_end], rax
-    jmp     .aftf
-.ef:
-    mov     qword [gk_end], 0
-    mov     r10, 1
-.efl:
-    mov     rax, [gk_r2]
-    inc     rax
-    cmp     r10, rax
-    jge     .aftf
-    mov     rdi, [gk_src]
-    add     rdi, [gk_end]
-    call    skip_key
-    add     [gk_end], rax
-    inc     r10
-    jmp     .efl
-.aftf:
-    mov     rax, [tsep]
-    cmp     rax, 0
-    jl      .nosep
-    mov     rdi, [gk_src]
-    add     rdi, [gk_start]
-    movzx   ecx, byte [rdi]
-    cmp     rcx, rax
-    jne     .nosep
-    inc     qword [gk_start]
-.nosep:
-    mov     rax, [gk_flags]
-    test    rax, F_B
-    jnz     .lstrip
-    mov     rax, [tsep]
-    cmp     rax, 0
-    jge     .noL
-    cmp     qword [gk_r3], 0
-    jne     .noL
-.lstrip:
-    mov     rdi, [gk_src]
-    add     rdi, [gk_start]
-    movzx   eax, byte [rdi]
-    cmp     al, ' '
-    je      .lsadv
-    cmp     al, 9
-    jb      .noL
-    cmp     al, 13
-    jbe     .lsadv
-    jmp     .noL
-.lsadv:
-    inc     qword [gk_start]
-    jmp     .lstrip
-.noL:
-    mov     rax, [gk_flags]
-    test    rax, F_BB
-    jz      .noT
-.tstrip:
-    mov     rax, [gk_end]
-    cmp     rax, [gk_start]
-    jle     .noT
-    mov     rdi, [gk_src]
-    add     rdi, rax
-    movzx   eax, byte [rdi - 1]
-    cmp     al, ' '
-    je      .tsadv
-    cmp     al, 9
-    jb      .noT
-    cmp     al, 13
-    jbe     .tsadv
-    jmp     .noT
-.tsadv:
-    dec     qword [gk_end]
-    jmp     .tstrip
-.noT:
-    cmp     qword [gk_r3], 0
-    jle     .noR3
-    mov     rax, [gk_end]
-    add     rax, [gk_r3]
-    dec     rax
-    mov     rcx, [gk_len]
-    cmp     rax, rcx
-    jle     .r3ok
-    mov     rax, rcx
-.r3ok:
-    mov     [gk_end], rax
-.noR3:
-    cmp     qword [gk_r1], 0
-    jle     .noR1
-    mov     rax, [gk_start]
-    add     rax, [gk_r1]
-    dec     rax
-    mov     rcx, [gk_len]
-    cmp     rax, rcx
-    jle     .r1ok
-    mov     rax, rcx
-.r1ok:
-    mov     [gk_start], rax
-.noR1:
-    mov     rax, [gk_end]
-    cmp     rax, [gk_start]
-    jge     .cpy
-    mov     rax, [gk_start]
-    mov     [gk_end], rax
-.cpy:
-    mov     rsi, [gk_src]
-    add     rsi, [gk_start]
-    mov     rdi, [gk_dest]
-    mov     rcx, [gk_end]
-    sub     rcx, [gk_start]
-    xor     r10, r10
-.cl:
-    cmp     r10, rcx
-    jge     .cdone
-    mov     al, [rsi + r10]
-    mov     [rdi + r10], al
-    inc     r10
-    jmp     .cl
-.cdone:
-    mov     byte [rdi + r10], 0
-    mov     rax, [gk_dest]
-    ret
-
-; skip_key: rdi = ptr -> rax = length of one field (with leading blanks).
-skip_key:
-    xor     r8, r8
-    cmp     byte [rdi], 0
-    je      .done
-    mov     rax, [tsep]
-    cmp     rax, 0
-    jge     .body
-.lead:
-    movzx   ecx, byte [rdi + r8]
-    cmp     cl, ' '
-    je      .leadadv
-    cmp     cl, 9
-    jb      .body
-    cmp     cl, 13
-    jbe     .leadadv
-    jmp     .body
-.leadadv:
-    inc     r8
-    jmp     .lead
-.body:
-    movzx   ecx, byte [rdi + r8]
-    test    cl, cl
-    je      .done
-    mov     rax, [tsep]
-    cmp     rax, 0
-    jl      .bodyws
-    cmp     rcx, rax
-    jne     .bodyadv
-    inc     r8
-    jmp     .done
-.bodyws:
-    cmp     cl, ' '
-    je      .done
-    cmp     cl, 9
-    jb      .bodyadv
-    cmp     cl, 13
-    jbe     .done
-.bodyadv:
-    inc     r8
-    jmp     .body
-.done:
-    mov     rax, r8
-    ret
-
-; strlen_z: rdi -> rax length.
-strlen_z:
-    xor     rax, rax
-.l:
-    cmp     byte [rdi + rax], 0
-    je      .done
-    inc     rax
-    jmp     .l
-.done:
-    ret
-
-; strcmp_s: rdi, rsi -> rax signed difference.
-strcmp_s:
-.l:
-    movzx   eax, byte [rdi]
-    movzx   ecx, byte [rsi]
-    cmp     eax, ecx
-    jne     .diff
-    test    eax, eax
-    je      .eq
-    inc     rdi
-    inc     rsi
-    jmp     .l
-.diff:
-    sub     eax, ecx
-    cdqe
-    ret
-.eq:
-    xor     eax, eax
-    ret
-
-; strcasecmp_s: rdi, rsi -> rax signed difference, case-folded.
-strcasecmp_s:
-.l:
-    movzx   eax, byte [rdi]
-    movzx   ecx, byte [rsi]
-    cmp     al, 'A'
-    jb      .ax
-    cmp     al, 'Z'
-    ja      .ax
-    add     al, 32
-.ax:
-    cmp     cl, 'A'
-    jb      .cx
-    cmp     cl, 'Z'
-    ja      .cx
-    add     cl, 32
-.cx:
-    cmp     eax, ecx
-    jne     .diff
-    test    eax, eax
-    je      .eq
-    inc     rdi
-    inc     rsi
-    jmp     .l
-.diff:
-    sub     eax, ecx
-    cdqe
-    ret
-.eq:
-    xor     eax, eax
-    ret
-
-; atoll: rdi -> rax signed (skips leading blanks, optional sign).
-atoll:
-    xor     rax, rax
-    xor     r11, r11
-.sk:
-    movzx   ecx, byte [rdi]
-    cmp     cl, ' '
-    je      .adv
-    cmp     cl, 9
-    jb      .sgn
-    cmp     cl, 13
-    jbe     .adv
-    jmp     .sgn
-.adv:
-    inc     rdi
-    jmp     .sk
-.sgn:
+    xor     r11d, r11d                  ;negative exponent
+    mov     cl, [rax]
     cmp     cl, '-'
-    jne     .pl
-    mov     r11, 1
-    inc     rdi
-    jmp     .dig
-.pl:
+    sete    r11b
+    je      .expsign
     cmp     cl, '+'
-    jne     .dig
+    jne     .exponent
+.expsign:
+    inc     rax
+.exponent:
+    xor     r13d, r13d
+.expdigit:
+    cmp     rax, r9
+    jae     .expended
+    movzx   ecx, byte [rax]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .expended
+    inc     rax
+    cmp     r13d, 100000
+    ja      .expdigit
+    lea     r13d, [r13 + r13*4]
+    lea     r13d, [rcx + r13*2]
+    jmp     .expdigit
+.expended:
+    test    r11d, r11d
+    jz      .expadd
+    neg     r13
+.expadd:
+    add     r10, r13
+.scale:
+    push    rbx
+    fild    qword [rsp]                 ;taken as signed: right the high bit
+    pop     rax
+    test    rax, rax
+    jns     .loaded
+    mov     eax, 1 << 30
+    push    rax
+    fild    dword [rsp]
+    fadd    st0, st0
+    fimul   dword [rsp]
+    fadd    st0, st0
+    fadd    st0, st0
+    fadd    st0, st0
+    pop     rax
+    faddp
+.loaded:
+    test    rbx, rbx                    ;st0 * 10^r10
+    jz      .value
+    mov     rax, r10
+    test    rax, rax
+    jns     .power
+    neg     rax
+.power:
+    cmp     rax, 20000
+    jb      .bounded
+    mov     eax, 20000
+.bounded:
+    fld1
+    fld     qword [ten]
+.square:                                ;st0 = 10^2^n, st1 = the power so far
+    shr     rax, 1
+    jnc     .even
+    fmul    st1, st0
+.even:
+    fmul    st0, st0
+    test    rax, rax
+    jnz     .square
+    fstp    st0
+    test    r10, r10
+    js      .divide
+    fmulp
+    jmp     .value
+.divide:
+    fdivp
+.value:
+    test    r12d, r12d
+    jz      .positive
+    fchs
+.positive:
+    mov     r8d, 2
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; by_version: compare without suffixes like .tar.gz first, then with them.
+; "", ".", ".." and other names that start with a point come first
+by_version:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     r14, rdi
+    mov     r15, rcx
+    call    .class
+    push    rax
+    mov     rsi, r14
+    mov     rdx, r15
+    call    .class
+    pop     rcx
+    cmp     ecx, eax
+    jne     .classes
+    cmp     ecx, 3
+    jb      .equal
+    mov     rsi, r14
+    mov     rdx, r15
+    call    .stem
+    push    rax
+    mov     rsi, r12
+    mov     rdx, r13
+    call    .stem
+    mov     rdx, rax
+    pop     rcx
+    lea     r8, [r13 + r15]
+    sub     r8, rdx
+    sub     r8, rcx
+    push    r8                          ;length of both suffixes
+    mov     rsi, r12
+    mov     rdi, r14
+    call    .compare
+    pop     r8
+    test    eax, eax
+    jnz     .out
+    test    r8, r8
+    jz      .out
+    mov     rsi, r12
+    mov     rdx, r13
+    mov     rdi, r14
+    mov     rcx, r15
+    call    .compare
+    jmp     .out
+.classes:
+    call    order
+    jmp     .out
+.equal:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.class:                                 ;0 "", 1 ".", 2 "..", 3 ".x", 4 "x"
+    xor     eax, eax
+    test    rdx, rdx
+    jz      .classed
+    mov     eax, 4
+    cmp     byte [rsi], '.'
+    jne     .classed
+    mov     eax, 1
+    cmp     rdx, 1
+    je      .classed
+    mov     eax, 3
+    cmp     rdx, 2
+    jne     .classed
+    cmp     byte [rsi + 1], '.'
+    jne     .classed
+    mov     eax, 2
+.classed:
+    ret
+.stem:                                  ;rsi, rdx -> rax = length of it
+    xor     ecx, ecx
+.position:
+    mov     rax, rcx                    ;so far
+    cmp     rcx, rdx
+    je      .classed
+    inc     rcx
+    mov     rax, rcx
+.suffix:
+    lea     r8, [rcx + 1]
+    cmp     r8, rdx
+    jae     .stemmed
+    cmp     byte [rsi + rcx], '.'
+    jne     .stemmed
+    mov     r9b, [rsi + rcx + 1]
+    call    .letter
+    jne     .stemmed
+    add     rcx, 2
+.inner:
+    cmp     rcx, rdx
+    jae     .stemmed
+    mov     r9b, [rsi + rcx]
+    call    .letter
+    je      .more
+    sub     r9b, '0'
+    cmp     r9b, 9
+    ja      .suffix
+.more:
+    inc     rcx
+    jmp     .inner
+.stemmed:
+    cmp     rcx, rdx
+    jne     .position
+    ret
+.letter:                                ;ZF set when r9b is one, or "~"
+    cmp     r9b, '~'
+    je      .is
+    mov     r10b, r9b
+    or      r10b, 32
+    sub     r10b, 'a'
+    cmp     r10b, 25
+    ja      .not
+    cmp     r10b, r10b
+.is:
+    ret
+.not:
+    or      r10b, 1
+    ret
+
+.compare:                               ;texts and numbers in turn
+    lea     r8, [rsi + rdx]
+    lea     r9, [rdi + rcx]
+.part:
+    cmp     rsi, r8
+    jne     .text
+    cmp     rdi, r9
+    je      .same
+.text:
+    call    .digits                     ;until both are at a number or the end
+    jnc     .numbers
+    push    rsi
+    mov     r11, r8
+    call    .weight
+    mov     r10d, eax
+    mov     rsi, rdi
+    mov     r11, r9
+    call    .weight
+    pop     rsi
+    cmp     r10d, eax
+    jne     .signed
+    inc     rsi
     inc     rdi
-.dig:
-    movzx   ecx, byte [rdi]
+    jmp     .text
+.signed:
+    mov     eax, 1
+    mov     ecx, -1
+    cmovl   eax, ecx
+    ret
+.numbers:
+    cmp     rsi, r8
+    jae     .zeros
+    cmp     byte [rsi], '0'
+    jne     .zeros
+    inc     rsi
+    jmp     .numbers
+.zeros:
+    cmp     rdi, r9
+    jae     .compared
+    cmp     byte [rdi], '0'
+    jne     .compared
+    inc     rdi
+    jmp     .zeros
+.compared:
+    xor     r10d, r10d                  ;the first difference
+.digitpair:
+    xor     eax, eax                    ;1 for a digit here, 2 for one there
+    cmp     rsi, r8
+    jae     .other
+    mov     cl, [rsi]
     sub     cl, '0'
     cmp     cl, 9
-    ja      .done
-    imul    rax, rax, 10
-    movzx   rcx, cl
-    add     rax, rcx
+    ja      .other
+    inc     eax
+.other:
+    cmp     rdi, r9
+    jae     .which
+    mov     dl, [rdi]
+    sub     dl, '0'
+    cmp     dl, 9
+    ja      .which
+    or      eax, 2
+.which:
+    cmp     eax, 3
+    jne     .longer
+    test    r10d, r10d
+    jnz     .next
+    movzx   r10d, cl
+    movzx   edx, dl
+    sub     r10d, edx
+.next:
+    inc     rsi
     inc     rdi
-    jmp     .dig
-.done:
-    test    r11, r11
-    jz      .ret
-    neg     rax
-.ret:
+    jmp     .digitpair
+.longer:                                ;more digits, larger number
+    cmp     eax, 1
+    je      .decided
+    ja      .smaller
+    cmp     r10d, 0
+    jne     .signed
+    jmp     .part
+.smaller:
+    mov     eax, -1
+.decided:
     ret
-
-; print_dec_err: rdi -> decimal digits on stderr.
-print_dec_err:
-    mov     rax, rdi
-    lea     rcx, [numbuf + 31]
-    mov     r8, 10
-    xor     r9, r9
-.d:
-    xor     rdx, rdx
-    div     r8
-    add     dl, '0'
-    dec     rcx
-    mov     [rcx], dl
-    inc     r9
-    test    rax, rax
-    jnz     .d
-    mov     rax, SYS_WRITE
-    mov     rdi, STDERR_FILENO
-    mov     rsi, rcx
-    mov     rdx, r9
-    syscall
+.same:
+    xor     eax, eax
+    ret
+.digits:                                ;CF set unless both are at a digit or
+    cmp     rsi, r8                     ;at the end
+    jae     .second
+    mov     al, [rsi]
+    sub     al, '0'
+    cmp     al, 10
+    cmc
+    jc      .classed
+.second:
+    cmp     rdi, r9
+    jae     .ended
+    mov     al, [rdi]
+    sub     al, '0'
+    cmp     al, 10
+    cmc
+    ret
+.ended:
+    clc
+    ret
+.weight:                                ;of the character at rsi, unless that
+    mov     eax, -1                     ;is r11, the end -> eax
+    cmp     rsi, r11
+    jae     .classed
+    movzx   eax, byte [rsi]
+    lea     ecx, [rax - '0']
+    cmp     ecx, 9
+    ja      .nodigit
+    xor     eax, eax
+    ret
+.nodigit:
+    cmp     al, '~'
+    jne     .notilde
+    mov     eax, -2
+    ret
+.notilde:
+    mov     ecx, eax
+    or      ecx, 32
+    sub     ecx, 'a'
+    cmp     ecx, 25
+    jbe     .classed
+    add     eax, 256
     ret
