@@ -21,7 +21,7 @@
 
     %define OUTCAP 65536
     %define OUTHIGH (OUTCAP - 512)
-    %define FMTCAP 256
+    %define FMTCAP 131072               ;no argument can be longer than that
     %define NUMCAP 128
 
 section .bss
