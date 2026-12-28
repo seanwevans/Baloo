@@ -1,400 +1,303 @@
-; src/cmp.asm -- cmp(1): compare two files.
-; Usage: cmp [-l] [-s] [-n N] FILE1 FILE2 [SKIP1 [SKIP2]]   ("-" = stdin).
+; src/cmp.asm -- cmp(1): compare two files byte by byte.
+; Usage: cmp [-ls] [-n N] FILE1 [FILE2 [SKIP1 [SKIP2]]]
+;   -l     list all bytes that differ: position, and both values in octal
+;   -s     print nothing, only set the exit status
+;   -n     compare N bytes at most
+;   SKIPn  leave out that many bytes at the start of the file
+;
+; "-" is standard input, and also what FILE1 is compared with on its own. The
+; exit status is 0 for equal files, 1 for others and 2 after an error.
 
     %include "include/sysdefs.inc"
 
-    %define BUFSZ 1048576
+    %define PROG "cmp"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
+
+    %define CAP 65536
+
+    struc input
+    .name       resq 1
+    .fd         resq 1
+    .skip       resq 1
+    .length     resq 1                  ;of what is in the buffer
+    .buffer     resb CAP
+.size:
+    endstruc
 
 section .bss
-    buf1        resb BUFSZ
-    buf2        resb BUFSZ
-    numbuf      resb 32
-    name1       resq 1
-    name2       resq 1
-    n1          resq 1
-    n2          resq 1
-    skip1       resq 1
-    skip2       resq 1
-    limit       resq 1
-    eff1v       resq 1
-    eff2v       resq 1
-    l_flag      resb 1
-    s_flag      resb 1
+    one         resb input.size
+    two         resb input.size
+    limit       resq 1                  ;bytes left to compare
+    opt_l       resb 1
+    opt_s       resb 1
+    status      resb 1
 
-section .data
-    s_differ    db " differ: char "
-    s_differ_len equ $ - s_differ
-    s_line      db ", line "
-    s_line_len  equ $ - s_line
-    s_eof       db "cmp: EOF on "
-    s_eof_len   equ $ - s_eof
-    s_after     db " after byte "
-    s_after_len equ $ - s_after
-    s_open      db "cmp: cannot open file", WHITESPACE_NL
-    s_open_len  equ $ - s_open
-    spc         db " "
-    nl          db WHITESPACE_NL
+section .rodata
+    optstring   db "ln:s", 0
     dash        db "-", 0
+    m_differ    db " differ: char ", 0
+    m_line      db ", line ", 0
+    m_eof       db "cmp: EOF on ", 0
+    m_after     db " after byte ", 0
 
 section .text
 global _start
 
+; r12 = bytes compared, r13 = newlines among them, r14 = position in the
+; buffers, r15 = bytes to compare in them
 _start:
-    mov     byte [l_flag], 0
-    mov     byte [s_flag], 0
-    mov     qword [limit], -1
-    mov     qword [skip1], 0
-    mov     qword [skip2], 0
-    mov     qword [name1], 0
-    mov     qword [name2], 0
-
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-    xor     r14, r14                    ;positional index
-
-parse:
-    cmp     r12, 0
-    je      run
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .positional
-    cmp     byte [rdi + 1], 0
-    je      .positional                 ;lone "-" is an operand
-    inc     rdi
-.char:
-    movzx   eax, byte [rdi]
+    args_init
+    or      qword [limit], -1
+.options:
+    mov     rdi, optstring
+    call    getopt_any
     test    al, al
-    je      .next
+    jz      .parsed
+    mov     rcx, opt_l
     cmp     al, 'l'
-    je      .set_l
+    je      .flag
+    mov     rcx, opt_s
     cmp     al, 's'
-    je      .set_s
+    je      .flag
     cmp     al, 'n'
-    je      .set_n
-    inc     rdi
-    jmp     .char
-.set_l:
-    mov     byte [l_flag], 1
-    inc     rdi
-    jmp     .char
-.set_s:
-    mov     byte [s_flag], 1
-    inc     rdi
-    jmp     .char
-.set_n:
-    inc     rdi
-    cmp     byte [rdi], 0
-    jne     .n_here
-    add     r13, 8
-    dec     r12
-    mov     rdi, [r13]
-.n_here:
-    call    atou
+    jne     .usage
+    mov     rdi, [opt_arg]
+    call    parse_uint
+    jc      .badnumber
     mov     [limit], rax
-    jmp     .next
-.positional:
-    mov     rdi, [r13]
-    cmp     r14, 0
-    je      .p0
-    cmp     r14, 1
-    je      .p1
-    cmp     r14, 2
-    je      .p2
-    call    atou
-    mov     [skip2], rax
-    jmp     .padv
-.p0:
-    mov     [name1], rdi
-    jmp     .padv
-.p1:
-    mov     [name2], rdi
-    jmp     .padv
-.p2:
-    call    atou
-    mov     [skip1], rax
-.padv:
-    inc     r14
-.next:
-    add     r13, 8
-    dec     r12
-    jmp     parse
-
-run:
-    cmp     qword [name1], 0
-    je      usage
-    cmp     qword [name2], 0
-    jne     .have2
-    mov     qword [name2], dash         ;a single file compares against stdin
-.have2:
-
-    mov     rdi, [name1]
-    mov     rsi, buf1
-    call    read_file
-    cmp     rax, -1
-    je      open_error
-    mov     [n1], rax
-
-    mov     rdi, [name2]
-    mov     rsi, buf2
-    call    read_file
-    cmp     rax, -1
-    je      open_error
-    mov     [n2], rax
-
-;effective lengths after the skips
-    mov     rax, [n1]
-    sub     rax, [skip1]
-    jns     .e1ok
-    xor     rax, rax
-.e1ok:
-    mov     r8, rax                     ;eff1
-    mov     rax, [n2]
-    sub     rax, [skip2]
-    jns     .e2ok
-    xor     rax, rax
-.e2ok:
-    mov     r9, rax                     ;eff2
-    mov     [eff1v], r8
-    mov     [eff2v], r9
-
-;minlen = min(eff1, eff2)
-    mov     r13, r8
-    cmp     r9, r13
-    jae     .have_min
-    mov     r13, r9
-.have_min:
-;cmplen = min(minlen, limit); r14 survives the -l loop's write syscalls
-    mov     r14, r13
-    cmp     r14, [limit]
-    jbe     .have_cmp
-    mov     r14, [limit]
-.have_cmp:
-    mov     rbx, buf1
-    add     rbx, [skip1]                ;compare base 1
-    mov     rbp, buf2
-    add     rbp, [skip2]                ;compare base 2
-
-    xor     r15, r15                    ;i
-    xor     r10, r10                    ;newline count in matched prefix
-    xor     r12, r12                    ;any-difference flag
-.loop:
-    cmp     r15, r14
-    jge     .after
-    movzx   rax, byte [rbx + r15]
-    movzx   rdx, byte [rbp + r15]
-    cmp     al, dl
-    jne     .diff
-    cmp     al, WHITESPACE_NL
-    jne     .adv
-    inc     r10
-.adv:
-    inc     r15
-    jmp     .loop
-.diff:
-    mov     r12, 1                      ;a difference was seen
-    cmp     byte [l_flag], 1
-    je      .diff_l
-;default: report first difference and stop
-    cmp     byte [s_flag], 1
-    je      .exit_diff
-;"NAME1 NAME2 differ: char POS, line LINE"
-    mov     rsi, [name1]
-    call    put_cstr_stdout
-    write   STDOUT_FILENO, spc, 1
-    mov     rsi, [name2]
-    call    put_cstr_stdout
-    write   STDOUT_FILENO, s_differ, s_differ_len
-    lea     rdi, [r15 + 1]
-    call    put_dec_stdout
-    write   STDOUT_FILENO, s_line, s_line_len
-    lea     rdi, [r10 + 1]
-    call    put_dec_stdout
-    write   STDOUT_FILENO, nl, 1
-.exit_diff:
-    mov     rdi, 1
-    mov     rax, SYS_EXIT
-    syscall
-.diff_l:
-;list this byte: "POS OCT1 OCT2"
-    cmp     byte [s_flag], 1
-    je      .adv
-    push    rax
-    push    rdx
-    lea     rdi, [r15 + 1]
-    call    put_dec_stdout
-    write   STDOUT_FILENO, spc, 1
-    pop     rdx
-    pop     rax
-    push    rdx
+    jmp     .options
+.flag:
+    mov     byte [rcx], 1
+    jmp     .options
+.parsed:
+    call    next_arg
+    test    rax, rax
+    jz      .usage
+    mov     [one + input.name], rax
+    call    next_arg
+    test    rax, rax
+    jnz     .second
+    mov     rax, dash
+.second:
+    mov     [two + input.name], rax
+    mov     rbx, one
+.skip:
+    call    next_arg
+    test    rax, rax
+    jz      .open
     mov     rdi, rax
-    call    put_oct_stdout
-    write   STDOUT_FILENO, spc, 1
-    pop     rdx
-    mov     rdi, rdx
-    call    put_oct_stdout
-    write   STDOUT_FILENO, nl, 1
-    jmp     .adv
-
-.after:
-    mov     r8, [eff1v]
-    mov     r9, [eff2v]
-;compared cmplen bytes with no early exit (default) or listed diffs (-l)
-    cmp     r14, r13
-    jb      .finish                     ;stopped at the -n limit: no EOF
-;cmplen == minlen: EOF unless the effective lengths are equal
-    cmp     r8, r9
-    je      .finish
-;the shorter file hit EOF
-    mov     r12, 1
-    cmp     byte [s_flag], 1
-    je      .finish
-;pick the shorter file's name
-    mov     rsi, [name1]
-    cmp     r8, r9
-    jb      .have_name
-    mov     rsi, [name2]
-.have_name:
-    push    rsi
-    write   STDERR_FILENO, s_eof, s_eof_len
-    pop     rsi
-    call    put_cstr_stderr
-    write   STDERR_FILENO, s_after, s_after_len
-    mov     rdi, r13                    ;byte = minlen
-    call    put_dec_stderr
-    cmp     byte [l_flag], 1
-    je      .eof_nl
-    write   STDERR_FILENO, s_line, s_line_len
-    lea     rdi, [r10]                  ;line = newlines in the matched prefix
-    call    put_dec_stderr
-.eof_nl:
-    write   STDERR_FILENO, nl, 1
-.finish:
-    mov     rdi, r12                    ;1 if any difference/EOF else 0
-    mov     rax, SYS_EXIT
-    syscall
-
-usage:
-    write   STDERR_FILENO, s_open, s_open_len
-    mov     rdi, 2
-    mov     rax, SYS_EXIT
-    syscall
-
-open_error:
-    cmp     byte [s_flag], 1
-    je      .quiet
-    write   STDERR_FILENO, s_open, s_open_len
-.quiet:
-    mov     rdi, 2
-    mov     rax, SYS_EXIT
-    syscall
-
-; read_file: rdi = name ("-" = stdin), rsi = buffer; rax = length or -1
-read_file:
-    mov     r10, rsi                    ;buffer base
-    cmp     byte [rdi], '-'
-    jne     .open
-    cmp     byte [rdi + 1], 0
-    jne     .open
-    xor     r8, r8                      ;stdin
-    jmp     .rd
+    call    parse_uint
+    jc      .badnumber
+    mov     [rbx + input.skip], rax
+    cmp     rbx, two
+    mov     rbx, two
+    jne     .skip
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
 .open:
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
+    mov     rbx, one
+    call    open_input
+    mov     rbx, two
+    call    open_input
+    xor     r12d, r12d
+    xor     r13d, r13d
+
+.block:
+    mov     rbx, one
+    call    fill
+    mov     rbx, two
+    call    fill
+    mov     r15, [one + input.length]
+    cmp     r15, [two + input.length]
+    cmova   r15, [two + input.length]
+    xor     r14d, r14d
+.compare:
+    cmp     r14, r15
+    jae     .compared
+    mov     al, [one + input.buffer + r14]
+    cmp     al, [two + input.buffer + r14]
+    jne     .differ
+.next:
+    inc     r14
+    cmp     al, 10
+    jne     .compare
+    inc     r13
+    jmp     .compare
+.compared:
+    add     r12, r15
+    sub     [limit], r15
+    mov     rax, [one + input.length]
+    cmp     rax, [two + input.length]
+    jne     .shorter
     test    rax, rax
-    js      .fail
-    mov     r8, rax                     ;fd
-.rd:
-    xor     r9, r9                      ;bytes read so far (r11 is clobbered by syscall)
-.loop:
-    mov     rdx, BUFSZ
-    sub     rdx, r9
-    jle     .done
-    mov     rax, SYS_READ
-    mov     rdi, r8
-    lea     rsi, [r10 + r9]
-    syscall
-    cmp     rax, 0
-    jle     .done
-    add     r9, rax
-    jmp     .loop
+    jnz     .block
 .done:
-    test    r8, r8
-    jz      .ret
-    mov     rax, SYS_CLOSE
-    mov     rdi, r8
-    syscall
-.ret:
-    mov     rax, r9
-    ret
-.fail:
-    mov     rax, -1
-    ret
+    movzx   edi, byte [status]
+    jmp     finish_rdi
 
-; --- number/string output helpers ---
-put_cstr_stdout:
-    mov     r9, STDOUT_FILENO
-    jmp     put_cstr
-put_cstr_stderr:
-    mov     r9, STDERR_FILENO
-put_cstr:
-    push    rsi
-    call    strlen
-    mov     rax, SYS_WRITE
-    mov     rdi, r9
-    pop     rsi
-    mov     rdx, rbx
-    syscall
-    ret
+.differ:
+    mov     byte [status], 1
+    cmp     byte [opt_s], 0
+    jne     .done
+    lea     rbx, [r12 + r14 + 1]
+    cmp     byte [opt_l], 0
+    jne     .list
+    mov     rsi, [one + input.name]
+    call    out_str
+    mov     al, ' '
+    call    out_byte
+    mov     rsi, [two + input.name]
+    call    out_str
+    mov     rsi, m_differ
+    call    out_str
+    mov     rax, rbx
+    call    out_uint
+    mov     rsi, m_line
+    call    out_str
+    lea     rax, [r13 + 1]
+    call    out_uint
+    mov     al, 10
+    call    out_byte
+    jmp     .done
+.list:
+    mov     rax, rbx
+    call    out_uint
+    movzx   ebx, byte [one + input.buffer + r14]
+    call    out_octal
+    movzx   ebx, byte [two + input.buffer + r14]
+    call    out_octal
+    mov     al, 10
+    call    out_byte
+    mov     al, [one + input.buffer + r14]
+    jmp     .next
 
-put_dec_stdout:
-    mov     r9, STDOUT_FILENO
-    jmp     put_dec
-put_dec_stderr:
-    mov     r9, STDERR_FILENO
-put_dec:
-    mov     rcx, numbuf
-    add     rcx, 31
-    mov     r8, 10
-    jmp     put_num
-put_oct_stdout:
-    mov     r9, STDOUT_FILENO
-put_oct:
-    mov     rcx, numbuf
-    add     rcx, 31
-    mov     r8, 8
-put_num:
-    mov     rax, rdi
-.d:
-    xor     rdx, rdx
-    div     r8
-    add     dl, '0'
-    dec     rcx
-    mov     [rcx], dl
+.shorter:                               ;one of them has ended
+    mov     byte [status], 1
+    cmp     byte [opt_s], 0
+    jne     .done
+    mov     rax, [one + input.length]
+    cmp     rax, [two + input.length]
+    mov     rbx, [one + input.name]
+    cmova   rbx, [two + input.name]
+    call    out_flush
+    mov     rsi, m_eof
+    call    err_str
+    mov     rsi, rbx
+    call    err_str
+    mov     rsi, m_after
+    call    err_str
+    mov     rax, r12
+    call    err_uint
+    cmp     byte [opt_l], 0
+    jne     .end
+    mov     rsi, m_line
+    call    err_str
+    mov     rax, r13
+    call    err_uint
+.end:
+    mov     rsi, .newline
+    call    err_str
+    jmp     .done
+.newline:
+    db 10, 0
+.badnumber:
+    die     2, "invalid number"
+.usage:
+    usage   2, "cmp [-ls] [-n N] FILE1 [FILE2 [SKIP1 [SKIP2]]]"
+
+; open_input: open the input rbx and skip what is to be skipped
+open_input:
+    mov     rdi, [rbx + input.name]
+    cmp     word [rdi], '-'             ;and the end of the string
+    je      .open
+    mov     eax, SYS_OPEN
+    xor     esi, esi
+    syscall
     test    rax, rax
-    jnz     .d
-    mov     rax, SYS_WRITE
-    mov     rdi, r9
-    mov     rsi, rcx
-    mov     rdx, numbuf
-    add     rdx, 31
-    sub     rdx, rcx
-    syscall
+    js      failed
+    mov     [rbx + input.fd], rax
+.open:
+    cmp     qword [rbx + input.skip], 0
+    je      .out
+    mov     rdx, CAP
+    cmp     rdx, [rbx + input.skip]
+    cmova   rdx, [rbx + input.skip]
+    lea     rsi, [rbx + input.buffer]
+    call    read_some
+    sub     [rbx + input.skip], rax
+    test    rax, rax
+    jnz     .open
+.out:
     ret
 
-; atou: rdi -> unsigned decimal, result in rax
-atou:
-    xor     rax, rax
-.l:
-    movzx   rdx, byte [rdi]
-    sub     dl, '0'
-    cmp     dl, 9
-    ja      .d
-    imul    rax, rax, 10
-    add     rax, rdx
-    inc     rdi
-    jmp     .l
-.d:
+; fill: read the next block of the input rbx, but not beyond the limit
+fill:
+    mov     qword [rbx + input.length], 0
+.more:
+    mov     rdx, CAP
+    cmp     rdx, [limit]
+    cmova   rdx, [limit]
+    mov     rax, [rbx + input.length]
+    sub     rdx, rax
+    jz      .out
+    lea     rsi, [rbx + input.buffer + rax]
+    call    read_some
+    add     [rbx + input.length], rax
+    test    rax, rax
+    jnz     .more
+.out:
     ret
+
+; read_some: read up to rdx bytes of the input rbx to rsi -> rax, 0 at the end
+read_some:
+    mov     eax, SYS_READ
+    mov     rdi, [rbx + input.fd]
+    syscall
+    cmp     rax, -EINTR
+    je      read_some
+    test    rax, rax
+    js      failed
+    ret
+
+; failed: report the error rax for the input rbx and end the program
+failed:
+    cmp     byte [opt_s], 0
+    jne     .quiet
+    mov     rdi, [rbx + input.name]
+    call    warn_errno
+.quiet:
+    finish  2
+
+; out_octal: print a space and ebx in octal
+out_octal:
+    mov     al, ' '
+    call    out_byte
+    mov     eax, ebx
+    shr     eax, 6
+    jz      .two
+    add     al, '0'
+    call    out_byte
+    jmp     .second
+.two:
+    cmp     ebx, 8
+    jb      .one
+.second:
+    mov     eax, ebx
+    shr     eax, 3
+    and     eax, 7
+    add     al, '0'
+    call    out_byte
+.one:
+    mov     eax, ebx
+    and     eax, 7
+    add     al, '0'
+    jmp     out_byte
+
+; err_uint: write rax to standard error
+err_uint:
+    call    fmt_uint
+    mov     edi, STDERR_FILENO
+    jmp     write_all
