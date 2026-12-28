@@ -12,23 +12,28 @@
 ; locale from LC_ALL/LC_MESSAGES/LANG (default: C), and the domain from -d,
 ; TEXTDOMAIN, or "messages":
 ;   $TEXTDOMAINDIR/$locale/LC_MESSAGES/$domain.mo
+; Without a catalog for a locale like de_DE, the one for just de is used.
 
     %include "include/sysdefs.inc"
 
-    %define MO_CAP   1048576
-    %define PATH_CAP 4096
+    %include "include/slurp.inc"
+
+    %define PATH_CAP 4098               ;one more than any path that works
 
 section .bss
-    mobuf       resb MO_CAP
+    mobuf       resq 1                  ;the catalog
     pathbuf     resb PATH_CAP
     mo_size     resq 1
     msgid_ptr   resq 1
     msgid_len   resq 1
     domain_ptr  resq 1
     envp_ptr    resq 1
+    general     resb 1                  ;1 to leave the country out
 
 section .data
     newline         db WHITESPACE_NL
+    usage_msg       db "Usage: gettext [-d DOMAIN] MSGID, gettext [DOMAIN] MSGID", WHITESPACE_NL
+    usage_len       equ $ - usage_msg
     slash           db "/", 0
     lc_messages     db "/LC_MESSAGES/", 0
     dot_mo          db ".mo", 0
@@ -66,7 +71,7 @@ _start:
     jne     .domain_attached
     inc     rcx
     cmp     rcx, rbx
-    jae     .args_done
+    jae     .usage
     mov     rax, [r12 + rcx*8]
     mov     [domain_ptr], rax
     inc     rcx
@@ -97,7 +102,7 @@ _start:
 
 .args_done:
     cmp     qword [msgid_ptr], 0
-    je      .print_nl
+    je      .usage
 
     cmp     qword [domain_ptr], 0
     jne     .have_domain
@@ -114,10 +119,16 @@ _start:
     call    strlen
     mov     [msgid_len], rbx
 
+.catalog:
     call    build_path
     call    load_catalog
     test    rax, rax
-    jz      .fallback
+    jnz     .loaded
+    cmp     byte [general], 0
+    jne     .fallback
+    mov     byte [general], 1
+    jmp     .catalog
+.loaded:
     call    find_translation
     test    rax, rax
     jz      .fallback
@@ -133,6 +144,9 @@ _start:
 .print_nl:
     write   STDOUT_FILENO, newline, 1
     exit    0
+.usage:
+    write   STDERR_FILENO, usage_msg, usage_len
+    exit    1
 
 ; pathbuf = dir / locale / LC_MESSAGES / domain .mo
 build_path:
@@ -196,10 +210,14 @@ usable_locale:
     xor     rax, rax
     ret
 
+; append_cstr: add the string rsi to pathbuf at rdi. What does not fit is
+; dropped, and then the path is too long for the kernel.
 append_cstr:
     mov     al, [rsi]
     test    al, al
     jz      .done
+    cmp     rdi, pathbuf + PATH_CAP - 1
+    jae     .done
     mov     [rdi], al
     inc     rdi
     inc     rsi
@@ -207,7 +225,8 @@ append_cstr:
 .done:
     ret
 
-; append locale until NUL, '.', or '@' (en_US.UTF-8 -> en_US)
+; append locale until NUL, '.', or '@' (en_US.UTF-8 -> en_US), or '_' when
+; [general] is set (en)
 append_locale:
     mov     al, [rsi]
     test    al, al
@@ -216,6 +235,13 @@ append_locale:
     je      .done
     cmp     al, '@'
     je      .done
+    cmp     al, '_'
+    jne     .add
+    cmp     byte [general], 0
+    jne     .done
+.add:
+    cmp     rdi, pathbuf + PATH_CAP - 1
+    jae     .done
     mov     [rdi], al
     inc     rdi
     inc     rsi
@@ -223,6 +249,7 @@ append_locale:
 .done:
     ret
 
+; load_catalog: read pathbuf; rax = 0 when that is not a catalog
 load_catalog:
     mov     rax, SYS_OPEN
     mov     rdi, pathbuf
@@ -231,18 +258,18 @@ load_catalog:
     syscall
     test    rax, rax
     js      .fail
-    mov     r9, rax
-    mov     rdi, r9
-    mov     rsi, mobuf
-    mov     rdx, MO_CAP
+    push    rax
+    mov     rdi, rax
     call    slurp
-    mov     [mo_size], rax
+    mov     [mobuf], rax
+    mov     [mo_size], rdx
+    pop     rdi
     mov     rax, SYS_CLOSE
-    mov     rdi, r9
     syscall
     cmp     qword [mo_size], 28
     jb      .fail
-    cmp     dword [mobuf], 0x950412de
+    mov     rax, [mobuf]
+    cmp     dword [rax], 0x950412de
     jne     .fail
     mov     rax, 1
     ret
@@ -250,30 +277,43 @@ load_catalog:
     xor     rax, rax
     ret
 
-; returns rax=translation pointer and rbx=length, or rax=0
+; find_translation: rax = the translation and rbx = its length, or rax = 0.
+; Entries that point outside the catalog are passed over.
 find_translation:
-    mov     r14d, [mobuf + 8]           ;number of strings
-    mov     r15d, [mobuf + 12]          ;original table offset
-    mov     r13d, [mobuf + 16]          ;translation table offset
+    mov     r12, [mobuf]
+    mov     r14d, [r12 + 8]             ;number of strings
+    mov     r15d, [r12 + 12]            ;original table offset
+    mov     r13d, [r12 + 16]            ;translation table offset
+    lea     rax, [r15 + r14*8]
+    cmp     rax, [mo_size]
+    ja      .none
+    lea     rax, [r13 + r14*8]
+    cmp     rax, [mo_size]
+    ja      .none
+    add     r15, r12
+    add     r13, r12
     xor     rcx, rcx
 .loop:
     cmp     rcx, r14
     jae     .none
-    mov     eax, [mobuf + r15 + rcx*8]  ;orig len
-    cmp     rax, [msgid_len]
+    mov     edx, [r15 + rcx*8]          ;orig len
+    cmp     rdx, [msgid_len]
     jne     .next
-    mov     edx, [mobuf + r15 + rcx*8 + 4] ;orig off
-    lea     rsi, [mobuf + rdx]
+    mov     eax, [r15 + rcx*8 + 4]      ;orig off
+    lea     rsi, [r12 + rax]
+    add     rax, rdx
+    cmp     rax, [mo_size]
+    ja      .next
     mov     rdi, [msgid_ptr]
-    mov     rdx, [msgid_len]
-    push    rcx
     call    memeq
-    pop     rcx
     test    rax, rax
     jz      .next
-    mov     ebx, [mobuf + r13 + rcx*8]  ;trans len
-    mov     eax, [mobuf + r13 + rcx*8 + 4] ;trans off
-    lea     rax, [mobuf + rax]
+    mov     ebx, [r13 + rcx*8]          ;trans len
+    mov     edx, [r13 + rcx*8 + 4]      ;trans off
+    lea     rax, [rdx + rbx]
+    cmp     rax, [mo_size]
+    ja      .next
+    lea     rax, [r12 + rdx]
     ret
 .next:
     inc     rcx
@@ -298,24 +338,4 @@ memeq:
     ret
 .no:
     xor     rax, rax
-    ret
-
-slurp:
-    mov     r10, rsi
-    mov     r11, rdx
-    xor     r9, r9
-.rd:
-    mov     rdx, r11
-    sub     rdx, r9
-    jz      .done
-    mov     rax, SYS_READ
-    mov     rsi, r10
-    add     rsi, r9
-    syscall
-    test    rax, rax
-    jle     .done
-    add     r9, rax
-    jmp     .rd
-.done:
-    mov     rax, r9
     ret
