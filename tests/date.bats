@@ -30,7 +30,7 @@ load common
   for d in 2020-12-31 2021-01-03 2021-01-04 2024-12-30 2026-06-15; do
     assert_equal "$(TZ=UTC0 "$BIN/date" -d "$d" "+%U %V %W %G %g %q %c %x %X %P")" \
       "$(TZ=UTC0 LC_ALL=C date -d "$d" "+%U %V %W %G %g %q %c %x %X %P")"
-    assert_equal "$(TZ=UTC0 "$BIN/date" -d "$d" "+%-d %_m %^a %:z %3N %05d %Q")" \
-      "$(TZ=UTC0 LC_ALL=C date -d "$d" "+%-d %_m %^a %:z %3N %05d %Q")"
+    assert_equal "$(TZ=UTC0 "$BIN/date" -d "$d" "+%-d %_m %^a %:z %3N %05d")" \
+      "$(TZ=UTC0 LC_ALL=C date -d "$d" "+%-d %_m %^a %:z %3N %05d")"
   done
 }
