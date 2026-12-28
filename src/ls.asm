@@ -1,5 +1,5 @@
 ; src/ls.asm -- ls(1): list directory contents.
-; Usage: ls [-1CxmlodaAFpiRrtcuSXUfkbqNZ] [-w COLS] [--full-time]
+; Usage: ls [-1CxmlognsdaAFpihLHRrtcuSXUfkbqNZ] [-w COLS] [--full-time]
 ;           [--group-directories-first] [FILE...]
 ;
 ; Entries are collected, stat'd, sorted and only then printed, because every
@@ -172,6 +172,7 @@ section .bss
     lk_dest     resq 1
     winbuf      resb 64
     w_ino       resq 1
+    w_blocks    resq 1
     w_nlink     resq 1
     w_user      resq 1
     w_group     resq 1
@@ -194,6 +195,9 @@ section .bss
     opt_slash   resb 1
     opt_class   resb 1
     opt_inode   resb 1
+    opt_blocks  resb 1
+    opt_num     resb 1
+    opt_noowner resb 1
     opt_rev     resb 1
     opt_time    resb 1
     opt_ctime   resb 1
@@ -242,7 +246,7 @@ section .data
     noctx_str   db "?", 0
     err_pre     db "ls: cannot access '", 0
     err_post    db "': No such file or directory", 10, 0
-    usage_msg   db "Usage: ls [-1CxmlodaAFpiRrtcuSXUfkbqNZ] [-w COLS] [FILE...]", 10
+    usage_msg   db "Usage: ls [-1CxmlognsdaAFpihLHRrtcuSXUfkbqNZ] [-w COLS] [FILE...]", 10
     usage_len   equ $ - usage_msg
     modechars   db "rwxrwxrwx"
     typechars   db "?pc?d?b?-?l?s???"
@@ -404,11 +408,11 @@ parse:
     cmp     al, 'H'
     je      .flag
     cmp     al, 'g'
-    je      .f_long
+    je      .f_g
     cmp     al, 'n'
-    je      .f_long
+    je      .f_num
     cmp     al, 's'
-    je      .flag
+    je      .f_blocks
     jmp     usage
 .f_one:
     mov     byte [opt_one], 1
@@ -424,6 +428,15 @@ parse:
     jmp     .flag
 .f_long:
     mov     byte [opt_long], 1
+    jmp     .flag
+.f_g:
+    mov     byte [opt_noowner], 1
+    jmp     .f_long
+.f_num:
+    mov     byte [opt_num], 1
+    jmp     .f_long
+.f_blocks:
+    mov     byte [opt_blocks], 1
     jmp     .flag
 .f_o:
     mov     byte [opt_long], 1
@@ -1477,8 +1490,9 @@ print_list:
     mov     r13, rsi
     test    r13, r13
     jnz     .have
-    cmp     byte [opt_long], 0
-    je      .out
+    mov     al, [opt_long]
+    or      al, [opt_blocks]
+    jz      .out
     cmp     byte [is_dirlist], 0
     je      .out
     mov     qword [total_blocks], 0     ;an empty directory still says "total 0"
@@ -1487,6 +1501,13 @@ print_list:
 .have:
     mov     byte [anyout], 1
     call    measure_set
+    mov     al, [opt_long]
+    or      al, [opt_blocks]
+    jz      .layout
+    cmp     byte [is_dirlist], 0
+    je      .layout
+    call    print_total
+.layout:
     cmp     byte [opt_long], 0
     jne     .long
     cmp     byte [opt_comma], 0
@@ -1505,10 +1526,6 @@ print_list:
     inc     rbx
     jmp     .oneloop
 .long:
-    cmp     byte [is_dirlist], 0
-    je      .longrows
-    call    print_total
-.longrows:
     xor     rbx, rbx
 .longloop:
     cmp     rbx, r13
@@ -1532,11 +1549,12 @@ print_list:
 
 ; ---------------------------------------------------------------------------
 ; measure_set: the widths every layout needs -- the displayed length of each
-; name, and the column widths for -i, -Z and the -l fields.
+; name, and the column widths for -i, -s, -Z and the -l fields.
 ; ---------------------------------------------------------------------------
 measure_set:
     push    rbx
     mov     qword [w_ino], 0
+    mov     qword [w_blocks], 0
     mov     qword [w_nlink], 0
     mov     qword [w_user], 0
     mov     qword [w_group], 0
@@ -1554,6 +1572,15 @@ measure_set:
     mov     rax, [rdi + E_BLOCKS]
     shr     rax, 1                      ;512-byte blocks to 1K units
     add     [total_blocks], rax
+    cmp     byte [opt_blocks], 0
+    je      .inode
+    push    rdi
+    call    blocks_text                 ;-> rax = length, in numbuf
+    pop     rdi
+    cmp     rax, [w_blocks]
+    jbe     .inode
+    mov     [w_blocks], rax
+.inode:
     cmp     byte [opt_inode], 0
     je      .nlink
     mov     rax, [rdi + E_INO]
@@ -1609,6 +1636,11 @@ measure_set:
     add     rax, [w_ino]
     inc     rax
 .ctxpad:
+    cmp     qword [w_blocks], 0
+    je      .addctx
+    add     rax, [w_blocks]
+    inc     rax
+.addctx:
     cmp     qword [w_ctx], 0
     je      .storepad
     add     rax, [w_ctx]
@@ -2055,7 +2087,55 @@ print_name_line:
     mov     al, WHITESPACE_NL
     jmp     out_char
 
-; print_prefix: the -i inode and -Z context columns that lead every name.
+; blocks_text: the disk space of the entry rdi as text in numbuf -> its length
+blocks_text:
+    mov     rax, [rdi + E_BLOCKS]
+    mov     rdi, numbuf
+    cmp     byte [opt_human], 0
+    jne     .human
+    shr     rax, 1                      ;512-byte blocks to 1K units
+    call    u64_to_dec
+    jmp     .out
+.human:
+    shl     rax, 9
+    call    human_size
+.out:
+    mov     rax, rdi
+    sub     rax, numbuf
+    ret
+
+; print_blocks: the -s column for the entry rbx, if that is wanted
+print_blocks:
+    cmp     byte [opt_blocks], 0
+    je      .out
+    push    r12
+    push    r13
+    mov     rdi, rbx
+    call    blocks_text
+    mov     r12, rax
+    xor     r13d, r13d
+    cmp     byte [opt_comma], 0         ;-m does not line anything up
+    jne     .pad
+    mov     r13, [w_blocks]
+    sub     r13, rax
+.pad:
+    dec     r13
+    js      .text
+    mov     al, WHITESPACE_SPACE
+    call    out_char
+    jmp     .pad
+.text:
+    mov     rsi, numbuf
+    mov     rdx, r12
+    call    out_bytes
+    mov     al, WHITESPACE_SPACE
+    call    out_char
+    pop     r13
+    pop     r12
+.out:
+    ret
+
+; print_prefix: the -i inode, -s blocks and -Z context columns that lead every name.
 print_prefix:
     push    rbx
     mov     rbx, rdi
@@ -2067,6 +2147,7 @@ print_prefix:
     mov     al, WHITESPACE_SPACE
     call    out_char
 .context:
+    call    print_blocks
     cmp     qword [w_ctx], 0
     je      .out
     mov     rsi, noctx_str
@@ -2095,7 +2176,7 @@ print_display:
     ret
 
 ; ---------------------------------------------------------------------------
-; print_total: the "total" line that heads a long directory listing, in 1K
+; print_total: the "total" line that heads a directory listing with -l or -s, in 1K
 ; units like the sizes below it.
 ; ---------------------------------------------------------------------------
 print_total:
@@ -2197,6 +2278,7 @@ print_long_row:
     mov     al, WHITESPACE_SPACE
     call    out_char
 .mode:
+    call    print_blocks
     mov     rdi, rbx
     call    build_mode
     mov     rsi, modebuf
@@ -2209,18 +2291,37 @@ print_long_row:
     call    out_num_right
     mov     al, WHITESPACE_SPACE
     call    out_char
+    cmp     byte [opt_noowner], 0
+    jne     .group
     mov     rdi, [rbx + E_UID]
+    mov     rcx, [w_user]
+    cmp     byte [opt_num], 0
+    jne     .user_number
     call    user_name
     mov     rcx, [w_user]
     call    out_str_left
+    jmp     .user_done
+.user_number:
+    mov     rax, rdi
+    call    out_num_right
+.user_done:
     mov     al, WHITESPACE_SPACE
     call    out_char
+.group:
     cmp     byte [opt_nogroup], 0
     jne     .context
     mov     rdi, [rbx + E_GID]
+    mov     rcx, [w_group]
+    cmp     byte [opt_num], 0
+    jne     .group_number
     call    group_name
     mov     rcx, [w_group]
     call    out_str_left
+    jmp     .group_done
+.group_number:
+    mov     rax, rdi
+    call    out_num_right
+.group_done:
     mov     al, WHITESPACE_SPACE
     call    out_char
 .context:
@@ -3046,6 +3147,8 @@ read_now:
 ; fallback when there is no entry.
 ; ---------------------------------------------------------------------------
 user_name:
+    cmp     byte [opt_num], 0
+    jne     .number
     push    rdi
     call    load_accounts
     pop     rdi
@@ -3057,6 +3160,7 @@ user_name:
     pop     rdi
     test    rax, rax
     jnz     .out
+.number:
     mov     rax, rdi
     mov     rdi, ubuf
     call    u64_to_dec
@@ -3066,6 +3170,8 @@ user_name:
     ret
 
 group_name:
+    cmp     byte [opt_num], 0
+    jne     .number
     push    rdi
     call    load_accounts
     pop     rdi
@@ -3077,6 +3183,7 @@ group_name:
     pop     rdi
     test    rax, rax
     jnz     .out
+.number:
     mov     rax, rdi
     mov     rdi, gbuf
     call    u64_to_dec
