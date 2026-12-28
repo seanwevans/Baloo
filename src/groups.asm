@@ -1,88 +1,71 @@
-; src/groups.asm
+; src/groups.asm -- groups(1): print the ids of the groups you are in.
+; Usage: groups
+;
+; The primary group comes first, as with "id -G".
 
     %include "include/sysdefs.inc"
 
-section .bss
-    groups_buf  resd 256                ;buffer for group IDs (32-bit each)
-    numbuf      resb 16                 ;temporary buffer for printing numbers
+    %define PROG "groups"
 
-section .data
-    newline     db 10
-    space       db ' '
+    %include "include/util.inc"
+    %include "include/slurp.inc"
+
+section .rodata
+    optstring   db 0
 
 section .text
 global _start
 
 _start:
-    mov     rax, SYS_GETGID
+    args_init
+    mov     rdi, optstring
+    call    getopt
+    test    al, al
+    jnz     .usage
+    call    next_arg
+    test    rax, rax
+    jnz     .usage
+    mov     eax, SYS_GETGID
+    syscall
+    mov     r12d, eax
+    call    out_uint
+    mov     eax, SYS_GETGROUPS          ;how many?
+    xor     edi, edi
+    xor     esi, esi
     syscall
     test    rax, rax
-    js      .error
-    mov     r13, rax                    ;primary gid (match id -G ordering)
-
-    mov     rax, SYS_GETEGID
+    js      .failed
+    jz      .done
+    mov     r13, rax
+    lea     rdi, [rax*4]
+    call    xalloc
+    mov     rbx, rax
+    mov     eax, SYS_GETGROUPS
+    mov     rdi, r13
+    mov     rsi, rbx
     syscall
     test    rax, rax
-    js      .error
-
-    mov     edi, r13d
-    call    print_num
-
-    mov     rax, SYS_GETGROUPS
-    mov     rdi, 256                    ;max groups
-    mov     rsi, groups_buf
-    syscall
-
-    test    rax, rax
-    js      .error
-
-    mov     r12, rax                    ;number of supplementary groups
-    xor     rbx, rbx                    ;index
-.next_group:
-    cmp     rbx, r12
+    js      .failed
+    lea     r13, [rbx + rax*4]
+.next:
+    cmp     rbx, r13
     je      .done
-
-    mov     r14d, [groups_buf + rbx*4]
-    cmp     r14d, r13d
-    je      .skip_group
-
-    call    write_space
-    mov     edi, r14d
-    call    print_num
-
-.skip_group:
-    inc     rbx
-    jmp     .next_group
-
+    mov     r14d, [rbx]
+    add     rbx, 4
+    cmp     r14d, r12d
+    je      .next
+    mov     al, ' '
+    call    out_byte
+    mov     eax, r14d
+    call    out_uint
+    jmp     .next
 .done:
-    write   STDOUT_FILENO, newline, 1
-    exit    0
-
-.error:
-    exit    1
-
-print_num:
-    mov     rax, rdi
-    mov     rsi, numbuf + 15
-    mov     byte [rsi], 0
-    mov     r8, 10
-
-.print_loop:
-    xor     rdx, rdx
-    div     r8
-    dec     rsi
-    add     dl, '0'
-    mov     [rsi], dl
-    test    rax, rax
-    jnz     .print_loop
-
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rdx, numbuf + 15
-    sub     rdx, rsi
-    syscall
-    ret
-
-write_space:
-    write   STDOUT_FILENO, space, 1
-    ret
+    mov     al, 10
+    call    out_byte
+    finish  0
+.failed:
+    xor     edi, edi
+    call    warn_errno
+    finish  1
+.usage:
+    usage   1, "groups"
