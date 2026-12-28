@@ -1,255 +1,244 @@
-; src/strings.asm -- strings(1): print printable character runs of at least
-; -n N bytes (default 4) from a file or stdin. -f prefixes the file name,
-; -o/-t RADIX prefixes each run's byte offset (octal/decimal/hex).
+; src/strings.asm -- strings(1): print the runs of printable characters.
+; Usage: strings [-afo] [-n LEN] [-t FORMAT] [FILE...]   ("-" = stdin)
+;   -a  look at all of the file, which is what this does anyway
+;   -f  print the name of the file before each run
+;   -n  print runs of LEN characters or more, 4 by default
+;   -o  the same as -t o
+;   -t  print the offset of each run in octal (o), decimal (d) or hex (x)
 
     %include "include/sysdefs.inc"
 
-section .bss
-    bytebuf     resb 1
-    strbuf      resb 4096
-    numbuf      resb 32
-    fd          resq 1
-    fname       resq 1
-    min_len     resq 1
-    radix       resq 1
-    f_flag      resb 1
-    off_flag    resb 1
+    %define PROG "strings"
 
-section .data
-    usage_msg   db "Usage: strings [-fo] [-n len] [-t radix] [file]", WHITESPACE_NL
-    usage_len   equ $ - usage_msg
-    nl          db WHITESPACE_NL
-    colon       db ":"
-    space       db " "
+    %include "include/util.inc"
+    %include "include/permute.inc"
+
+    %define IN_CAP 131072
+
+section .bss
+    min_len     resq 1
+    held        resq 1                  ;a run that is still too short
+    held_cap    resq 1
+    offset      resq 1                  ;of the block in the file
+    name        resq 1
+    radix       resd 1
+    opt_f       resb 1
+    status      resb 1
+    digits      resb 32
+    in_mem      resb IN_CAP
+
+section .rodata
+    optstring   db "afn:ot:", 0
+    dash        db "-", 0
+    stdin_name  db "{standard input}", 0
+    name_end    db ": ", 0
 
 section .text
 global _start
 
 _start:
-    mov     qword [fd], STDIN_FILENO
-    mov     qword [fname], 0
+    args_init
     mov     qword [min_len], 4
-    mov     qword [radix], 8
-    mov     byte [f_flag], 0
-    mov     byte [off_flag], 0
-
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-
-parse:
-    cmp     r12, 0
-    je      opened
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .file
-    cmp     byte [rdi + 1], 0
-    je      .file                       ;lone "-" is stdin (a file operand)
-    inc     rdi
-.char:
-    movzx   eax, byte [rdi]
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    mov     rdi, [opt_arg]
     test    al, al
-    je      .next
+    jz      .parsed
+    cmp     al, 'a'
+    je      .options
     cmp     al, 'f'
-    je      .set_f
-    cmp     al, 'o'
-    je      .set_o
+    je      .f
     cmp     al, 'n'
-    je      .set_n
+    je      .n
+    cmp     al, 'o'
+    je      .octal
     cmp     al, 't'
-    je      .set_t
-    inc     rdi
-    jmp     .char
-.set_f:
-    mov     byte [f_flag], 1
-    inc     rdi
-    jmp     .char
-.set_o:
-    mov     byte [off_flag], 1
-    mov     qword [radix], 8
-    inc     rdi
-    jmp     .char
-.set_n:
-    inc     rdi
-    cmp     byte [rdi], 0
-    jne     .n_here
-    add     r13, 8
-    dec     r12
-    mov     rdi, [r13]
-.n_here:
-    call    atou
-    mov     [min_len], rax
-    jmp     .next
-.set_t:
-    inc     rdi
-    cmp     byte [rdi], 0
-    jne     .t_here
-    add     r13, 8
-    dec     r12
-    mov     rdi, [r13]
-.t_here:
-    mov     byte [off_flag], 1
-    movzx   eax, byte [rdi]
-    cmp     al, 'd'
-    je      .t_dec
-    cmp     al, 'x'
-    je      .t_hex
-    mov     qword [radix], 8            ;'o' or default octal
-    jmp     .next
-.t_dec:
-    mov     qword [radix], 10
-    jmp     .next
-.t_hex:
-    mov     qword [radix], 16
-    jmp     .next
-.next:
-    add     r13, 8
-    dec     r12
-    jmp     parse
-.file:
-    mov     [fname], rdi
-    cmp     byte [rdi], '-'             ;"-" stays stdin
-    jne     .open
-    cmp     byte [rdi + 1], 0
-    je      .adv
-.open:
-    mov     rsi, rdi
-    mov     rdi, STDIN_FILENO
-    call    open_file
-    mov     [fd], rax
-.adv:
-    add     r13, 8
-    dec     r12
-    jmp     parse
-
-opened:
-    xor     r12, r12                    ;current run length
-    xor     r14, r14                    ;file offset of next byte
-    xor     r15, r15                    ;offset of current run start
-
-read_loop:
-    mov     rax, SYS_READ
-    mov     rdi, [fd]
-    mov     rsi, bytebuf
-    mov     rdx, 1
-    syscall
-    cmp     rax, 0
-    jle     eof
-
-    movzx   rax, byte [bytebuf]
-    cmp     al, 32
-    jl      .nonprint
-    cmp     al, 126
-    jg      .nonprint
-;printable
-    test    r12, r12
-    jnz     .store
-    mov     r15, r14                    ;record run start offset
-.store:
-    cmp     r12, 4095
-    jge     .adv_pos
-    mov     byte [strbuf + r12], al
-    inc     r12
-.adv_pos:
-    inc     r14
-    jmp     read_loop
-.nonprint:
-    inc     r14
-    call    flush_run
-    jmp     read_loop
-
-eof:
-    call    flush_run
-    cmp     qword [fd], STDIN_FILENO
-    je      exit_success
-    mov     rax, SYS_CLOSE
-    mov     rdi, [fd]
-    syscall
-exit_success:
-    exit    0
-
-; flush_run: emit the current run if it meets the minimum length, then reset
-flush_run:
-    mov     rax, [min_len]
-    cmp     r12, rax
-    jl      .reset
-    cmp     byte [f_flag], 1
-    jne     .maybe_off
-    mov     rsi, [fname]
-    call    strlen                      ;rbx = length
-    write   STDOUT_FILENO, rsi, rbx
-    write   STDOUT_FILENO, colon, 1
-.maybe_off:
-    cmp     byte [off_flag], 1
-    jne     .fspace
-    cmp     byte [f_flag], 1
-    jne     .off_emit
-    write   STDOUT_FILENO, space, 1     ;separate filename from offset
-.off_emit:
-    mov     rdi, r15
-    mov     rsi, [radix]
-    call    emit_num
-    write   STDOUT_FILENO, space, 1
-    jmp     .body
-.fspace:
-    cmp     byte [f_flag], 1
-    jne     .body
-    write   STDOUT_FILENO, space, 1
-.body:
-    write   STDOUT_FILENO, strbuf, r12
-    write   STDOUT_FILENO, nl, 1
-.reset:
-    xor     r12, r12
-    ret
-
-; emit_num: rdi = value, rsi = radix; write the digits to stdout
-emit_num:
-    push    rbx
-    push    r12
-    lea     rcx, [numbuf + 31]
-    mov     rax, rdi
-    mov     rbx, rsi
-.loop:
-    xor     rdx, rdx
-    div     rbx
-    cmp     dl, 10
-    jb      .digit
-    add     dl, 'a' - 10
-    jmp     .store
-.digit:
-    add     dl, '0'
-.store:
-    dec     rcx
-    mov     [rcx], dl
+    jne     .usage
+    movzx   eax, word [rdi]
+    cmp     eax, 'o'
+    je      .octal
+    mov     ecx, 10
+    cmp     eax, 'd'
+    je      .radix
+    mov     ecx, 16
+    cmp     eax, 'x'
+    je      .radix
+    die     1, "the format of -t is d, o or x"
+.octal:
+    mov     ecx, 8
+.radix:
+    mov     [radix], ecx
+    jmp     .options
+.f:
+    mov     byte [opt_f], 1
+    jmp     .options
+.n:
+    call    parse_uint
+    jc      .badlen
     test    rax, rax
-    jnz     .loop
-    lea     rdx, [numbuf + 31]
-    sub     rdx, rcx
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rsi, rcx
+    jz      .badlen
+    mov     [min_len], rax
+    jmp     .options
+
+.parsed:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
+.file:
+    mov     rbx, rax
+    mov     [name], rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
+    mov     r12, rax
+    test    rax, rax
+    jnz     .scan
+    mov     qword [name], stdin_name
+.scan:
+    call    scan
+    jnc     .close
+    mov     rdi, rbx
+    call    warn_errno
+    mov     byte [status], 1
+.close:
+    mov     rdi, r12
+    call    close_in
+    jmp     .next
+.failed:
+    mov     byte [status], 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.badlen:
+    die     1, "invalid length"
+.usage:
+    usage   1, "strings [-afo] [-n LEN] [-t FORMAT] [FILE...]"
+
+; scan: print the runs in the descriptor r12; CF set and rax = -errno when
+; reading fails. rbp = length of the run so far, at most min_len.
+scan:
+    push    rbx
+    push    r13
+    push    r14
+    push    rbp
+    xor     ebp, ebp
+    mov     qword [offset], 0
+.block:
+    mov     eax, SYS_READ
+    mov     rdi, r12
+    mov     rsi, in_mem
+    mov     edx, IN_CAP
     syscall
-    pop     r12
+    cmp     rax, -EINTR
+    je      .block
+    mov     r14, rax
+    test    rax, rax
+    jle     .eof
+    xor     ebx, ebx
+.char:
+    movzx   r13d, byte [in_mem + rbx]
+    lea     eax, [r13 - 32]
+    cmp     eax, 126 - 32
+    ja      .other
+    cmp     rbp, [min_len]
+    je      .print
+    call    hold
+    inc     rbp
+    cmp     rbp, [min_len]
+    jne     .next
+    call    start
+    jmp     .next
+.print:
+    mov     al, r13b
+    call    out_byte
+.next:
+    inc     rbx
+    cmp     rbx, r14
+    jb      .char
+    add     [offset], rbx
+    jmp     .block
+.other:
+    cmp     rbp, [min_len]
+    mov     ebp, 0
+    jne     .next
+    mov     al, 10
+    call    out_byte
+    jmp     .next
+.eof:
+    cmp     rbp, [min_len]
+    jne     .end
+    mov     al, 10
+    call    out_byte
+.end:
+    mov     rax, r14
+    add     r14, r14                    ;CF = its sign
+    pop     rbp
+    pop     r14
+    pop     r13
     pop     rbx
     ret
 
-; atou: rdi -> decimal digits, result in rax
-atou:
-    xor     rax, rax
-.loop:
-    movzx   rcx, byte [rdi]
-    cmp     cl, '0'
-    jb      .done
-    cmp     cl, '9'
-    ja      .done
-    imul    rax, rax, 10
-    sub     cl, '0'
-    add     rax, rcx
-    inc     rdi
-    jmp     .loop
-.done:
+; hold: keep the character r13b as number rbp of a run
+hold:
+    cmp     rbp, [held_cap]
+    jb      .store
+    mov     rdi, [held_cap]
+    add     rdi, rdi
+    jnz     .grow
+    mov     edi, 4096
+.grow:
+    mov     [held_cap], rdi
+    call    xalloc
+    mov     rdi, rax
+    mov     rsi, [held]
+    mov     [held], rax
+    mov     rcx, rbp
+    rep     movsb
+.store:
+    mov     rax, [held]
+    mov     [rax + rbp], r13b
     ret
 
-show_usage:
-    write   STDERR_FILENO, usage_msg, usage_len
-    exit    1
+; start: print the rbp characters held, the last at rbx, and what goes before
+start:
+    cmp     byte [opt_f], 0
+    je      .offset
+    mov     rsi, [name]
+    call    out_str
+    mov     rsi, name_end
+    call    out_str
+.offset:
+    mov     ecx, [radix]
+    test    ecx, ecx
+    jz      .text
+    mov     rax, [offset]
+    add     rax, rbx
+    sub     rax, rbp
+    inc     rax
+    mov     rsi, digits + 32
+.digit:
+    xor     edx, edx
+    div     rcx
+    add     dl, '0'
+    cmp     dl, '9'
+    jbe     .put
+    add     dl, 'a' - '0' - 10
+.put:
+    dec     rsi
+    mov     [rsi], dl
+    test    rax, rax
+    jnz     .digit
+    mov     rdx, digits + 32
+    sub     rdx, rsi
+    call    out_buf
+    mov     al, ' '
+    call    out_byte
+.text:
+    mov     rsi, [held]
+    mov     rdx, rbp
+    jmp     out_buf
