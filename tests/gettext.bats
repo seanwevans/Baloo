@@ -35,3 +35,19 @@ EOF
   assert_failure
   [ "$status" -lt 128 ]
 }
+
+@test "gettext — options" {
+  mkdir -p "$TMP/de/LC_MESSAGES"
+  printf 'msgid "a\\tb"\nmsgstr "c"\n\nmsgid "x"\nmsgstr "y"\n\nmsgctxt "k"\nmsgid "x"\nmsgstr "z"\n' |
+    "$BIN/msgfmt" -o "$TMP/de/LC_MESSAGES/app.mo"
+  export TEXTDOMAINDIR="$TMP" LC_ALL=de_DE.UTF-8
+  unset LANGUAGE
+  "$BIN/gettext" app x >"$TMP/out"
+  printf 'y' | cmp - "$TMP/out"
+  "$BIN/gettext" -d app -e -s x 'a\tb' 'q\n' >"$TMP/out"
+  printf 'y c q\n\n' | cmp - "$TMP/out"
+  "$BIN/gettext" -d app -n -s x >"$TMP/out"
+  printf 'y' | cmp - "$TMP/out"
+  run "$BIN/gettext" --context=k --domain app x
+  assert_output z
+}
