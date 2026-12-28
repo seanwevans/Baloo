@@ -29,6 +29,8 @@ build/%.o: src/%.asm $(INC) | build
 bin/%: build/%.o | bin
 	ld -o $@ $<
 
+build/iconv.o: include/charsets.db
+
 format:
 	python3 $(FMT_SCRIPT) $(FMT_FILES)
 
