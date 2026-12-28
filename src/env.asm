@@ -1,256 +1,179 @@
-; src/env.asm -- env(1): run a program in a modified environment, or print
-; the environment. Supports -i (empty env), -u NAME (unset), -0 (NUL output),
-; VAR=VALUE assignments, "--" and "-".
+; src/env.asm -- env(1): run a program in a modified environment, or print it.
+; Usage: env [-i0] [-u NAME]... [-C DIR] [-] [NAME=VALUE...] [COMMAND [ARG...]]
+;   -i, -    start from an empty environment
+;   -u NAME  leave NAME out
+;   -C DIR   change to DIR first
+;   -0       end each printed entry with a NUL instead of a newline
+;
+; Exits 127 when COMMAND is not found, 126 when it cannot be run, and 125 when
+; env itself fails.
 
     %include "include/sysdefs.inc"
 
-section .bss
-    new_envp    resq 8192               ;built environment pointer array
-    u_names     resq 1024               ;names given to -u
-    assign_ptrs resq 1024               ;VAR=VALUE argument pointers
-    u_count     resq 1
-    assign_count resq 1
-    i_flag      resb 1
-    zero_flag   resb 1
-    cmd_index   resq 1
+    %define PROG "env"
 
-section .data
-    exec_fail_msg db "env: exec failed", 10
-    exec_fail_len equ $ - exec_fail_msg
-    badopt_msg    db "env: invalid option", 10
-    badopt_len    equ $ - badopt_msg
-    newline       db WHITESPACE_NL
-    nulbyte       db 0
+    %include "include/util.inc"
+
+section .rodata
+    optstring   db "iu:C:0", 0
 
 section .text
 global _start
 
+; The new environment is built on the stack: every inherited entry, then every
+; NAME=VALUE, can never need more slots than there are entries and arguments.
+; r12 = that array, r13 = entries in it.
 _start:
-    mov     byte [i_flag], 0
-    mov     byte [zero_flag], 0
-    mov     qword [u_count], 0
-    mov     qword [assign_count], 0
-    mov     qword [cmd_index], -1
+    args_init
+    mov     rbx, [opt_envp]
+    xor     ecx, ecx
+.count:
+    inc     ecx
+    cmp     qword [rbx + rcx*8 - 8], 0
+    jne     .count
+    add     rcx, [opt_argc]
+    shl     rcx, 3
+    sub     rsp, rcx
+    and     rsp, -16
+    mov     r12, rsp
+    xor     r13d, r13d
+.inherit:
+    mov     rax, [rbx + r13*8]
+    test    rax, rax
+    jz      .options
+    mov     [r12 + r13*8], rax
+    inc     r13
+    jmp     .inherit
 
-    mov     r14, [rsp]                  ;argc
-    lea     r15, [rsp + 8]              ;&argv[0]
-    lea     rbp, [rsp + 8 + r14*8 + 8]  ;envp (after argv's NULL)
-
-    mov     rbx, 1                      ;argument index
-.opt:
-    cmp     rbx, r14
-    jge     after_opts
-    mov     rdi, [r15 + rbx*8]
-    cmp     byte [rdi], '-'
-    jne     after_opts
-    cmp     byte [rdi + 1], 0
-    je      .dash                       ;"-" means ignore environment
-    cmp     byte [rdi + 1], '-'
-    je      .longopt
-    inc     rdi
-.short:
-    movzx   eax, byte [rdi]
+.options:
+    xor     r14d, r14d                  ;what ends a line
+    mov     r14b, 10
+    xor     r15d, r15d                  ;directory
+.option:
+    mov     rdi, optstring
+    call    getopt
     test    al, al
-    je      .opt_next
+    jz      .parsed
     cmp     al, 'i'
-    je      .set_i
-    cmp     al, '0'
-    je      .set_0
+    je      .empty
     cmp     al, 'u'
-    je      .set_u
-    jmp     bad_option
-.set_i:
-    mov     byte [i_flag], 1
-    inc     rdi
-    jmp     .short
-.set_0:
-    mov     byte [zero_flag], 1
-    inc     rdi
-    jmp     .short
-.set_u:
-    inc     rdi
-    cmp     byte [rdi], 0               ;-uNAME or -u NAME
-    jne     .u_have
-    inc     rbx
-    cmp     rbx, r14
-    jge     bad_option
-    mov     rdi, [r15 + rbx*8]
-.u_have:
-    mov     rcx, [u_count]
-    mov     [u_names + rcx*8], rdi
-    inc     rcx
-    mov     [u_count], rcx
-    jmp     .opt_next                   ;-u consumes the rest of the argument
-.dash:
-    mov     byte [i_flag], 1
-    jmp     .opt_next
-.longopt:
-    cmp     byte [rdi + 2], 0           ;"--" ends option processing
-    jne     bad_option
-    inc     rbx
-    jmp     after_opts
-.opt_next:
-    inc     rbx
-    jmp     .opt
+    je      .unset
+    cmp     al, 'C'
+    je      .dir
+    cmp     al, '0'
+    jne     .usage
+    xor     r14d, r14d
+    jmp     .option
+.empty:
+    xor     r13d, r13d
+    jmp     .option
+.dir:
+    mov     r15, [opt_arg]
+    jmp     .option
+.unset:
+    mov     rbx, [opt_arg]
+    call    remove
+    jmp     .option
 
-after_opts:
+.parsed:
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .assigned
+    mov     rax, [opt_argv]
+    mov     rbx, [rax + rcx*8]
+    cmp     word [rbx], '-'             ;a bare "-" is -i
+    jne     .assignments
+    xor     r13d, r13d
+    inc     qword [opt_idx]
+.assignments:
+    call    next_arg
+    test    rax, rax
+    jz      .assigned
+    mov     rbx, rax
+.equals:
+    mov     cl, [rax]
+    inc     rax
+    cmp     cl, '='
+    je      .assign
+    test    cl, cl
+    jnz     .equals
+    dec     qword [opt_idx]             ;no "=": this is the command
+    jmp     .assigned
 .assign:
-    cmp     rbx, r14
-    jge     build_env
-    mov     rdi, [r15 + rbx*8]
-    call    has_eq
+    call    remove
+    mov     [r12 + r13*8], rbx
+    inc     r13
+    jmp     .assignments
+
+.assigned:
+    mov     qword [r12 + r13*8], 0
+    mov     [opt_envp], r12
+    test    r15, r15
+    jz      .run
+    mov     eax, SYS_CHDIR
+    mov     rdi, r15
+    syscall
     test    rax, rax
-    jz      .command
-    mov     rcx, [assign_count]
-    mov     [assign_ptrs + rcx*8], rdi
-    inc     rcx
-    mov     [assign_count], rcx
-    inc     rbx
-    jmp     .assign
-.command:
-    mov     [cmd_index], rbx
-
-build_env:
-    xor     r12, r12                    ;new environment length
-    cmp     byte [i_flag], 1
-    je      .add_assigns
-    mov     rbx, rbp                    ;walk the inherited environment
-.copy:
-    mov     rdi, [rbx]
-    test    rdi, rdi
-    je      .add_assigns
-    call    name_in_removal
-    test    rax, rax
-    jnz     .copy_next
-    mov     [new_envp + r12*8], rdi
-    inc     r12
-.copy_next:
-    add     rbx, 8
-    jmp     .copy
-.add_assigns:
-    xor     rcx, rcx
-.aloop:
-    cmp     rcx, [assign_count]
-    jge     .term
-    mov     rdi, [assign_ptrs + rcx*8]
-    mov     [new_envp + r12*8], rdi
-    inc     r12
-    inc     rcx
-    jmp     .aloop
-.term:
-    mov     qword [new_envp + r12*8], 0
-
-    cmp     qword [cmd_index], -1
-    je      print_env
-
-    mov     rbx, [cmd_index]
-    lea     rsi, [r15 + rbx*8]          ;argv for the new image
-    mov     rdi, [rsi]                  ;program name
-    mov     rdx, new_envp
-    call    __path_execve
-    write   STDERR_FILENO, exec_fail_msg, exec_fail_len
-    exit    127
-
-print_env:
-    xor     r12, r12
-.pl:
-    mov     rsi, [new_envp + r12*8]
+    jns     .run
+    mov     rdi, r15
+    call    warn_errno
+    finish  125
+.run:
+    mov     rcx, [opt_idx]
+    cmp     rcx, [opt_argc]
+    jge     .print
+    test    r14d, r14d
+    jz      .nul_command
+    mov     rax, [opt_argv]
+    lea     rdi, [rax + rcx*8]
+    jmp     exec_or_die
+.print:
+    mov     rsi, [r12]
     test    rsi, rsi
-    je      .pdone
-    call    strlen                      ;length -> rbx
-    write   STDOUT_FILENO, rsi, rbx
-    cmp     byte [zero_flag], 1
-    je      .znul
-    write   STDOUT_FILENO, newline, 1
-    jmp     .pnext
-.znul:
-    write   STDOUT_FILENO, nulbyte, 1
-.pnext:
-    inc     r12
-    jmp     .pl
-.pdone:
-    exit    0
+    jz      .done
+    add     r12, 8
+    call    out_str
+    mov     al, r14b
+    call    out_byte
+    jmp     .print
+.done:
+    finish  0
+.nul_command:
+    die     125, "-0 cannot be used with a command"
+.usage:
+    usage   125, "env [-i0] [-u NAME] [-C DIR] [NAME=VALUE...] [COMMAND [ARG...]]"
 
-bad_option:
-    write   STDERR_FILENO, badopt_msg, badopt_len
-    exit    125
-
-; has_eq: rdi -> string; rax = 1 if it contains '='
-has_eq:
-    xor     rcx, rcx
-.l:
-    mov     al, [rdi + rcx]
-    test    al, al
-    je      .no
-    cmp     al, '='
-    je      .yes
-    inc     rcx
-    jmp     .l
-.no:
-    xor     rax, rax
-    ret
-.yes:
-    mov     rax, 1
-    ret
-
-; name_in_removal: rdi -> env entry; rax = 1 if its NAME is in -u list or is
-; overridden by an assignment.
-name_in_removal:
-    xor     rcx, rcx
-.u:
-    cmp     rcx, [u_count]
-    jge     .assigns
-    mov     rsi, [u_names + rcx*8]
-    call    same_name
-    test    rax, rax
-    jnz     .yes
-    inc     rcx
-    jmp     .u
-.assigns:
-    xor     rcx, rcx
-.a:
-    cmp     rcx, [assign_count]
-    jge     .no
-    mov     rsi, [assign_ptrs + rcx*8]
-    call    same_name
-    test    rax, rax
-    jnz     .yes
-    inc     rcx
-    jmp     .a
-.no:
-    xor     rax, rax
-    ret
-.yes:
-    mov     rax, 1
-    ret
-
-; same_name: rdi, rsi -> strings; rax = 1 if the NAME parts (up to '=' or
-; NUL) are equal. Uses r8 so the caller's rcx counter survives.
-same_name:
-    xor     r8, r8
-.l:
-    mov     al, [rdi + r8]
-    mov     dl, [rsi + r8]
-    cmp     al, '='
-    je      .aend
-    test    al, al
-    je      .aend
-    cmp     dl, '='
-    je      .ne
-    test    dl, dl
-    je      .ne
-    cmp     al, dl
-    jne     .ne
+; remove: drop the entries of [r12], r13 whose name is rbx (up to its '=')
+remove:
+    xor     r8d, r8d                    ;reading
+    xor     r9d, r9d                    ;writing
+.next:
+    cmp     r8, r13
+    jae     .out
+    mov     rdi, [r12 + r8*8]
     inc     r8
-    jmp     .l
-.aend:
+    xor     ecx, ecx
+.cmp:
+    mov     al, [rbx + rcx]
+    mov     dl, [rdi + rcx]
+    test    al, al
+    jz      .end
+    cmp     rcx, 0
+    je      .in                         ;a name may start with '='
+    cmp     al, '='
+    je      .end
+.in:
+    cmp     al, dl
+    jne     .keep
+    inc     rcx
+    jmp     .cmp
+.end:
     cmp     dl, '='
-    je      .eq
-    test    dl, dl
-    je      .eq
-.ne:
-    xor     rax, rax
-    ret
-.eq:
-    mov     rax, 1
+    je      .next
+.keep:
+    mov     [r12 + r9*8], rdi
+    inc     r9
+    jmp     .next
+.out:
+    mov     r13, r9
     ret
