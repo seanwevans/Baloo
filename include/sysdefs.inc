@@ -5,6 +5,7 @@
 
 section .bss
     __path_buf resb 4096
+    __path_buf_size equ $ - __path_buf
 
 section .text
 global open_file
@@ -107,28 +108,26 @@ __find_env:
 ;   rdi = program name (NUL-terminated)
 ;   rsi = argv (NULL-terminated) for the new image
 ;   rdx = envp (NULL-terminated)
-;   returns ONLY on failure (every candidate failed); clobbers r8-r15, etc.
+;   returns ONLY on failure, with rax = -errno: -EACCES when some candidate
+;   was found but could not be run, else what the last one failed with.
+;   clobbers r8-r15, etc.
 __path_execve:
     mov r12, rdi
     mov r13, rsi
     mov r14, rdx
-    mov rcx, r12
+    xor rcx, rcx
 .scan_slash:
-    mov al, [rcx]
-    test al, al
-    jz .no_slash
+    mov al, [r12 + rcx]
+    inc rcx
     cmp al, '/'
     je .direct
-    inc rcx
-    jmp .scan_slash
-.direct:
-    mov rdi, r12
-    mov rsi, r13
-    mov rdx, r14
-    mov rax, SYS_EXECVE
-    syscall
-    ret
-.no_slash:
+    test al, al
+    jnz .scan_slash
+    push rbx
+    mov rbx, rcx                        ;name length, NUL included
+    push qword -ENOENT                  ;[rsp] = result so far
+    cmp rcx, 1
+    je .exhausted                       ;an empty name is never found
     mov rdi, __path_prefix
     mov rsi, r14
     call __find_env
@@ -138,55 +137,55 @@ __path_execve:
 .have_path:
     mov r15, rax
 .entry_loop:
-    mov rdi, __path_buf
-    mov r8, r15
-    xor rcx, rcx
-.copy_entry:
-    mov al, [r8]
+    xor rcx, rcx                        ;length of this entry
+.measure:
+    mov al, [r15 + rcx]
     test al, al
-    jz .entry_done
-    cmp al, 58
-    je .entry_done
-    cmp rcx, 4000
-    jae .skip_overflow
-    mov [rdi], al
-    inc rdi
-    inc r8
+    jz .measured
+    cmp al, ':'
+    je .measured
     inc rcx
-    jmp .copy_entry
-.skip_overflow:
-    mov al, [r8]
-    test al, al
-    jz .entry_done
-    cmp al, 58
-    je .entry_done
-    inc r8
-    jmp .skip_overflow
-.entry_done:
-    test rcx, rcx
+    jmp .measure
+.measured:
+    lea rax, [rcx + rbx + 1]
+    cmp rax, __path_buf_size
+    ja .next_entry                      ;longer than any path may be
+    mov rdi, __path_buf
+    mov rsi, r15
+    mov rdx, rcx
+    rep movsb
+    test rdx, rdx                       ;an empty entry is the current directory
     jz .append_name
     mov byte [rdi], '/'
     inc rdi
 .append_name:
-    mov r9, r12
-.copy_name:
-    mov al, [r9]
-    mov [rdi], al
-    test al, al
-    jz .try_exec
-    inc rdi
-    inc r9
-    jmp .copy_name
-.try_exec:
+    mov rsi, r12
+    mov rcx, rbx
+    rep movsb
     mov rdi, __path_buf
     mov rsi, r13
     mov rdx, r14
     mov rax, SYS_EXECVE
     syscall
-    mov al, [r8]
+    cmp qword [rsp], -EACCES
+    je .next_entry
+    mov [rsp], rax
+.next_entry:
+    mov al, [r15]
     test al, al
     jz .exhausted
-    lea r15, [r8 + 1]
+    inc r15
+    cmp al, ':'
+    jne .next_entry
     jmp .entry_loop
 .exhausted:
+    pop rax
+    pop rbx
+    ret
+.direct:
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, r14
+    mov rax, SYS_EXECVE
+    syscall
     ret

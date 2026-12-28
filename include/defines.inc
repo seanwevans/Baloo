@@ -146,6 +146,7 @@
 
     %define EEXIST          17          ;Error number for "File exists"
     %define ENOENT          2           ;Error number for "No such file or directory"
+    %define EACCES          13          ;Error number for "Permission denied"
 
     %define SIGHUP          1           ;Hangup signal number
     %define SIG_IGN         1           ;Ignore handler
