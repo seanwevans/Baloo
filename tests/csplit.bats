@@ -40,7 +40,7 @@ split() {
 @test "csplit — rejects invalid patterns" {
   seq 5 >"$TMP/f"
   local p
-  for p in 0 x /a '/[/' '/\(a\)/'; do
+  for p in 0 x /a '/[/' '/\(a/'; do
     split f "$p"
     assert_failure 1
   done
@@ -51,4 +51,14 @@ split() {
   split -f nodir/x f 2
   assert_failure 1
   assert_output --partial "nodir/x00: No such file or directory"
+}
+
+@test "csplit — groups and back references" {
+  printf '%s\n' one two 'aa bb' 'ab ab' three >"$TMP/f"
+  split f '/^\(.*\) \1$/'
+  assert_success
+  assert_equal "$(cat "$TMP/xx01")" $'ab ab\nthree'
+  split f '/^\(one\|two\)$/1' '/\(b\)\{2\}/'
+  assert_success
+  assert_equal "$(cat "$TMP/xx01")" $'two'
 }
