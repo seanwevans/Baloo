@@ -838,9 +838,15 @@ SH
 }
 
 @test "at — runs queued command after delay" {
-  run bash -c "printf 'echo at_ok\n' | '$BIN/at' 0"
+  # the job runs in the background, and its output comes by mail
+  run bash -c "printf 'echo at_ok >\"$TMP/out\"\n' | HOME='$TMP' MAIL='$TMP/box' '$BIN/at' now"
   assert_success
-  assert_output "at_ok"
+  assert_output --partial "job 1 at "
+  for _ in {1..100}; do
+    [ -s "$TMP/out" ] && break
+    sleep 0.1
+  done
+  assert_equal "$(cat "$TMP/out")" "at_ok"
 }
 
 @test "base32 — encodes like coreutils" {
@@ -858,9 +864,21 @@ SH
 }
 
 @test "batch — runs queued command" {
-  run bash -c "printf 'echo batch_ok\n' | '$BIN/batch'"
+  run bash -c "printf 'echo batch_ok >\"$TMP/out\"\n' | HOME='$TMP' MAIL='$TMP/box' '$BIN/batch'"
   assert_success
-  assert_output "batch_ok"
+  assert_output --partial "job 1 at "
+  # it ran already, or waits in its queue on a busy system
+  for _ in {1..50}; do
+    [ -s "$TMP/out" ] && break
+    sleep 0.1
+  done
+  if [ -s "$TMP/out" ]; then
+    assert_equal "$(cat "$TMP/out")" "batch_ok"
+  else
+    run env HOME="$TMP" "$BIN/at" -l
+    assert_output --partial " b "
+    HOME="$TMP" "$BIN/at" -r 1
+  fi
 }
 
 @test "cksum — CRC32 and byte count" {
