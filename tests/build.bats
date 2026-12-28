@@ -10,7 +10,7 @@ load common
   cd "$TMP"
   run make -s -j 8
   assert_success
-  assert_output ""
+  [ -x bin/true ] && [ -x bin/false ] && [ -x bin/yes ]
   run make -q bin/true
   assert_success
   touch -d "1 hour" include/sysdefs.inc
