@@ -22,6 +22,7 @@
 ; carried here as text: e, l, s, c, a and j come out of running it.
 
     %include "include/sysdefs.inc"
+    %include "include/slurp.inc"
 
     %define SYS_MMAP_ID 9
 
@@ -38,7 +39,6 @@
     %define NUM_CAP 24
     %define NUM_DIG 32
 
-    %define SRCCAP 1048576
     %define OUTCAP 65536
     %define NAMECAP 65536
     %define MAXNAMES 4096
@@ -132,8 +132,6 @@ section .bss
     tmp_base    resq 1
     tmp_top     resq 1
 
-    srcbuf      resb SRCCAP
-    srcused     resq 1
     outbuf      resb OUTCAP
     outlen      resq 1
     nchars      resq 1
@@ -558,6 +556,8 @@ run_file:
     call    read_all_fd
     mov     rbx, rax
     pop     rdi
+    cmp     qword [slurp_err], 0
+    jne     .bad
     mov     rax, SYS_CLOSE
     syscall
     mov     rdi, rbx
@@ -572,31 +572,9 @@ run_file:
 ; read_all_fd: the whole of a descriptor, NUL terminated, kept for as long as
 ; the program runs since function bodies are spans of it.
 read_all_fd:
-    push    rbx
-    push    r12
-    push    r13
-    mov     r12, rdi
-    mov     r13, [srcused]
-    lea     rbx, [srcbuf + r13]
-.chunk:
-    mov     rax, SYS_READ
-    mov     rdi, r12
-    mov     rsi, rbx
-    mov     rdx, 65536
-    syscall
-    test    rax, rax
-    jle     .eof
-    add     rbx, rax
-    jmp     .chunk
-.eof:
-    mov     byte [rbx], 0
-    inc     rbx
-    lea     rax, [srcbuf + r13]
-    sub     rbx, srcbuf
-    mov     [srcused], rbx
-    pop     r13
-    pop     r12
-    pop     rbx
+    mov     qword [slurp_ptr], 0        ;leave the one before where it is
+    call    slurp
+    mov     byte [rax + rdx], 0
     ret
 
 ; ---------------------------------------------------------------------------
