@@ -19,6 +19,9 @@
 ;
 ; Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11. Preserves rbx, rbp, r12-r15.
 
+    %ifndef BALOO_SLURP_INC
+    %define BALOO_SLURP_INC
+
     %define SYS_MREMAP      25
     %define SLURP_PROT      3           ;PROT_READ | PROT_WRITE
     %define SLURP_MAP       0x22        ;MAP_PRIVATE | MAP_ANONYMOUS
@@ -102,3 +105,5 @@ xalloc:
 slurp_oom:
     write   STDERR_FILENO, slurp_nomem, slurp_nomem_len
     exit    1
+
+    %endif
