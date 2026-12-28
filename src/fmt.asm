@@ -7,14 +7,17 @@
 ; blank or whitespace-only lines are emitted as paragraph separators.
 
     %include "include/sysdefs.inc"
-    %include "include/slurp.inc"
+
+    %define PROG "fmt"
+
+    %include "include/util.inc"
+    %include "include/permute.inc"
 
     %define OBUFCAP 65536               ;output is flushed as it fills
 
 section .bss
     obuf        resb OBUFCAP
-    files       resq 256
-    nfiles      resq 1
+    status      resb 1
     inlen       resq 1
     obuf_len    resq 1
     cur_fd      resq 1
@@ -30,87 +33,60 @@ section .bss
     fl_wlen     resq 1
     fl_cnt      resq 1
 
+section .rodata
+    optstring   db "w:", 0
+    dash        db "-", 0
+
 section .text
 global _start
 
 _start:
+    args_init
     mov     qword [width], 75
-    mov     qword [pos], 0
-    mov     qword [level], 0
-    mov     qword [obuf_len], 0
-    mov     qword [nfiles], 0
-
-    mov     r8, [rsp]                   ;argc
-    lea     r9, [rsp + 16]              ;&argv[1]
-    dec     r8
-parse:
-    cmp     r8, 0
-    je      after_parse
-    mov     rdi, [r9]
-    cmp     byte [rdi], '-'
-    jne     .file
-    cmp     byte [rdi + 1], 0
-    je      .file                       ;lone "-" -> stdin
-    cmp     byte [rdi + 1], 'w'
-    jne     .pnext                      ;ignore other options
-    cmp     byte [rdi + 2], 0
-    jne     .wattached
-    add     r9, 8
-    dec     r8
-    mov     rdi, [r9]
-    jmp     .watou
-.wattached:
-    lea     rdi, [rdi + 2]
-.watou:
-    call    atou
-    mov     [width], rax
-    jmp     .pnext
-.file:
-    mov     rcx, [nfiles]
-    mov     [files + rcx*8], rdi
-    inc     qword [nfiles]
-.pnext:
-    add     r9, 8
-    dec     r8
-    jmp     parse
-
-after_parse:
-    xor     r15, r15                    ;bytes of input read
-    cmp     qword [nfiles], 0
-    jne     .files
-    mov     qword [cur_fd], STDIN_FILENO
-    call    read_into
-    jmp     .process
-.files:
-    xor     r14, r14
-.floop:
-    cmp     r14, [nfiles]
-    jge     .process
-    mov     rdi, [files + r14*8]
-    cmp     byte [rdi], '-'
-    jne     .openf
-    cmp     byte [rdi + 1], 0
-    jne     .openf
-    mov     qword [cur_fd], STDIN_FILENO
-    jmp     .readf
-.openf:
-    mov     rax, SYS_OPEN
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
+.options:
+    mov     rdi, optstring
+    call    getopt_any
+    test    al, al
+    jz      .parsed
+    cmp     al, '?'
+    je      .usage
+    mov     rdi, [opt_arg]
+    call    parse_uint
+    jc      .badwidth
     test    rax, rax
-    js      .fnext
+    jle     .badwidth
+    mov     [width], rax
+    jmp     .options
+
+.parsed:
+    xor     r15, r15                    ;bytes of input read
+    call    next_arg
+    test    rax, rax
+    jnz     .file
+    mov     rax, dash
+.file:
+    mov     r14, rax
+    mov     rdi, rax
+    call    open_in
+    jc      .failed
     mov     [cur_fd], rax
-.readf:
-    call    read_into
+    mov     rdi, rax
+    call    slurp_append                ;grows as needed; keeps r12-r15
+    mov     r15, rdx
     mov     rdi, [cur_fd]
-    cmp     rdi, STDIN_FILENO
-    je      .fnext
-    mov     rax, SYS_CLOSE
-    syscall
-.fnext:
-    inc     r14
-    jmp     .floop
+    call    close_in
+    mov     rax, [slurp_err]
+    test    rax, rax
+    jz      .next
+    mov     qword [slurp_err], 0
+    mov     rdi, r14
+    call    warn_errno
+.failed:
+    mov     byte [status], 1
+.next:
+    call    next_arg
+    test    rax, rax
+    jnz     .file
 
 .process:
     mov     [inlen], r15
@@ -152,16 +128,12 @@ after_parse:
     call    append_byte
 .write:
     call    obuf_flush
-    xor     rdi, rdi
-    mov     rax, SYS_EXIT
-    syscall
-
-; read_into: append [cur_fd] to the input buffer; r15 = total bytes read.
-read_into:
-    mov     rdi, [cur_fd]
-    call    slurp_append                ;grows as needed; keeps r12-r15
-    mov     r15, rdx
-    ret
+    movzx   edi, byte [status]
+    jmp     finish_rdi
+.badwidth:
+    die     1, "invalid width"
+.usage:
+    usage   1, "fmt [-w WIDTH] [FILE...]"
 
 ; fmt_line: reflow the line at [fl_ptr]/[fl_len]. Preserves r12/r14.
 fmt_line:
@@ -348,18 +320,9 @@ obuf_flush:
     push    r11
     mov     rsi, obuf
     mov     rdx, [obuf_len]
-.w:
-    test    rdx, rdx
-    jz      .done
-    mov     rax, SYS_WRITE
     mov     rdi, STDOUT_FILENO
-    syscall
-    test    rax, rax
-    jle     .done
-    add     rsi, rax
-    sub     rdx, rax
-    jmp     .w
-.done:
+    call    write_all
+    jc      out_failed
     mov     qword [obuf_len], 0
     pop     r11
     pop     rdi
@@ -367,19 +330,4 @@ obuf_flush:
     pop     rdx
     pop     rcx
     pop     rax
-    ret
-
-; atou: rdi -> unsigned decimal in rax.
-atou:
-    xor     rax, rax
-.l:
-    movzx   rcx, byte [rdi]
-    sub     cl, '0'
-    cmp     cl, 9
-    ja      .done
-    imul    rax, rax, 10
-    add     rax, rcx
-    inc     rdi
-    jmp     .l
-.done:
     ret
