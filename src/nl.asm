@@ -15,7 +15,7 @@
 ;   -w  how wide the number is, 6 by default
 ;
 ; Toybox's -E is accepted, but expressions are always basic ones; see
-; include/bre.inc.
+; include/regex.inc.
 
     %include "include/sysdefs.inc"
 
@@ -25,7 +25,7 @@
     %include "include/permute.inc"
     %include "include/lines.inc"
     %include "include/slurp.inc"
-    %include "include/bre.inc"
+    %include "include/regex.inc"
 
 section .bss
     reader      resb LR_SIZE
@@ -178,7 +178,8 @@ _start:
     call    length
     mov     rsi, rdi
     mov     rdx, rcx
-    call    bre_compile
+    xor     edi, edi
+    call    rx_compile
     jc      .badregex
     mov     [programs + rbx*8], rax
     jmp     .options
@@ -287,7 +288,8 @@ number_line:
     mov     rdi, [programs + r13*8]
     mov     rsi, r14
     mov     rdx, r15
-    call    bre_search
+    xor     ecx, ecx
+    call    rx_search
     jc      .plain
 .numbered:
     call    print_number
