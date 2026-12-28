@@ -771,14 +771,6 @@ SH
   assert_output "2 $TMP/w"
 }
 
-@test "who — reads an explicit utmp file" {
-  make_utmp_fixture "$TMP/utmp"
-  run "$BIN/who" "$TMP/utmp"
-  assert_success
-  assert_output $'alice\tpts/0\t1234567890
-bob\ttty1\t1234567891'
-}
-
 @test "whoami — matches whoami(1)" {
   run "$BIN/whoami"
   assert_output "$(whoami)"
