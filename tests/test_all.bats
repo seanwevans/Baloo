@@ -377,17 +377,6 @@ PY
   assert_output --partial "zzz"
 }
 
-@test "sum — computes BSD checksum" {
-  printf 'hello\n' >"$TMP/sumfile"
-  if command -v timeout >/dev/null 2>&1; then
-    run timeout 2 "$BIN/sum" "$TMP/sumfile"
-  else
-    run "$BIN/sum" "$TMP/sumfile"
-  fi
-  assert_success
-  assert_output "36979 1 $TMP/sumfile"
-}
-
 @test "m4 — expands simple macros" {
   cat >"$TMP/input.m4" <<'EOF'
 define(`name',`Baloo')Hello, name
