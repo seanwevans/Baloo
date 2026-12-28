@@ -15,28 +15,31 @@
 ; matched is replaced.
 
     %include "include/sysdefs.inc"
+    %include "include/slurp.inc"
 
-    %define DIFFCAP (8 * 1024 * 1024)
-    %define SRCCAP (8 * 1024 * 1024)
-    %define OUTCAP (16 * 1024 * 1024)
-    %define MAXLINES 200000
-    %define MAXHUNK 100000
+    %define SYS_MUNMAP 11
     %define NAMECAP 4096
     %define MAXFUZZ 2
     %define MSGCAP 65536
 
 section .bss
-    diffbuf     resb DIFFCAP
-    srcbuf      resb SRCCAP
-    outbuf      resb OUTCAP
-    doff        resq MAXLINES
-    dlen        resq MAXLINES
-    soff        resq MAXLINES
-    slen        resq MAXLINES
-    old_idx     resq MAXHUNK
-    old_del     resb MAXHUNK
-    new_idx     resq MAXHUNK
-    new_add     resb MAXHUNK
+; the buffers are as large as what is read; these point to them
+    diffbuf     resq 1
+    srcbuf      resq 1
+    outbuf      resq 1
+    outcap      resq 1
+    doff        resq 1                  ;for each line of the diff, where it
+    dlen        resq 1                  ;starts and its length without newline
+    soff        resq 1
+    slen        resq 1
+    old_idx     resq 1                  ;the lines of a hunk
+    old_del     resq 1
+    new_idx     resq 1
+    new_add     resq 1
+    diffsize    resq 1
+    srcsize     resq 1
+    srcmap      resq 1                  ;bytes mapped for soff and slen
+    src_nonl    resb 1                  ;1 when the last line has no newline
     oldname     resb NAMECAP
     newname     resb NAMECAP
     target      resb NAMECAP
@@ -78,6 +81,7 @@ section .data
     s_badname   db "patch: bad ", 0
     s_failed    db "patch: hunk failed", 10, 0
     s_nofile    db "patch: cannot open file", 10, 0
+    s_nowrite   db "patch: cannot write file", 10, 0
     s_usage     db "Usage: patch [-pN] [-i DIFF] [--dry-run] [FILE]", 10
     s_usage_len equ $ - s_usage
 
@@ -256,15 +260,38 @@ run:
     jnz     .fromfile
     mov     rdi, s_dash
 .fromfile:
-    mov     rsi, diffbuf
-    mov     rdx, DIFFCAP
-    call    slurp
-    cmp     rax, -1
-    je      .cannot
-    mov     rdi, diffbuf
-    mov     rsi, rax
-    mov     rdx, doff
-    mov     rcx, dlen
+    call    load
+    test    rax, rax
+    js      .cannot
+    mov     [diffbuf], rax
+    mov     [diffsize], rdx
+    mov     qword [slurp_ptr], 0        ;the diff stays where it is
+    mov     rdi, rax
+    mov     rsi, rdx
+    call    count_lines
+    mov     r12, rax
+    lea     rdi, [r12 * 8]
+    call    xalloc
+    mov     [doff], rax
+    lea     rdi, [r12 * 8]
+    call    xalloc
+    mov     [dlen], rax
+    lea     rdi, [r12 * 8]              ;no hunk has more lines than the diff
+    call    xalloc
+    mov     [old_idx], rax
+    lea     rdi, [r12 * 8]
+    call    xalloc
+    mov     [new_idx], rax
+    mov     rdi, r12
+    call    xalloc
+    mov     [old_del], rax
+    mov     rdi, r12
+    call    xalloc
+    mov     [new_add], rax
+    mov     rdi, [diffbuf]
+    mov     rsi, [diffsize]
+    mov     rdx, [doff]
+    mov     rcx, [dlen]
     call    split_lines
     mov     [ndiff], rax
     mov     qword [dcur], 0
@@ -326,9 +353,11 @@ find_header:
 ; line_starts: does diff line rbx begin with the string at rsi? al = 1/0.
 line_starts:
     push    rbx
-    mov     rdi, [doff + rbx * 8]
-    add     rdi, diffbuf
-    mov     rdx, [dlen + rbx * 8]
+    mov     r11, [doff]
+    mov     rdi, [r11 + rbx * 8]
+    add     rdi, [diffbuf]
+    mov     r11, [dlen]
+    mov     rdx, [r11 + rbx * 8]
     xor     rcx, rcx
 .scan:
     mov     al, [rsi + rcx]
@@ -360,9 +389,11 @@ parse_name:
     push    r13
     push    r14
     mov     r12, rdi                    ;destination
-    mov     r13, [doff + rbx * 8]
-    add     r13, diffbuf
-    mov     r14, [dlen + rbx * 8]
+    mov     r11, [doff]
+    mov     r13, [r11 + rbx * 8]
+    add     r13, [diffbuf]
+    mov     r11, [dlen]
+    mov     r14, [r11 + rbx * 8]
     add     r13, 4                      ;past "--- " or "+++ "
     sub     r14, 4
     xor     rcx, rcx                    ;destination length
@@ -508,21 +539,58 @@ apply_file:
     call    copy_str
 .load:
     mov     qword [nsrc], 0
+    mov     qword [srcsize], 0
+    mov     byte [src_nonl], 0
     cmp     byte [creating], 0
     jne     .fresh
     mov     rdi, target
-    mov     rsi, srcbuf
-    mov     rdx, SRCCAP
-    call    slurp
-    cmp     rax, -1
+    call    load
+    cmp     rax, -ENOENT
     je      .fresh
-    mov     rdi, srcbuf
-    mov     rsi, rax
-    mov     rdx, soff
-    mov     rcx, slen
+    test    rax, rax
+    js      .unreadable
+    mov     [srcbuf], rax
+    mov     [srcsize], rdx
+    test    rdx, rdx
+    jz      .fresh
+    cmp     byte [rax + rdx - 1], WHITESPACE_NL
+    setne   [src_nonl]
+    mov     rdi, rax
+    mov     rsi, rdx
+    call    count_lines
+    lea     rbx, [rax * 8]
+    mov     rdi, [soff]
+    call    .unmap
+    mov     rdi, [slen]
+    call    .unmap
+    mov     [srcmap], rbx
+    mov     rdi, rbx
+    call    xalloc
+    mov     [soff], rax
+    mov     rdi, rbx
+    call    xalloc
+    mov     [slen], rax
+    mov     rdi, [srcbuf]
+    mov     rsi, [srcsize]
+    mov     rdx, [soff]
+    mov     rcx, [slen]
     call    split_lines
     mov     [nsrc], rax
 .fresh:
+; nothing is longer than the file and the diff together
+    mov     rbx, [srcsize]
+    add     rbx, [diffsize]
+    add     rbx, 16
+    cmp     rbx, [outcap]
+    jbe     .roomy
+    mov     rdi, [outbuf]
+    mov     rsi, [outcap]
+    call    .unmap_sized
+    mov     rdi, rbx
+    call    xalloc
+    mov     [outbuf], rax
+    mov     [outcap], rbx
+.roomy:
     mov     rsi, s_patching
     call    out_str
     mov     rsi, target
@@ -563,6 +631,21 @@ apply_file:
 .out:
     call    out_flush
     pop     rbx
+    ret
+.unreadable:                            ;its hunks are passed over
+    mov     byte [status], 1
+    mov     rsi, s_nofile
+    call    err_str
+    pop     rbx
+    ret
+.unmap:                                 ;the last file's lines, at rdi
+    mov     rsi, [srcmap]
+.unmap_sized:
+    test    rdi, rdi
+    jz      .unmapped
+    mov     eax, SYS_MUNMAP
+    syscall
+.unmapped:
     ret
 
 ; strip_path: copy the name at rsi to rdi, dropping leading components. With
@@ -638,11 +721,13 @@ next_hunk:
     mov     rbx, [dcur]
     cmp     rbx, [ndiff]
     jge     .done
-    mov     rcx, [dlen + rbx * 8]
+    mov     r11, [dlen]
+    mov     rcx, [r11 + rbx * 8]
     test    rcx, rcx
     jz      .context                    ;a bare empty line is empty context
-    mov     rdi, [doff + rbx * 8]
-    add     rdi, diffbuf
+    mov     r11, [doff]
+    mov     rdi, [r11 + rbx * 8]
+    add     rdi, [diffbuf]
     movzx   eax, byte [rdi]
     cmp     al, WHITESPACE_SPACE
     je      .context
@@ -655,24 +740,32 @@ next_hunk:
     jmp     .done
 .context:
     mov     rax, [nold]
-    mov     [old_idx + rax * 8], rbx
-    mov     byte [old_del + rax], 0
+    mov     r11, [old_idx]
+    mov     [r11 + rax * 8], rbx
+    mov     r11, [old_del]
+    mov     byte [r11 + rax], 0
     inc     qword [nold]
     mov     rax, [nnew]
-    mov     [new_idx + rax * 8], rbx
-    mov     byte [new_add + rax], 0
+    mov     r11, [new_idx]
+    mov     [r11 + rax * 8], rbx
+    mov     r11, [new_add]
+    mov     byte [r11 + rax], 0
     inc     qword [nnew]
     jmp     .step
 .delete:
     mov     rax, [nold]
-    mov     [old_idx + rax * 8], rbx
-    mov     byte [old_del + rax], 1
+    mov     r11, [old_idx]
+    mov     [r11 + rax * 8], rbx
+    mov     r11, [old_del]
+    mov     byte [r11 + rax], 1
     inc     qword [nold]
     jmp     .step
 .insert:
     mov     rax, [nnew]
-    mov     [new_idx + rax * 8], rbx
-    mov     byte [new_add + rax], 1
+    mov     r11, [new_idx]
+    mov     [r11 + rax * 8], rbx
+    mov     r11, [new_add]
+    mov     byte [r11 + rax], 1
     inc     qword [nnew]
 .step:
     inc     qword [dcur]
@@ -692,9 +785,11 @@ next_hunk:
 ; parse_at: read the line numbers out of "@@ -a,b +c,d @@" on line rbx.
 parse_at:
     push    rbx
-    mov     rsi, [doff + rbx * 8]
-    add     rsi, diffbuf
-    mov     rdx, [dlen + rbx * 8]
+    mov     r11, [doff]
+    mov     rsi, [r11 + rbx * 8]
+    add     rsi, [diffbuf]
+    mov     r11, [dlen]
+    mov     rdx, [r11 + rbx * 8]
     xor     rcx, rcx
 .findminus:
     cmp     rcx, rdx
@@ -829,12 +924,14 @@ trim_ok:
 .lead:
     cmp     rcx, [trimlead]
     jae     .tail
-    cmp     byte [old_del + rcx], 0
+    mov     r11, [old_del]
+    cmp     byte [r11 + rcx], 0
     jne     .no
     mov     rax, [nold]
     cmp     rcx, rax
     jae     .no
-    cmp     byte [new_add + rcx], 0
+    mov     r11, [new_add]
+    cmp     byte [r11 + rcx], 0
     jne     .no
     inc     rcx
     jmp     .lead
@@ -848,14 +945,16 @@ trim_ok:
     dec     rax
     cmp     rax, 0
     jl      .no
-    cmp     byte [old_del + rax], 0
+    mov     r11, [old_del]
+    cmp     byte [r11 + rax], 0
     jne     .no
     mov     rax, [nnew]
     sub     rax, rcx
     dec     rax
     cmp     rax, 0
     jl      .no
-    cmp     byte [new_add + rax], 0
+    mov     r11, [new_add]
+    cmp     byte [r11 + rax], 0
     jne     .no
     inc     rcx
     jmp     .tailscan
@@ -916,8 +1015,6 @@ search_match:
     jg      .no                         ;both directions exhausted
 .grow:
     inc     rbx
-    cmp     rbx, MAXLINES
-    ja      .no
     jmp     .probe
 .hit:
     mov     al, 1
@@ -954,7 +1051,8 @@ try_at:
 .line:
     cmp     rbx, r13
     jge     .yes
-    mov     rax, [old_idx + rbx * 8]
+    mov     r11, [old_idx]
+    mov     rax, [r11 + rbx * 8]
     lea     rdi, [r12 + r14]
     call    line_matches
     test    al, al
@@ -984,17 +1082,21 @@ line_matches:
     mov     rbx, rdi
     cmp     rbx, [nsrc]
     jae     .no
-    mov     rsi, [doff + rax * 8]
-    add     rsi, diffbuf
-    mov     rdx, [dlen + rax * 8]
+    mov     r11, [doff]
+    mov     rsi, [r11 + rax * 8]
+    add     rsi, [diffbuf]
+    mov     r11, [dlen]
+    mov     rdx, [r11 + rax * 8]
     test    rdx, rdx
     jz      .content
     inc     rsi                         ;drop the leading marker
     dec     rdx
 .content:
-    mov     rdi, [soff + rbx * 8]
-    add     rdi, srcbuf
-    mov     rcx, [slen + rbx * 8]
+    mov     r11, [soff]
+    mov     rdi, [r11 + rbx * 8]
+    add     rdi, [srcbuf]
+    mov     r11, [slen]
+    mov     rcx, [r11 + rbx * 8]
     cmp     rcx, rdx
     jne     .no
     xor     r8, r8
@@ -1037,7 +1139,8 @@ splice_hunk:
 .newline:
     cmp     rbx, r12
     jge     .advance
-    mov     rax, [new_idx + rbx * 8]
+    mov     r11, [new_idx]
+    mov     rax, [r11 + rbx * 8]
     call    emit_diff_line
     inc     rbx
     jmp     .newline
@@ -1055,58 +1158,71 @@ splice_hunk:
 emit_src_line:
     push    rbx
     mov     rbx, rdi
-    mov     rsi, [soff + rbx * 8]
-    add     rsi, srcbuf
-    mov     rdx, [slen + rbx * 8]
+    mov     r11, [soff]
+    mov     rsi, [r11 + rbx * 8]
+    add     rsi, [srcbuf]
+    mov     r11, [slen]
+    mov     rdx, [r11 + rbx * 8]
     call    put_bytes
+    inc     rbx
+    cmp     rbx, [nsrc]
+    jb      .newline
+    cmp     byte [src_nonl], 0
+    jne     .out
+.newline:
     mov     al, WHITESPACE_NL
     call    put_char
+.out:
     pop     rbx
     ret
 
-; emit_diff_line: append diff line rax without its marker, with a newline.
+; emit_diff_line: append diff line rax without its marker, with a newline
+; unless "\ No newline at end of file" follows it.
 emit_diff_line:
-    mov     rsi, [doff + rax * 8]
-    add     rsi, diffbuf
-    mov     rdx, [dlen + rax * 8]
+    push    rbx
+    mov     rbx, rax
+    mov     r11, [doff]
+    mov     rsi, [r11 + rax * 8]
+    add     rsi, [diffbuf]
+    mov     r11, [dlen]
+    mov     rdx, [r11 + rax * 8]
     test    rdx, rdx
-    jz      .newline
+    jz      .bytes
     inc     rsi
     dec     rdx
-.newline:
+.bytes:
     call    put_bytes
+    inc     rbx
+    cmp     rbx, [ndiff]
+    jae     .newline
+    mov     r11, [dlen]
+    cmp     qword [r11 + rbx * 8], 0
+    je      .newline
+    mov     r11, [doff]
+    mov     rsi, [r11 + rbx * 8]
+    add     rsi, [diffbuf]
+    cmp     byte [rsi], '\'
+    je      .out
+.newline:
     mov     al, WHITESPACE_NL
-    jmp     put_char
+    call    put_char
+.out:
+    pop     rbx
+    ret
 
 put_char:
-    push    rcx
     mov     rcx, [outlen]
-    cmp     rcx, OUTCAP - 1
-    jae     .out
-    mov     [outbuf + rcx], al
+    mov     rdi, [outbuf]
+    mov     [rdi + rcx], al
     inc     qword [outlen]
-.out:
-    pop     rcx
     ret
 
 put_bytes:
-    push    rbx
-    push    r12
-    push    r13
-    mov     r12, rsi
-    mov     r13, rdx
-    xor     rbx, rbx
-.copy:
-    cmp     rbx, r13
-    jae     .out
-    mov     al, [r12 + rbx]
-    call    put_char
-    inc     rbx
-    jmp     .copy
-.out:
-    pop     r13
-    pop     r12
-    pop     rbx
+    mov     rdi, [outbuf]
+    add     rdi, [outlen]
+    add     [outlen], rdx
+    mov     rcx, rdx
+    rep     movsb
     ret
 
 ; write_target: replace the file with what was built.
@@ -1119,7 +1235,7 @@ write_target:
     test    rax, rax
     js      .fail
     mov     r8, rax
-    mov     rsi, outbuf
+    mov     rsi, [outbuf]
     mov     rdx, [outlen]
 .write:
     test    rdx, rdx
@@ -1128,7 +1244,7 @@ write_target:
     mov     rdi, r8
     syscall
     test    rax, rax
-    jle     .close
+    jle     .lost
     add     rsi, rax
     sub     rdx, rax
     jmp     .write
@@ -1137,6 +1253,13 @@ write_target:
     mov     rdi, r8
     syscall
     ret
+.lost:
+    mov     rax, SYS_CLOSE
+    mov     rdi, r8
+    syscall
+    mov     byte [status], 1
+    mov     rsi, s_nowrite
+    jmp     err_str
 .fail:
     mov     byte [status], 1
     mov     rsi, s_nofile
@@ -1145,62 +1268,56 @@ write_target:
 ; ---------------------------------------------------------------------------
 ; Loading and small helpers.
 ; ---------------------------------------------------------------------------
-; slurp: read the file named by rdi into rsi, at most rdx bytes. "-" reads
-; standard input. rax is the byte count, or -1 when it could not be opened.
-slurp:
-    push    rbx
-    push    r12
+; load: read the file named by rdi. "-" is standard input. rax is where it is
+; and rdx its length, or rax is a negative errno.
+load:
     push    r13
-    push    r14
-    mov     r12, rsi
-    mov     r14, rdx
+    xor     r13d, r13d
     cmp     byte [rdi], '-'
     jne     .open
     cmp     byte [rdi + 1], 0
-    jne     .open
-    mov     r13, STDIN_FILENO
-    jmp     .read
+    je      .read
 .open:
     mov     rax, SYS_OPEN
     mov     rsi, O_RDONLY
     xor     rdx, rdx
     syscall
     test    rax, rax
-    js      .fail
+    js      .out
     mov     r13, rax
 .read:
-    xor     rbx, rbx
-.chunk:
-    mov     rdx, r14
-    sub     rdx, rbx
-    jle     .close
-    mov     rax, SYS_READ
     mov     rdi, r13
-    lea     rsi, [r12 + rbx]
-    syscall
-    test    rax, rax
-    jle     .close
-    add     rbx, rax
-    jmp     .chunk
-.close:
-    cmp     r13, STDIN_FILENO
-    je      .done
+    call    slurp
+    test    r13, r13
+    jz      .closed
     mov     rax, SYS_CLOSE
     mov     rdi, r13
     syscall
-.done:
-    mov     rax, rbx
-    pop     r14
+.closed:
+    mov     rax, [slurp_err]
+    test    rax, rax
+    js      .out
+    mov     rax, [slurp_ptr]
+    mov     rdx, [slurp_len]
+.out:
     pop     r13
-    pop     r12
-    pop     rbx
     ret
-.fail:
-    mov     rax, -1
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
+
+; count_lines: rax = the number of lines in the rsi bytes at rdi, at most one
+; more than there are
+count_lines:
+    mov     eax, 1
+    add     rsi, rdi
+.byte:
+    cmp     rdi, rsi
+    jae     .out
+    cmp     byte [rdi], WHITESPACE_NL
+    jne     .next
+    inc     rax
+.next:
+    inc     rdi
+    jmp     .byte
+.out:
     ret
 
 ; split_lines: index the rsi bytes at rdi into the offset and length arrays
@@ -1219,8 +1336,6 @@ split_lines:
     xor     r9, r9
 .line:
     cmp     rbx, r13
-    jae     .done
-    cmp     r9, MAXLINES
     jae     .done
     mov     [r14 + r9 * 8], rbx
     mov     rcx, rbx
