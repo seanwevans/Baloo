@@ -1,356 +1,345 @@
-; src/du.asm -- du(1): summarize disk usage (in 1K blocks).
-; Usage: du [-ksLHa] [FILE...]
+; src/du.asm -- du(1): show how much space files take.
+; Usage: du [-achkx] [-s | -d DEPTH] [-H | -L | -P] [FILE...]
+;   -a  a line for every file, not just for directories
+;   -s  one line for each FILE (default "."), like -d 0
+;   -d  no lines for what is more than DEPTH levels below FILE
+;   -c  a total at the end
+;   -h  sizes like 1.5M instead of in units of 1024 bytes, which -k asks for
+;   -x  stay on the file system FILE is on
+;   -H  follow links given as FILE, -L all links, -P none (default)
 ;
-; Each directory's cumulative allocation (its own blocks plus every child) is
-; printed post-order; -s prints only the operands, -a also prints files.
-; Symlinks are counted but not followed unless -L (or -H for operands); -L
-; guards against cycles by remembering visited directories.
+; A file with several names is counted once.
 
     %include "include/sysdefs.inc"
 
-    %define SYS_LSTAT 6
-    %define S_IFMT  0xF000
-    %define S_IFDIR 0x4000
-    %define MAXDEPTH 64
+    %define PROG "du"
+
+    %include "include/util.inc"
+    %include "include/walk.inc"
+
+    %define ST_NLINK 16
+    %define ST_BLOCKS 64
+    %define SEEN_START 8192
 
 section .bss
-    path        resb 8192
-    stat_buf    resb 160
-    numbuf      resb 32
-    dentbuf     resb (MAXDEPTH * 32768)
-    d_plen      resq MAXDEPTH
-    d_fd        resq MAXDEPTH
-    d_blocks    resq MAXDEPTH
-    d_off       resq MAXDEPTH
-    d_dcnt      resq MAXDEPTH
-    d_dbuf      resq MAXDEPTH
-    d_isdir     resq MAXDEPTH
-    vis_dev     resq 1024
-    vis_ino     resq 1024
-    nvis        resq 1
-    operands    resq 256
-    nops        resq 1
-    s_flag      resb 1
-    l_flag      resb 1
-    h_flag      resb 1
-    a_flag      resb 1
+    blocks      resq WALK_DEPTH_CAP + 1 ;so far, for the directory at each depth
+    total       resq 1
+    max_depth   resq 1
+    device      resq 1
+    seen        resq 1                  ;hash table of device and inode
+    seen_cap    resq 1
+    seen_count  resq 1
+    follow      resd 1
+    opt_a       resb 1
+    opt_c       resb 1
+    opt_h       resb 1
+    opt_s       resb 1
+    opt_x       resb 1
 
-section .data
+section .rodata
+    optstring   db "HLPacd:hksx", 0
     dot         db ".", 0
-    tab         db 9
-    nl          db WHITESPACE_NL
+    m_total     db "total", 10, 0
+    units       db "KMGTPE"
 
 section .text
 global _start
 
 _start:
-    mov     byte [s_flag], 0
-    mov     byte [l_flag], 0
-    mov     byte [h_flag], 0
-    mov     byte [a_flag], 0
-    mov     qword [nops], 0
-    mov     qword [nvis], 0
-
-    mov     r12, [rsp]                  ;argc
-    lea     r13, [rsp + 16]             ;&argv[1]
-    dec     r12
-parse:
-    cmp     r12, 0
-    je      after_parse
-    mov     rdi, [r13]
-    cmp     byte [rdi], '-'
-    jne     .op
-    cmp     byte [rdi + 1], 0
-    je      .op
-    lea     rsi, [rdi + 1]
-.oc:
-    movzx   eax, byte [rsi]
+    args_init
+    mov     qword [max_depth], -1
+.options:
+    mov     rdi, optstring
+    call    getopt
     test    al, al
-    jz      .nextarg
-    cmp     al, 's'
-    je      .ss
-    cmp     al, 'L'
-    je      .sl
-    cmp     al, 'H'
-    je      .sh
+    jz      .parsed
+    mov     rcx, opt_a
     cmp     al, 'a'
-    je      .sa
-    inc     rsi                         ;ignore -k and others
-    jmp     .oc
-.ss:
-    mov     byte [s_flag], 1
-    inc     rsi
-    jmp     .oc
-.sl:
-    mov     byte [l_flag], 1            ;-L follows all; last of -L/-H wins
-    mov     byte [h_flag], 0
-    inc     rsi
-    jmp     .oc
-.sh:
-    mov     byte [h_flag], 1
-    mov     byte [l_flag], 0
-    inc     rsi
-    jmp     .oc
-.sa:
-    mov     byte [a_flag], 1
-    inc     rsi
-    jmp     .oc
-.op:
-    mov     rcx, [nops]
-    mov     [operands + rcx*8], rdi
-    inc     qword [nops]
-.nextarg:
-    add     r13, 8
-    dec     r12
-    jmp     parse
-
-after_parse:
-    cmp     qword [nops], 0
-    jne     .loop
-    mov     qword [operands], dot       ;default operand is "."
-    mov     qword [nops], 1
-.loop:
-    xor     r14, r14
-.each:
-    cmp     r14, [nops]
-    jge     .done
-    mov     rsi, [operands + r14*8]
-    mov     rdi, path
-    call    strcpy_c
-    xor     rdi, rdi                    ;depth 0
-    mov     rsi, 1                      ;command-line operand
-    call    du_walk
-    inc     r14
-    jmp     .each
-.done:
-    xor     rdi, rdi
-    mov     rax, SYS_EXIT
-    syscall
-
-; du_walk: rdi = depth, rsi = cmdline flag -> rax = accumulated 512B blocks.
-; Per-frame state lives in the d_* arrays indexed by depth, so only r15 (the
-; depth) must survive the recursive call.
-du_walk:
-    push    r15
-    mov     r15, rdi
-;choose stat vs lstat
-    cmp     byte [l_flag], 1
+    je      .flag
+    mov     rcx, opt_c
+    cmp     al, 'c'
+    je      .flag
+    mov     rcx, opt_h
+    cmp     al, 'h'
+    je      .flag
+    mov     rcx, opt_s
+    cmp     al, 's'
+    je      .flag
+    mov     rcx, opt_x
+    cmp     al, 'x'
+    je      .flag
+    cmp     al, 'k'
+    je      .kilo
+    cmp     al, 'd'
+    je      .depth
+    mov     ecx, WALK_OPERAND
+    cmp     al, 'H'
     je      .follow
-    cmp     byte [h_flag], 1
-    jne     .lstat
-    test    rsi, rsi
-    jz      .lstat
+    mov     ecx, WALK_ALL
+    cmp     al, 'L'
+    je      .follow
+    xor     ecx, ecx
+    cmp     al, 'P'
+    jne     .usage
 .follow:
-    mov     rax, SYS_STAT
-    jmp     .dostat
-.lstat:
-    mov     rax, SYS_LSTAT
-.dostat:
-    mov     rdi, path
-    mov     rsi, stat_buf
-    syscall
+    mov     [follow], ecx
+    jmp     .options
+.flag:
+    mov     byte [rcx], 1
+    jmp     .options
+.kilo:
+    mov     byte [opt_h], 0
+    jmp     .options
+.depth:
+    mov     rdi, [opt_arg]
+    call    parse_uint
+    jc      .baddepth
+    mov     [max_depth], rax
+    jmp     .options
+
+.parsed:
+    cmp     byte [opt_s], 0
+    je      .start
+    cmp     byte [opt_a], 0
+    jne     .conflict
+    cmp     qword [max_depth], 0
+    jg      .conflict
+    mov     qword [max_depth], 0
+.start:
+    mov     edi, SEEN_START * 16
+    call    xalloc
+    mov     [seen], rax
+    mov     qword [seen_cap], SEEN_START
+    mov     qword [walk_pre], visit
+    mov     qword [walk_post], leave_dir
+    or      dword [follow], WALK_RECURSE
+    call    next_arg
     test    rax, rax
-    js      .zero
-    mov     rax, [stat_buf + 64]        ;st_blocks
-    mov     [d_blocks + r15*8], rax
-    mov     qword [d_isdir + r15*8], 0
-    mov     ax, [stat_buf + 24]
-    and     ax, S_IFMT
-    cmp     ax, S_IFDIR
-    jne     .print
-    mov     qword [d_isdir + r15*8], 1
-;cycle guard when following symlinks
-    cmp     byte [l_flag], 1
-    jne     .recurse
-    call    seen_dir
-    test    rax, rax
-    jz      .recurse
-    mov     qword [d_blocks + r15*8], 0 ;already counted elsewhere
-    jmp     .ret
-.recurse:
-    mov     rdi, path
-    call    strlen_c
-    mov     [d_plen + r15*8], rax
-    mov     rax, SYS_OPEN
-    mov     rdi, path
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
-    test    rax, rax
-    js      .print
-    mov     [d_fd + r15*8], rax
-.readmore:
-    mov     rax, r15
-    imul    rax, rax, 32768
-    add     rax, dentbuf
-    mov     [d_dbuf + r15*8], rax
-    mov     rax, SYS_GETDENTS64
-    mov     rdi, [d_fd + r15*8]
-    mov     rsi, [d_dbuf + r15*8]
-    mov     rdx, 32768
-    syscall
-    test    rax, rax
-    jle     .closedir
-    mov     [d_dcnt + r15*8], rax
-    mov     qword [d_off + r15*8], 0
-.entry:
-    mov     rax, [d_off + r15*8]
-    cmp     rax, [d_dcnt + r15*8]
-    jge     .readmore
-    mov     rsi, [d_dbuf + r15*8]
-    add     rsi, rax
-    lea     rdi, [rsi + 19]             ;d_name
-    cmp     byte [rdi], '.'
-    jne     .proc
-    cmp     byte [rdi + 1], 0
-    je      .skip
-    cmp     byte [rdi + 1], '.'
-    jne     .proc
-    cmp     byte [rdi + 2], 0
-    je      .skip
-.proc:
-    mov     rcx, [d_plen + r15*8]
-    mov     byte [path + rcx], '/'
-    inc     rcx
-.cpn:
-    mov     al, [rdi]
-    mov     [path + rcx], al
-    test    al, al
-    jz      .cpndone
-    inc     rdi
-    inc     rcx
-    jmp     .cpn
-.cpndone:
-    lea     rdi, [r15 + 1]
-    xor     rsi, rsi
-    call    du_walk
-    add     [d_blocks + r15*8], rax
-    mov     rcx, [d_plen + r15*8]
-    mov     byte [path + rcx], 0
-.skip:
-    mov     rsi, [d_dbuf + r15*8]
-    add     rsi, [d_off + r15*8]
-    movzx   eax, word [rsi + 16]        ;d_reclen
-    add     [d_off + r15*8], rax
-    jmp     .entry
-.closedir:
-    mov     rax, SYS_CLOSE
-    mov     rdi, [d_fd + r15*8]
-    syscall
-.print:
-;print if depth==0, or (!s and (dir or -a))
-    test    r15, r15
-    jz      .doprint
-    cmp     byte [s_flag], 1
-    je      .ret
-    cmp     qword [d_isdir + r15*8], 1
-    je      .doprint
-    cmp     byte [a_flag], 1
-    je      .doprint
-    jmp     .ret
-.doprint:
-    mov     rax, [d_blocks + r15*8]
-    inc     rax
-    shr     rax, 1                      ;blocks -> 1K units (round up)
+    jnz     .file
+    mov     rax, dot
+.file:
+    mov     qword [blocks], 0
     mov     rdi, rax
-    call    put_dec
-    write   STDOUT_FILENO, tab, 1
-    mov     rsi, path
-    call    put_cstr
-    write   STDOUT_FILENO, nl, 1
-.ret:
-    mov     rax, [d_blocks + r15*8]
-    pop     r15
-    ret
-.zero:
-    xor     rax, rax
-    pop     r15
-    ret
-
-; seen_dir: rax = 1 if the current stat_buf dir was visited; records it if not.
-seen_dir:
-    mov     r8, [stat_buf + 0]          ;dev
-    mov     r9, [stat_buf + 8]          ;ino
-    xor     rcx, rcx
-.l:
-    cmp     rcx, [nvis]
-    jge     .add
-    cmp     r8, [vis_dev + rcx*8]
-    jne     .n
-    cmp     r9, [vis_ino + rcx*8]
-    jne     .n
-    mov     rax, 1
-    ret
-.n:
-    inc     rcx
-    jmp     .l
-.add:
-    mov     rcx, [nvis]
-    cmp     rcx, 1024
-    jge     .full
-    mov     [vis_dev + rcx*8], r8
-    mov     [vis_ino + rcx*8], r9
-    inc     qword [nvis]
-.full:
-    xor     rax, rax
-    ret
-
-; put_dec: rdi -> decimal on stdout.
-put_dec:
-    mov     rax, rdi
-    lea     rcx, [numbuf + 31]
-    mov     r8, 10
-    xor     r9, r9
-.d:
-    xor     rdx, rdx
-    div     r8
-    add     dl, '0'
-    dec     rcx
-    mov     [rcx], dl
-    inc     r9
+    mov     esi, [follow]
+    call    walk
+    mov     rax, [blocks]
+    add     [total], rax
+    call    next_arg
     test    rax, rax
-    jnz     .d
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    mov     rsi, rcx
-    mov     rdx, r9
-    syscall
-    ret
-
-; put_cstr: rsi -> stdout (NUL-terminated).
-put_cstr:
-    xor     rdx, rdx
-.l:
-    cmp     byte [rsi + rdx], 0
-    je      .w
-    inc     rdx
-    jmp     .l
-.w:
-    mov     rax, SYS_WRITE
-    mov     rdi, STDOUT_FILENO
-    syscall
-    ret
-
-; strcpy_c: rsi -> rdi, NUL-terminated; rax = length.
-strcpy_c:
-    xor     rax, rax
-.l:
-    mov     cl, [rsi + rax]
-    mov     [rdi + rax], cl
-    test    cl, cl
-    jz      .done
-    inc     rax
-    jmp     .l
-.done:
-    ret
-
-; strlen_c: rdi -> rax length.
-strlen_c:
-    xor     rax, rax
-.l:
-    cmp     byte [rdi + rax], 0
+    jnz     .file
+    cmp     byte [opt_c], 0
     je      .done
-    inc     rax
-    jmp     .l
+    mov     rax, [total]
+    call    put_size
+    mov     rsi, m_total
+    call    out_str
 .done:
+    movzx   edi, byte [walk_failed]
+    jmp     finish_rdi
+.baddepth:
+    die     1, "invalid depth"
+.conflict:
+    die     1, "-s cannot be combined with -a or -d"
+.usage:
+    usage   1, "du [-achkx] [-s | -d DEPTH] [-H | -L | -P] [FILE...]"
+
+; [blocks + d*8] collects what is in the directory at depth d-1, and once that
+; is complete, is added to its own [blocks] entry. So a file at depth d counts
+; toward entry d, and entry 0 is the sum for the operand.
+visit:
+    push    rbx
+    push    r12
+    mov     rbx, rsi
+    mov     r12d, edx
+    test    edx, edx
+    jnz     .below
+    mov     rax, [rbx + ST_DEV]
+    mov     [device], rax
+.below:
+    cmp     byte [opt_x], 0
+    je      .device
+    mov     rax, [rbx + ST_DEV]
+    cmp     rax, [device]
+    jne     .skip
+.device:
+    mov     eax, [rbx + ST_MODE]
+    and     eax, S_IFMT
+    cmp     eax, S_IFDIR
+    je      .shared
+    cmp     qword [rbx + ST_NLINK], 1
+    jbe     .count
+.shared:
+    call    already_seen
+    je      .skip
+.count:
+    mov     rax, [rbx + ST_BLOCKS]
+    mov     ecx, [rbx + ST_MODE]
+    and     ecx, S_IFMT
+    cmp     ecx, S_IFDIR
+    je      .directory
+    add     [blocks + r12*8], rax
+    test    r12d, r12d
+    jz      .show
+    cmp     byte [opt_a], 0
+    je      .out
+.show:
+    mov     edx, r12d
+    call    show
+.out:
+    clc
+    pop     r12
+    pop     rbx
+    ret
+.directory:
+    mov     [blocks + r12*8 + 8], rax
+    jmp     .out
+.skip:
+    stc
+    pop     r12
+    pop     rbx
+    ret
+
+leave_dir:
+    mov     rax, [blocks + rdx*8 + 8]
+    add     [blocks + rdx*8], rax
+; show: print the size rax for walk_path, unless depth edx is too deep
+show:
+    mov     edx, edx
+    cmp     rdx, [max_depth]
+    ja      .out
+    call    put_size
+    mov     rsi, walk_path
+    call    out_str
+    mov     al, 10
+    jmp     out_byte
+.out:
+    ret
+
+; put_size: print rax, in blocks of 512 bytes, and a tab
+put_size:
+    cmp     byte [opt_h], 0
+    jne     .human
+    inc     rax
+    shr     rax, 1
+    call    out_uint
+    jmp     .tab
+.human:
+    push    rbx
+    xor     ebx, ebx                    ;index of the unit
+    shl     rax, 9
+    cmp     rax, 1024
+    jb      .bytes
+    xor     ecx, ecx                    ;shift for the unit
+.unit:
+    add     ecx, 10
+    inc     ebx
+    mov     rdx, rax
+    shr     rdx, cl
+    cmp     rdx, 1024
+    jae     .unit
+    lea     rdx, [rax + rax*4]          ;rounded up, as sizes are
+    add     rdx, rdx
+    mov     r8d, 1
+    shl     r8, cl
+    dec     r8
+    add     rdx, r8
+    shr     rdx, cl
+    cmp     rdx, 100
+    jb      .tenths
+    add     rax, r8
+    shr     rax, cl
+    cmp     rax, 1024
+    jb      .bytes
+    mov     edx, 10
+    inc     ebx
+.tenths:
+    mov     eax, edx
+    xor     edx, edx
+    mov     ecx, 10
+    div     ecx
+    push    rdx
+    call    out_uint
+    mov     al, '.'
+    call    out_byte
+    pop     rax
+.bytes:
+    call    out_uint
+    test    ebx, ebx
+    jz      .suffixed
+    mov     al, [units + rbx - 1]
+    call    out_byte
+.suffixed:
+    pop     rbx
+.tab:
+    mov     al, 9
+    jmp     out_byte
+
+; already_seen: look the file with the stat rbx up, and remember it. ZF set
+; when it was there.
+already_seen:
+    mov     rax, [seen_count]
+    add     rax, rax
+    cmp     rax, [seen_cap]
+    jb      .room
+    call    .grow
+.room:
+    mov     r8, [rbx + ST_INO]
+    mov     r9, [rbx + ST_DEV]
+    call    .find
+    je      .out
+    mov     [rdi], r8
+    mov     [rdi + 8], r9
+    inc     qword [seen_count]
+    or      eax, 1
+.out:
+    ret
+.find:                                  ;r8, r9 -> rdi = its slot; ZF if used
+    mov     rdi, r8
+    mov     rax, 0x9E3779B97F4A7C15
+    imul    rdi, rax
+    add     rdi, r9
+    shr     rdi, 20
+.probe:
+    mov     rax, [seen_cap]
+    dec     rax
+    and     rdi, rax
+    mov     rdx, rdi
+    shl     rdi, 4
+    add     rdi, [seen]
+    cmp     qword [rdi], 0
+    je      .free
+    cmp     [rdi], r8
+    jne     .taken
+    cmp     [rdi + 8], r9
+    je      .out
+.taken:
+    lea     rdi, [rdx + 1]
+    jmp     .probe
+.free:
+    or      eax, 1
+    ret
+.grow:
+    push    r12
+    push    r13
+    mov     r12, [seen]
+    mov     r13, [seen_cap]
+    mov     rdi, r13
+    shl     rdi, 5
+    call    xalloc
+    mov     [seen], rax
+    shl     qword [seen_cap], 1
+.move:
+    mov     r8, [r12]
+    test    r8, r8
+    jz      .next
+    mov     r9, [r12 + 8]
+    call    .find
+    mov     [rdi], r8
+    mov     [rdi + 8], r9
+.next:
+    add     r12, 16
+    dec     r13
+    jnz     .move
+    pop     r13
+    pop     r12
     ret
