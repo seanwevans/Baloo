@@ -7,7 +7,8 @@
 ;   -d      YYYY-MM-DD, YYYY-MM-DDThh:mm[:SS[.FRACTION]] with an optional Z, a
 ;           space instead of the T, or @SECONDS[.FRACTION] since 1970
 ;
-; FILE can be "-" for standard output. Dates are in UTC, whatever TZ says.
+; FILE can be "-" for standard output. Dates are in
+; the local time zone, as TZ says, but for one with a Z, which is in UTC.
 
     %include "include/sysdefs.inc"
 
@@ -15,6 +16,7 @@
 
     %include "include/util.inc"
     %include "include/permute.inc"
+    %include "include/timezone.inc"
 
     %define UTIME_NOW 0x3FFFFFFF
     %define UTIME_OMIT 0x3FFFFFFE
@@ -33,6 +35,7 @@ section .bss
     minute      resq 1
     second      resq 1
     fraction    resq 1
+    is_utc      resb 1                  ;there is a Z
     opt_a       resb 1
     opt_c       resb 1
     opt_h       resb 1
@@ -48,6 +51,8 @@ global _start
 
 _start:
     args_init
+    mov     rdi, [opt_envp]
+    call    tz_init
     mov     qword [times_new + 8], UTIME_NOW
     mov     qword [times_new + 24], UTIME_NOW
 .options:
@@ -323,6 +328,7 @@ parse_date:
     jz      to_epoch
     cmp     al, 'Z'
     jne     .bad
+    mov     byte [is_utc], 1
     cmp     byte [rsi], 0
     je      to_epoch
 .bad:
@@ -474,6 +480,13 @@ to_epoch:
     add     rax, [minute]
     imul    rax, 60
     add     rax, [second]
+    cmp     byte [is_utc], 0
+    jne     .exact
+    mov     rdi, rax
+    call    civil_from_epoch            ;so that 60 seconds are right too
+    call    local_epoch
+.exact:
+    mov     byte [is_utc], 0
     mov     rdx, [fraction]
     clc
     ret
@@ -486,21 +499,7 @@ this_year:
     mov     eax, SYS_TIME
     xor     edi, edi
     syscall
-    xor     edx, edx
-    mov     ecx, 86400
-    div     rcx
-    mov     r8d, 1970
-.year:
-    mov     ecx, 365
-    test    r8b, 3                      ;good until 2100
-    jnz     .days
-    inc     ecx
-.days:
-    cmp     rax, rcx
-    jb      .out
-    sub     rax, rcx
-    inc     r8d
-    jmp     .year
-.out:
-    mov     eax, r8d
+    mov     rdi, rax
+    call    local_time
+    mov     rax, [cv_year]
     ret
