@@ -28,3 +28,12 @@ load common
   run "$BIN/nl" -b q /dev/null
   assert_failure 1
 }
+
+@test "nl — groups and back references" {
+  run "$BIN/nl" -w1 -s: -b 'p^\(.\)\(.\)\2\1$' <<<$'abba\nabab\nxxxx'
+  assert_output $'1:abba\n  abab\n2:xxxx'
+  run "$BIN/nl" -w1 -s: -b 'p^\(ab\|c\)\{2\}$' <<<$'abc\nab\ncab'
+  assert_output $'1:abc\n  ab\n2:cab'
+  run "$BIN/nl" -b 'p\(a' </dev/null
+  assert_failure 1
+}
