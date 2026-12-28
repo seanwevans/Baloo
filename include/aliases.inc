@@ -9,10 +9,14 @@
 ;   drop_alias     rax, rcx from find_alias: take the line out
 ;   save_aliases   write what is there now, by way of a temporary file
 ;
-; Failures are reported and exit 1.
+; Failures are reported and exit 1. hash keeps the places of programs in the same
+; way: with AL_FILE defined, that is the name of the file.
 
     %define SYS_GETPID 39
     %define AL_PATH_CAP 4096
+    %ifndef AL_FILE
+    %define AL_FILE "/.baloo_aliases"
+    %endif
 
 section .bss
     al_text     resq 1
@@ -22,7 +26,7 @@ section .bss
 
 section .rodata
     al_home     db "HOME=", 0
-    al_name     db "/.baloo_aliases", 0
+    al_name     db AL_FILE, 0
     al_name_len equ $ - al_name
 
 section .text
