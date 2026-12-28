@@ -1,27 +1,19 @@
-; src/sha224sum.asm -- compute a SHA-224 digest, coreutils output format.
-; Usage: sha224sum [FILE]   (reads stdin when no FILE is given)
+; src/sha224sum.asm -- sha224sum(1): print or (-c) verify SHA-224 digests.
+; The digest is computed in-process; include/digest.inc has the command line.
 
     %include "include/sysdefs.inc"
 
-    %define RBUF_SIZE 65536
+    %define PROG "sha224sum"
+    %define DG_LEN 28
+    %define DG_BLOCK 64
+
+    %include "include/digest.inc"
 
 section .bss
-    H        resd 8                     ;running hash state
-    W        resd 64                    ;message schedule
-    blk      resb 64                    ;current 64-byte block
-    blkfill  resq 1                     ;bytes buffered in blk
-    total    resq 1                     ;message length in bytes
-    bitlen   resq 1                     ;message length in bits (big-endian temp)
-    rbuf     resb RBUF_SIZE             ;read buffer
-    hexbuf   resb 64                    ;hex digest text
-    fname    resq 1                     ;pointer to the displayed file name
-    fd       resq 1                     ;input file descriptor
-    n_ops    resq 1
-    op_idx   resq 1
-    argv1    resq 1
-    exit_status resq 1
+    H           resd 8                  ;running hash state
+    W           resd 64                 ;message schedule
 
-section .data
+section .rodata
 sha_init:
     dd 0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939
     dd 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4
@@ -42,180 +34,30 @@ sha_k:
     dd 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3
     dd 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208
     dd 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-    hexchars db "0123456789abcdef"
-    two_spaces db "  "
-    dash db "-", 0
-    newline db 10
-    err_open db "sha224sum: cannot open input", 10
-    err_open_len equ $ - err_open
 
 section .text
-global _start
 
-_start:
-    mov     rax, [rsp]                  ;argc
-    lea     rcx, [rsp + 16]             ;&argv[1]
-    mov     [argv1], rcx
-    dec     rax                         ;operand count
-    mov     [n_ops], rax
-    mov     qword [op_idx], 0
-    mov     qword [exit_status], 0
-    test    rax, rax
-    jz      .stdin_only
-.loop:
-    mov     rax, [op_idx]
-    cmp     rax, [n_ops]
-    jge     .done
-    mov     rcx, [argv1]
-    mov     rsi, [rcx + rax*8]
-    call    hash_one
-    inc     qword [op_idx]
-    jmp     .loop
-.done:
-    mov     rdi, [exit_status]
-    mov     rax, SYS_EXIT
-    syscall
-.stdin_only:
-    mov     rsi, dash
-    call    hash_one
-    mov     rdi, [exit_status]
-    mov     rax, SYS_EXIT
-    syscall
+digest_init:
+    mov     rsi, sha_init
+    mov     rdi, H
+    mov     ecx, 8
+    rep     movsd
+    ret
 
-; hash_one: rsi -> file name ("-" = stdin); hash it and print "HEX  NAME"
-hash_one:
-    mov     [fname], rsi
-    cmp     byte [rsi], '-'
-    jne     .open
-    cmp     byte [rsi + 1], 0
-    jne     .open
-    mov     qword [fd], 0
-    jmp     .run
-.open:
-    mov     rax, SYS_OPEN
-    mov     rdi, rsi
-    mov     rsi, O_RDONLY
-    xor     rdx, rdx
-    syscall
-    test    rax, rax
-    js      .open_failed
-    mov     [fd], rax
-.run:
-    call    sha224_init
-.read_loop:
-    mov     rax, SYS_READ
-    mov     rdi, [fd]
-    mov     rsi, rbuf
-    mov     rdx, RBUF_SIZE
-    syscall
-    test    rax, rax
-    js      .open_failed
-    jz      .finish
-    add     [total], rax
-    mov     r12, rax                    ;bytes available
-    xor     r13, r13                    ;index
-.feed:
-    cmp     r13, r12
-    jge     .read_loop
-    mov     al, [rbuf + r13]
-    call    append_byte
-    inc     r13
-    jmp     .feed
-.finish:
-    call    sha224_final
-
-; render H as 64 lowercase hex characters
-    xor     rcx, rcx
-    mov     rdi, hexbuf
-.hword:
+digest_final:
+    md_pad  8, be
+    xor     ecx, ecx
+.word:
     mov     eax, [H + rcx*4]
-    mov     rdx, 8
-.hnib:
-    rol     eax, 4
-    mov     ebx, eax
-    and     ebx, 0xf
-    mov     bl, [hexchars + rbx]
-    mov     [rdi], bl
-    inc     rdi
-    dec     rdx
-    jnz     .hnib
-    inc     rcx
-    cmp     rcx, 7
-    jl      .hword
-
-    write   STDOUT_FILENO, hexbuf, 56
-    write   STDOUT_FILENO, two_spaces, 2
-    mov     rsi, [fname]
-    call    strlen                      ;length -> rbx
-    write   STDOUT_FILENO, [fname], rbx
-    write   STDOUT_FILENO, newline, 1
-
-    cmp     qword [fd], 0
-    je      .ret
-    mov     rax, SYS_CLOSE
-    mov     rdi, [fd]
-    syscall
-.ret:
-    ret
-.open_failed:
-    write   STDERR_FILENO, err_open, err_open_len
-    mov     qword [exit_status], 1
+    bswap   eax
+    mov     [dg_out + rcx*4], eax
+    inc     ecx
+    cmp     ecx, 7
+    jb      .word
     ret
 
-; sha224_init: load the initial hash state and reset counters
-sha224_init:
-    xor     rcx, rcx
-.l:
-    mov     eax, [sha_init + rcx*4]
-    mov     [H + rcx*4], eax
-    inc     rcx
-    cmp     rcx, 8
-    jl      .l
-    mov     qword [blkfill], 0
-    mov     qword [total], 0
-    ret
-
-; append_byte: add al to the block buffer, hashing the block when full
-append_byte:
-    push    rbx
-    mov     rbx, [blkfill]
-    mov     [blk + rbx], al
-    inc     rbx
-    cmp     rbx, 64
-    jne     .store
-    call    process_block
-    xor     rbx, rbx
-.store:
-    mov     [blkfill], rbx
-    pop     rbx
-    ret
-
-; sha224_final: apply SHA-224 padding and process the last block(s)
-sha224_final:
-    mov     rax, [total]
-    shl     rax, 3
-    bswap   rax
-    mov     [bitlen], rax               ;big-endian bit length
-    mov     al, 0x80
-    call    append_byte
-.pad:
-    cmp     qword [blkfill], 56
-    je      .len
-    xor     al, al
-    call    append_byte
-    jmp     .pad
-.len:
-    xor     rcx, rcx
-.lb:
-    mov     al, [bitlen + rcx]
-    call    append_byte
-    inc     rcx
-    cmp     rcx, 8
-    jl      .lb
-    ret
-
-; process_block: fold the 64-byte block in blk into H (register-transparent)
-process_block:
+; digest_block: fold the 64-byte block in dg_blk into H (register-transparent)
+digest_block:
     push    rax
     push    rbx
     push    rcx
@@ -232,7 +74,7 @@ process_block:
 
     xor     rcx, rcx
 .load:
-    mov     eax, [blk + rcx*4]
+    mov     eax, [dg_blk + rcx*4]
     bswap   eax
     mov     [W + rcx*4], eax
     inc     rcx
