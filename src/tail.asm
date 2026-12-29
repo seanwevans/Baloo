@@ -2,9 +2,7 @@
 ; Usage: tail [-f|-F] [-q|-v] [-s SEC] [-n [+]N] [-c [+]N] [-N] [FILE...]
 ;   (no FILE, or "-", reads standard input).
 ;
-; Each operand is buffered whole (in memory that grows as needed, see
-; include/slurp.inc), so counting lines/bytes back from the end and the "+N"
-; from-the-start forms are both handled by slicing that buffer.
+; +N streams immediately. Suffixes use backward reads or a sliding window.
 ; The last of -n/-c/-N wins; the default is the last ten lines. With more
 ; than one operand a "==> NAME <==" banner precedes each one, and -q/-v
 ; force the banners off/on.
@@ -52,7 +50,6 @@ section .bss
     wds         resq MAXFILES
     nfiles      resq 1
     kcount      resq 1
-    inlen       resq 1
     lastidx     resq 1
     ifd         resq 1
     evlen       resq 1
@@ -251,127 +248,220 @@ run:
     jmp     done
 
 ; ---------------------------------------------------------------------------
-; dump_initial: read all of fds[rbx], print its banner and the requested tail.
-; ---------------------------------------------------------------------------
+; rbx indexes the operand, r12 holds its descriptor and r13 the next offset.
 dump_initial:
-    push    rbx
-    mov     rdi, [fds + rbx * 8]
-    call    slurp                       ;whole input, however large
-    mov     [inlen], rdx
-    call    compute_slice               ;-> r14 = slice start
     call    print_header
-    mov     rax, [slurp_err]
+    mov     r12, [fds + rbx * 8]
+    xor     r13d, r13d
+    mov     eax, SYS_LSEEK
+    mov     rdi, r12
+    xor     esi, esi
+    mov     edx, 1                      ;SEEK_CUR
+    syscall
     test    rax, rax
-    jz      .read
+    js      .choose
+    mov     r13, rax
+.choose:
+    mov     r14, [kcount]
+    cmp     byte [fromstart], 0
+    je      .suffix
+    test    r14, r14
+    jz      .stream
+    dec     r14                         ;+N skips N-1 units
+    jmp     .stream
+.suffix:
+    mov     eax, SYS_FSTAT
+    mov     rdi, r12
+    mov     rsi, statbuf
+    syscall
+    test    rax, rax
+    js      .window
+    mov     eax, [statbuf + 24]
+    and     eax, 0xf000
+    cmp     eax, 0x8000
+    jne     .window
+    mov     r10, [statbuf + ST_SIZE]
+    cmp     r10, r13
+    jbe     .window                     ;includes procfs files reporting zero
+    test    r14, r14
+    jz      .seek
+    cmp     byte [mode], 'c'
+    jne     .back
+    sub     r10, r14
+    jc      .all
+    cmp     r10, r13
+    ja      .seek
+.all:
+    xor     r14d, r14d
+    jmp     .stream
+.back:
+    mov     rdx, r10
+    sub     rdx, r13
+    jz      .all
+    cmp     rdx, BUFCAP
+    jbe     .block
+    mov     edx, BUFCAP
+.block:
+    sub     r10, rdx
+    mov     eax, 17                     ;pread64 leaves the original offset intact
+    mov     rdi, r12
+    mov     rsi, buf
+    syscall
+    cmp     rax, rdx
+    jne     .window
+.scan:
+    dec     rax
+    cmp     byte [buf + rax], 10
+    jne     .next
+    lea     rsi, [r10 + rax + 1]
+    cmp     rsi, [statbuf + ST_SIZE]
+    je      .next
+    dec     r14
+    jz      .found
+.next:
+    test    rax, rax
+    jnz     .scan
+    jmp     .back
+.found:
+    mov     r10, rsi
+.seek:
+    mov     eax, SYS_LSEEK
+    mov     rdi, r12
+    mov     rsi, r10
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .window
+    mov     r13, rax
+    xor     r14d, r14d
+.stream:
+    mov     eax, SYS_READ
+    mov     rdi, r12
+    mov     rsi, buf
+    mov     edx, BUFCAP
+    syscall
+    test    rax, rax
+    jz      .done
+    js      .error
+    add     r13, rax
+    lea     rdx, [rsi + rax]
+.skip:
+    test    r14, r14
+    jz      .emit
+    cmp     rsi, rdx
+    je      .stream
+    mov     al, [rsi]
+    inc     rsi
+    cmp     byte [mode], 'c'
+    je      .unit
+    cmp     al, 10
+    jne     .skip
+.unit:
+    dec     r14
+    jmp     .skip
+.emit:
+    sub     rdx, rsi
+    call    out
+    jmp     .stream
+
+; Nonseekable suffix. Keep [r14,r15) in a reusable mapping. Only compact
+; when at least half is dead so long lines do not cause quadratic copying.
+.window:
+    xor     r14d, r14d
+    xor     r15d, r15d
+    xor     ebp, ebp                    ;retained LF count
+    cmp     qword [slurp_cap], 0
+    jne     .read
+    mov     edi, BUFCAP
+    call    xalloc
+    mov     [slurp_ptr], rax
+    mov     qword [slurp_cap], BUFCAP
+.read:
+    mov     rdx, [slurp_cap]
+    sub     rdx, r15
+    jnz     .space
+    lea     rax, [r14 * 2]
+    cmp     rax, r15
+    jb      .grow
+    mov     rdi, [slurp_ptr]
+    lea     rsi, [rdi + r14]
+    sub     r15, r14
+    mov     rcx, r15
+    rep     movsb
+    xor     r14d, r14d
+    jmp     .read
+.grow:
+    mov     eax, SYS_MREMAP
+    mov     rdi, [slurp_ptr]
+    mov     rsi, r15
+    lea     rdx, [r15 * 2]
+    mov     r10d, SLURP_MAYMOVE
+    syscall
+    cmp     rax, -4095
+    jae     slurp_oom
+    mov     [slurp_ptr], rax
+    mov     [slurp_cap], rdx
+    jmp     .read
+.space:
+    mov     rsi, [slurp_ptr]
+    add     rsi, r15
+    mov     rdi, r12
+    mov     eax, SYS_READ
+    syscall
+    test    rax, rax
+    js      .window_error
+    jz      .flush
+    add     r13, rax
+    add     r15, rax
+    cmp     qword [kcount], 0
+    je      .discard
+    cmp     byte [mode], 'c'
+    jne     .lines
+    mov     r14, r15
+    sub     r14, [kcount]
+    jnc     .read
+    xor     r14d, r14d
+    jmp     .read
+.discard:
+    xor     r15d, r15d
+    jmp     .read
+.lines:
+    lea     rdx, [rsi + rax]
+    mov     rdi, [slurp_ptr]
+.line:
+    cmp     rbp, [kcount]               ;another byte begins a new line
+    jb      .keep
+.drop:
+    inc     r14
+    cmp     byte [rdi + r14 - 1], 10
+    jne     .drop
+    dec     rbp
+.keep:
+    cmp     byte [rsi], 10
+    jne     .advance
+    inc     rbp
+.advance:
+    inc     rsi
+    cmp     rsi, rdx
+    jb      .line
+    jmp     .read
+.window_error:
     mov     byte [status], 1
     call    warn_open
-.read:
-    mov     rdx, [inlen]
-    sub     rdx, r14
-    jle     .noout
+.flush:
     mov     rsi, [slurp_ptr]
     add     rsi, r14
+    mov     rdx, r15
+    sub     rdx, r14
     call    out
-.noout:
-    mov     rax, [inlen]
-    mov     [offs + rbx * 8], rax
-    call    record_ident
-    pop     rbx
-    ret
+    jmp     .done
+.error:
+    mov     byte [status], 1
+    call    warn_open
+.done:
+    mov     [offs + rbx * 8], r13
+    jmp     record_ident
 
-; ---------------------------------------------------------------------------
-; compute_slice: with [mode]/[fromstart]/[kcount]/[inlen], set r14 to the
-; offset in the input buffer where the output should start.
-; ---------------------------------------------------------------------------
-compute_slice:
-    mov     rdi, [slurp_ptr]            ;input base for the slicers below
-    cmp     byte [mode], 'c'
-    je      chars
-    cmp     byte [fromstart], 1
-    je      lines_from_start
-
-; last K lines
-lines_from_end:
-    mov     rcx, [inlen]
-    mov     r14, rcx
-    cmp     qword [kcount], 0
-    je      .out
-    mov     r14, 0                      ;default: the whole buffer
-    test    rcx, rcx
-    jz      .out
-    mov     rsi, rcx
-    dec     rsi                         ;i = len-1
-    cmp     byte [rdi + rsi], WHITESPACE_NL
-    jne     .scan
-    dec     rsi                         ;skip a trailing newline
-.scan:
-    xor     r8, r8                      ;newlines seen
-.loop:
-    cmp     rsi, 0
-    jl      .out
-    cmp     byte [rdi + rsi], WHITESPACE_NL
-    jne     .dec
-    inc     r8
-    cmp     r8, [kcount]
-    jne     .dec
-    lea     r14, [rsi + 1]
-    jmp     .out
-.dec:
-    dec     rsi
-    jmp     .loop
-.out:
-    ret
-
-; from line K (1-based)
-lines_from_start:
-    mov     r14, [inlen]                ;default: nothing
-    cmp     qword [kcount], 1
-    jbe     .whole
-    mov     rdx, [kcount]
-    dec     rdx                         ;newlines to pass
-    xor     rsi, rsi                    ;i
-    xor     r8, r8                      ;newlines seen
-.loop:
-    cmp     rsi, [inlen]
-    jge     .out
-    cmp     byte [rdi + rsi], WHITESPACE_NL
-    jne     .next
-    inc     r8
-    cmp     r8, rdx
-    jne     .next
-    lea     r14, [rsi + 1]
-    jmp     .out
-.next:
-    inc     rsi
-    jmp     .loop
-.whole:
-    xor     r14, r14
-.out:
-    ret
-
-chars:
-    cmp     byte [fromstart], 1
-    je      .fromstart
-;last K bytes
-    mov     r14, [inlen]
-    sub     r14, [kcount]
-    jns     .out
-    xor     r14, r14
-    jmp     .out
-.fromstart:
-;from byte K (1-based)
-    mov     r14, [kcount]
-    test    r14, r14
-    jz      .zero
-    dec     r14
-.zero:
-    cmp     r14, [inlen]
-    jbe     .out
-    mov     r14, [inlen]
-.out:
-    ret
-
-; ---------------------------------------------------------------------------
 ; follow_start: -f uses inotify for ordered events, -F falls back to polling.
 ; ---------------------------------------------------------------------------
 follow_start:
