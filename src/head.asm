@@ -13,6 +13,7 @@
     %define PROG "head"
 
     %include "include/util.inc"
+    %include "include/window.inc"
     %include "include/permute.inc"
     %include "include/size.inc"
 
@@ -261,40 +262,60 @@ copy_first:
     pop     r12
     ret
 
-; copy_but_last: print rbx without its last [count] lines or bytes
+; Retain only the last N units. A byte following N complete lines starts
+; another line, even if that line never gets a final newline.
 copy_but_last:
+    push    r12
+    push    r13
+    push    r14
+    xor     r12d, r12d                  ;first retained byte
+    xor     r13d, r13d                  ;end of input so far
+    xor     r14d, r14d                  ;retained newlines
+.read:
     mov     rdi, rbx
-    call    slurp
-    mov     rsi, rax
-    mov     rcx, [count]
+    mov     rsi, r12
+    mov     rdx, r13
+    call    window_read
+    test    rax, rax
+    jle     .out
+    mov     r12, rsi
+    mov     r13, rdx
+    cmp     qword [count], 0
+    je      .emit
     cmp     byte [bytes], 0
-    jne     .bytes
-    lea     rdi, [rax + rdx]            ;end of what is kept
-.line:
-    test    rcx, rcx
-    jz      .found
-    cmp     rdi, rsi
-    je      .found
-    dec     rdi                         ;the line's own newline, if any
-.back:
-    cmp     rdi, rsi
-    je      .counted
-    cmp     byte [rdi - 1], 10
-    je      .counted
-    dec     rdi
-    jmp     .back
-.counted:
-    dec     rcx
-    jmp     .line
-.found:
-    mov     rdx, rdi
+    je      .lines
     sub     rdx, rsi
-    jmp     .print
-.bytes:
-    sub     rdx, rcx
-    jbe     .out
-.print:
+    sub     rdx, [count]
+    jbe     .read
+    add     rdx, rsi
+    jmp     .emit
+.lines:
+    mov     rdx, rsi
+.scan:
+    cmp     r14, [count]
+    jb      .keep
+.drop:
+    inc     rdx
+    cmp     byte [rdx - 1], 10
+    jne     .drop
+    dec     r14
+.keep:
+    cmp     byte [rcx], 10
+    jne     .next
+    inc     r14
+.next:
+    inc     rcx
+    cmp     rcx, r13
+    jb      .scan
+.emit:
+    mov     r12, rdx
+    sub     rdx, rsi
+    jz      .read
     call    out_buf
+    call    out_flush
+    jmp     .read
 .out:
-    mov     rax, [slurp_err]
+    pop     r14
+    pop     r13
+    pop     r12
     ret
