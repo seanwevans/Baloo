@@ -1,15 +1,21 @@
 ; src/tac.asm -- tac(1): print files with their lines in reverse order.
 ; Usage: tac [FILE...]   ("-" or no FILE = stdin).
 ;
-; Each input is read whole into a growable buffer (include/slurp.inc), then
-; walked backwards from the end, emitting each line with its newline. A final
+; Large regular files are scanned backwards in fixed blocks. Inputs of
+; unknown size use a growable buffer. A final
 ; line without a newline is printed first, unterminated, as GNU tac does.
     %include "include/sysdefs.inc"
     %include "include/slurp.inc"
 
+    %define SYS_FSTAT 5
+    %define SYS_PREAD64 17
     %define OBUFCAP 65536
 
 section .bss
+    block_len   resq 1
+    info        resb 144
+    block       resb OBUFCAP
+    extra       resb OBUFCAP
     obuf        resb OBUFCAP
     olen        resq 1
     exit_status resq 1
@@ -73,9 +79,102 @@ tac_file:
     syscall
     ret
 
-; tac_fd: rdi = file descriptor. Reads it all, writes its lines in reverse.
-; Uses rbx, r14, r15; preserves r12/r13.
+; tac_fd: callers save r12. r12 = fd, rbp = original offset, rbx = block
+; offset, r14 = scan cursor and r15 = exclusive end of the current line.
 tac_fd:
+    mov r12, rdi
+    mov eax, SYS_FSTAT
+    mov rsi, info
+    syscall
+    test rax, rax
+    js .buffer
+    mov eax, [info + 24]
+    and eax, 0xf000
+    cmp eax, 0x8000
+    jne .buffer
+    mov eax, SYS_LSEEK
+    xor esi, esi
+    mov edx, 1
+    syscall
+    test rax, rax
+    js .buffer
+    mov rbp, rax
+    mov rbx, [info + 48]
+    mov r15, rbx
+    sub rbx, rbp
+    cmp rbx, OBUFCAP
+    jle .buffer
+    mov rbx, r15
+.reverse:
+    mov rdx, rbx
+    sub rdx, rbp
+    cmp rdx, OBUFCAP
+    jbe .load
+    mov edx, OBUFCAP
+.load:
+    mov [block_len], rdx
+    sub rbx, rdx
+    mov r10, rbx
+    mov rsi, block
+    call read_block
+    mov r14, rdx
+.back:
+    dec r14
+    cmp byte [block + r14], WHITESPACE_NL
+    jne .next
+    lea rax, [rbx + r14 + 1]
+    cmp rax, r15                        ;ignore a terminal newline
+    je .next
+    call .line
+.next:
+    test r14, r14
+    jnz .back
+    cmp rbx, rbp
+    ja .reverse
+    mov rax, rbp
+    call .line
+    mov eax, SYS_LSEEK                  ;consume inherited stdin
+    mov rdi, r12
+    mov rsi, [info + 48]
+    xor edx, edx
+    syscall
+    test rax, rax
+    js error_exit
+    jmp .done
+
+; Emit [rax,r15) in order. Reread only the part beyond the scan block,
+; keeping even a single arbitrarily long line out of the heap.
+.line:
+    mov r8, rax
+    mov r9, rax
+    sub rax, rbx
+    lea rsi, [block + rax]
+    mov rdx, [block_len]
+    sub rdx, rax
+    mov rcx, r15
+    sub rcx, r8
+    cmp rdx, rcx
+    cmova rdx, rcx
+.send:
+    add r8, rdx
+    call emit
+    cmp r8, r15
+    je .sent
+    mov r10, r8
+    mov rsi, extra
+    mov rdx, r15
+    sub rdx, r8
+    cmp rdx, OBUFCAP
+    jbe .more
+    mov edx, OBUFCAP
+.more:
+    call read_block
+    jmp .send
+.sent:
+    mov r15, r9
+    ret
+.buffer:
+    mov rdi, r12
     call slurp                          ;rax = buffer, rdx = length
     cmp qword [slurp_err], 0
     jl error_exit
@@ -107,6 +206,27 @@ tac_fd:
     call emit
 .done:
     call flush
+    ret
+
+; Fill rsi with rdx bytes from r12 at r10. A premature EOF means the
+; file changed underneath the reverse scan. Preserve r8/r9 for .line.
+read_block:
+    push rsi
+    push rdx
+.retry:
+    mov eax, SYS_PREAD64
+    mov rdi, r12
+    syscall
+    cmp rax, -4                         ;EINTR
+    je .retry
+    test rax, rax
+    jle error_exit
+    add r10, rax
+    add rsi, rax
+    sub rdx, rax
+    jnz .retry
+    pop rdx
+    pop rsi
     ret
 
 ; emit: queue rdx bytes at rsi for stdout, flushing as obuf fills.
