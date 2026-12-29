@@ -3,900 +3,912 @@
     "name": "alias",
     "description": "Defines or displays aliases",
     "glyph": "🏷️",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "ar",
     "description": "Creates and maintains libraries",
     "glyph": "🗄️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "arch",
     "description": "Prints machine hardware name",
     "glyph": "🏗️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "at",
     "description": "Runs commands at a later time",
     "glyph": "⏰",
-    "isDone": true
+    "status": "implemented",
+    "missing": "After a reboot, queued jobs resume on the next invocation."
   },
   {
     "name": "b2sum",
     "description": "Computes and checks BLAKE2b message digest",
     "glyph": "🧪",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "base32",
     "description": "Encodes or decodes Base32, and prints result to standard output",
     "glyph": "3️⃣",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "base64",
     "description": "Encodes or decodes Base64, and prints result to standard output",
     "glyph": "6️⃣",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "basename",
     "description": "Removes the path prefix from a given pathname",
     "glyph": "🔤",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "baseenc",
     "description": "Encodes or decodes various encodings and prints result to standard output",
     "glyph": "🔡",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "batch",
     "description": "Runs commands when the system has less to do",
     "glyph": "📚",
-    "isDone": true
+    "status": "implemented",
+    "missing": "After a reboot, queued jobs resume on the next invocation."
   },
   {
     "name": "bc",
     "description": "Arbitrary-precision arithmetic language",
     "glyph": "🧮",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "cat",
     "description": "Concatenates and prints files",
     "glyph": "🐱",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "cd",
     "description": "Checks that a directory can be changed to",
     "glyph": "🚶",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "chcon",
     "description": "Changes file security context",
     "glyph": "🛡️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "chgrp",
     "description": "Changes file group ownership",
     "glyph": "👥",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "chmod",
     "description": "Changes the permissions of a file or directory",
     "glyph": "🔒",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "chown",
     "description": "Changes file ownership",
     "glyph": "🔐",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "chroot",
     "description": "Changes the root directory",
     "glyph": "🌱",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "cksum",
     "description": "Checksums (IEEE Ethernet CRC-32) and count the bytes in a file",
     "glyph": "🧾",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "cmp",
     "description": "Compares two files; see also diff",
     "glyph": "🔬",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "comm",
     "description": "Compares two sorted files line by line",
     "glyph": "☯️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "command",
     "description": "Executes a simple command",
     "glyph": "⚡",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "cp",
     "description": "Copy files/directories",
     "glyph": "📑",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "crontab",
     "description": "Keeps a table of commands and runs them periodically",
     "glyph": "🗓️",
-    "isDone": true
+    "status": "implemented",
+    "missing": "After a reboot, queued jobs resume on the next invocation."
   },
   {
     "name": "csplit",
     "description": "Splits a file into sections determined by context lines",
     "glyph": "📂",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "cut",
     "description": "Removes sections from each line of files",
     "glyph": "✂️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "date",
     "description": "Sets or displays the date and time",
     "glyph": "📅",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "dd",
     "description": "Copies and converts a file",
     "glyph": "💾",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "df",
     "description": "Shows disk free space on file systems",
     "glyph": "💽",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "diff",
     "description": "Compare two files; see also cmp",
     "glyph": "🔍",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "dircolors",
     "description": "Sets up the colors of ls",
     "glyph": "🎨",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "dirname",
     "description": "Strips non-directory suffix from file name",
     "glyph": "📁",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "du",
     "description": "Shows disk usage on file systems",
     "glyph": "📊",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "echo",
     "description": "Displays a specified line of text",
     "glyph": "🗣️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "env",
     "description": "Run a program in a modified environment",
     "glyph": "🌐",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "expand",
     "description": "Converts tabs to spaces",
     "glyph": "➡️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "expr",
     "description": "Evaluates expressions",
     "glyph": "📊",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "factor",
     "description": "Factors numbers",
     "glyph": "🔢",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "false",
     "description": "Does nothing, but exits unsuccessfully",
     "glyph": "❌",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "file",
     "description": "Determine file type",
     "glyph": "📎",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "find",
     "description": "Find files",
     "glyph": "🔎",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "fmt",
     "description": "Simple optimal text formatter",
     "glyph": "📐",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "fold",
     "description": "Wraps each input line to fit in specified width",
     "glyph": "📃",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "gencat",
     "description": "Generate a formatted message catalog",
     "glyph": "😺",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "getconf",
     "description": "Get configuration values",
     "glyph": "⚙️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "getopts",
     "description": "Puts command line options in a standard form",
     "glyph": "🔣",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "gettext",
     "description": "Retrieve text string from messages object",
     "glyph": "💬",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "grep",
     "description": "Search text for a pattern",
     "glyph": "🔦",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "groups",
     "description": "Prints the groups of which the user is a member",
     "glyph": "👪",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "hash",
     "description": "Remembers where programs are",
     "glyph": "🔐",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "head",
     "description": "Output the beginning of files",
     "glyph": "⬆️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "hostid",
     "description": "Prints the numeric identifier for the current host",
     "glyph": "🏷️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "iconv",
     "description": "Codeset conversion",
     "glyph": "🔄",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "id",
     "description": "Prints real or effective UID and GID",
     "glyph": "🆔",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "install",
     "description": "Copies files and set attributes",
     "glyph": "📥",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "join",
     "description": "Merges two sorted text files based on the presence of a common field",
     "glyph": "🔗",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "kill",
     "description": "Terminate or signal processes",
     "glyph": "💀",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "link",
     "description": "Creates a link to a file",
     "glyph": "🔗",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "ln",
     "description": "Creates a link to a file",
     "glyph": "🖇️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "locale",
     "description": "Get locale-specific information",
     "glyph": "🌍",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "localedef",
     "description": "Compiles locales in the format of glibc",
     "glyph": "🌐",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "logger",
     "description": "Log messages",
     "glyph": "📓",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "logname",
     "description": "Print the user's login name",
     "glyph": "👤",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "lp",
     "description": "Sends files to a printer",
     "glyph": "🖨️",
-    "isDone": true
+    "status": "implemented",
+    "missing": "After a reboot, queued jobs resume on the next invocation."
   },
   {
     "name": "ls",
     "description": "List directory contents with formatting",
     "glyph": "📋",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "m4",
     "description": "Macro processor",
     "glyph": "🔁",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "mailx",
     "description": "Sends and reads mail",
     "glyph": "📧",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "man",
     "description": "Display system documentation",
     "glyph": "📚",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "md5sum",
     "description": "Computes and checks MD5 message digest",
     "glyph": "🔑",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "mesg",
     "description": "Permit or deny messages",
     "glyph": "📨",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "mkdir",
     "description": "Creates directories",
     "glyph": "📁",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "mkfifo",
     "description": "Makes named pipes (FIFOs)",
     "glyph": "📯",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "mknod",
     "description": "Makes block or character special files",
     "glyph": "🧩",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "mktemp",
     "description": "Creates a temporary file or directory",
     "glyph": "📜",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "msgfmt",
     "description": "Compiles .po files to message catalogs",
     "glyph": "📬",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "mv",
     "description": "Moves or renames files",
     "glyph": "🚚",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "newgrp",
     "description": "Change to a new group",
     "glyph": "👨‍👩‍👧",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "ngettext",
     "description": "Translates a text that depends on a number",
     "glyph": "🗯️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "nice",
     "description": "Modifies scheduling priority",
     "glyph": "👌",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "nl",
     "description": "Numbers lines of files",
     "glyph": "🔢",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "nohup",
     "description": "Allows a command to continue running after logging out",
     "glyph": "🏃",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "nproc",
     "description": "Queries the number of (active) processors",
     "glyph": "🖥️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "numfmt",
     "description": "Reformat numbers",
     "glyph": "🔣",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "od",
     "description": "Dumps files in octal and other formats",
     "glyph": "👁️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "paste",
     "description": "Merge corresponding or subsequent lines of files",
     "glyph": "📌",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "patch",
     "description": "Apply changes to files",
     "glyph": "🩹",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "pathchk",
     "description": "Checks whether file names are valid or portable",
     "glyph": "✓",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "pax",
     "description": "Portable archive interchange",
     "glyph": "📦",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "pinky",
     "description": "A lightweight version of finger",
     "glyph": "👆",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "pr",
     "description": "Paginate or columnate files for printing",
     "glyph": "📄",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "printenv",
     "description": "Prints environment variables",
     "glyph": "🖼️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "printf",
     "description": "Formats and prints data",
     "glyph": "🖊️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "ps",
     "description": "Report process status",
     "glyph": "📈",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "ptx",
     "description": "Produces a permuted index of file contents",
     "glyph": "📇",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "pwd",
     "description": "Prints the current working directory",
     "glyph": "🧭",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "read",
     "description": "Reads a line from standard input and prints it",
     "glyph": "📖",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "readlink",
     "description": "Print destination of a symbolic link",
     "glyph": "👉",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "realpath",
     "description": "Returns the resolved absolute or relative path for a file",
     "glyph": "🛣️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "renice",
     "description": "Set nice values of running processes",
     "glyph": "👍",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "rm",
     "description": "Removes files/directories",
     "glyph": "🗑️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "rmdir",
     "description": "Removes empty directories",
     "glyph": "🗂️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "runcon",
     "description": "Run command with specified security context",
     "glyph": "🔓",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "seq",
     "description": "Prints a sequence of numbers",
     "glyph": "🔄",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sha1sum",
     "description": "Computes and checks SHA-1/SHA-2 message digests",
     "glyph": "🔏",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sha224sum",
     "description": "Computes and checks SHA-1/SHA-2 message digests",
     "glyph": "🔐",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sha256sum",
     "description": "Computes and checks SHA-1/SHA-2 message digests",
     "glyph": "🔒",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sha384sum",
     "description": "Computes and checks SHA-1/SHA-2 message digests",
     "glyph": "🔓",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sha512sum",
     "description": "Computes and checks SHA-1/SHA-2 message digests",
     "glyph": "🔑",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "shred",
     "description": "Overwrites a file to hide its contents, and optionally deletes it",
     "glyph": "🔪",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "shuf",
     "description": "Generates random permutations",
     "glyph": "🎲",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sleep",
     "description": "Delays for a specified amount of time",
     "glyph": "💤",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sort",
     "description": "Sorts lines of text files",
     "glyph": "🔠",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "split",
     "description": "Splits a file into pieces",
     "glyph": "✂️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "stat",
     "description": "Returns data about an inode",
     "glyph": "📊",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "stdbuf",
     "description": "Controls buffering for commands that use stdio",
     "glyph": "📤",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "strings",
     "description": "Find printable strings in files",
     "glyph": "🔤",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "stty",
     "description": "Shows or changes the settings of a terminal",
     "glyph": "⌨️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sum",
     "description": "Checksums and counts the blocks in a file",
     "glyph": "➕",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "sync",
     "description": "Flushes file system buffers",
     "glyph": "🔃",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tabs",
     "description": "Set terminal tabs",
     "glyph": "📑",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tac",
     "description": "Concatenates and prints files in reverse order line by line",
     "glyph": "🙃",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tail",
     "description": "Output the end of files",
     "glyph": "⬇️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tee",
     "description": "Sends output to multiple files",
     "glyph": "🔱",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "test",
     "description": "Evaluates an expression",
     "glyph": "🧪",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "time",
     "description": "Display elapsed, system and kernel time",
     "glyph": "⏱️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "timeout",
     "description": "Runs a command with a time limit",
     "glyph": "⌛",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "touch",
     "description": "Changes file timestamps; creates file",
     "glyph": "👆",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tput",
     "description": "Shows or uses the capabilities of a terminal",
     "glyph": "🎮",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tr",
     "description": "Translates or deletes characters",
     "glyph": "🔡",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "true",
     "description": "Does nothing, but exits successfully",
     "glyph": "✅",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "truncate",
     "description": "Shrinks or extends a file to the specified size",
     "glyph": "📏",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tsort",
     "description": "Performs a topological sort",
     "glyph": "🧶",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "tty",
     "description": "Prints terminal name",
     "glyph": "📺",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "umask",
     "description": "Shows the file mode creation mask",
     "glyph": "🎭",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "unalias",
     "description": "Remove alias definitions",
     "glyph": "🚫",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "uname",
     "description": "Prints system information",
     "glyph": "💻",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "unexpand",
     "description": "Converts spaces to tabs",
     "glyph": "⬅️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "uniq",
     "description": "Removes duplicate lines from a sorted file",
     "glyph": "🎯",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "unlink",
     "description": "Removes the specified file using the unlink function",
     "glyph": "🔓",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "uptime",
     "description": "Tells how long the system has been running",
     "glyph": "⏰",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "users",
     "description": "Prints the user names of users currently logged in",
     "glyph": "👨‍👩‍👧‍👦",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "uudecode",
     "description": "Decodes a file made by uuencode",
     "glyph": "📩",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "uuencode",
     "description": "Encodes a binary file as text",
     "glyph": "📫",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "wait",
     "description": "Await process completion",
     "glyph": "⏳",
-    "isDone": true
+    "status": "implemented",
+    "missing": "Runs in a separate process and cannot act on the calling shell."
   },
   {
     "name": "wc",
     "description": "Prints the number of bytes, words, and lines in files",
     "glyph": "🔡",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "who",
     "description": "Shows who is logged in",
     "glyph": "👨‍👨‍👧‍👧",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "whoami",
     "description": "Prints the effective userid",
     "glyph": "🙋",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "write",
     "description": "Write to another user's terminal",
     "glyph": "✉️",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "xargs",
     "description": "Construct argument lists and invoke utility",
     "glyph": "🔨",
-    "isDone": true
+    "status": "implemented"
   },
   {
     "name": "yes",
     "description": "Prints a string repeatedly",
     "glyph": "🔁",
-    "isDone": true
+    "status": "implemented"
   }
 ]
