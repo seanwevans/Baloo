@@ -12,26 +12,25 @@
 
     %include "include/util.inc"
 
-; a file: its contents and the current line
-    %define F_NEXT 0                    ;start of the line after
-    %define F_END 8
-    %define F_LINE 16                   ;0 at end of file
-    %define F_LEN 24
-    %define F_BAD 32                    ;disorder reported
-    %define F_NAME 40
-    %define F_PREV 48                   ;the line before
-    %define F_PREVLEN 56
-    %define F_SIZE 64
+    %include "include/lines.inc"
+
+; Each file starts with its own reader. Save only the latest ordering
+; result for the EOF check, so no pointer outlives a reader refill.
+    %define F_LINE LR_SIZE
+    %define F_LEN (F_LINE + 8)
+    %define F_NAME (F_LEN + 8)
+    %define F_BAD (F_NAME + 8)
+    %define F_DESCENDING (F_BAD + 1)
+    %define F_SIZE (F_BAD + 8)
 
 section .bss
+    previous    resq 1
+    capacity    resq 1
     file1       resb F_SIZE
     file2       resb F_SIZE
     hide        resb 4                  ;by column, 1 to 3
     unpaired    resb 1                  ;seen a line only one file has
     status      resb 1
-
-section .data
-    delim       db 10
 
 section .rodata
     optstring   db "123z", 0
@@ -56,7 +55,7 @@ _start:
     mov     byte [hide + rax], 1
     jmp     .options
 .zero:
-    mov     byte [delim], 0
+    mov     byte [lr_delim], 0
     jmp     .options
 .parsed:
     call    next_arg
@@ -125,74 +124,75 @@ _start:
 load:
     mov     rdi, [rbx + F_NAME]
     call    open_in
-    jc      .failed
-    push    rax
-    mov     rdi, rax
-    mov     qword [slurp_ptr], 0
-    call    slurp
-    mov     [rbx + F_NEXT], rax
-    add     rdx, rax
-    mov     [rbx + F_END], rdx
-    pop     rdi
-    call    close_in
-    mov     rax, [slurp_err]
+    jc      next_line.failed
+    mov     [rbx + LR_FD], rax
     test    rax, rax
-    jns     next_line
+    jnz     next_line
+    cmp     rbx, file2
+    jne     next_line
+    cmp     qword [file1 + LR_FD], 0    ;first "-" owns stdin
+    je      next_line.end
+
+next_line:
+    mov     rdi, rbx
+    call    lr_next
+    jc      .eof
+    mov     [rbx + F_LINE], rsi
+    mov     [rbx + F_LEN], rdx
+    ret
+.eof:
+    mov     rax, [rbx + LR_ERR]
+    test    rax, rax
+    js      .error
+    mov     rdi, [rbx + LR_FD]
+    call    close_in
+.end:
+    mov     qword [rbx + F_LINE], 0
+    ret
+.error:
     mov     rdi, [rbx + F_NAME]
     call    warn_errno
 .failed:
     finish  1
 
-; next_line: move file rbx to its next line
-next_line:
-    mov     rdi, [rbx + F_NEXT]
-    mov     rcx, [rbx + F_END]
-    sub     rcx, rdi
-    jz      .eof
-    mov     [rbx + F_LINE], rdi
-    mov     al, [delim]
-    repne   scasb
-    mov     [rbx + F_NEXT], rdi
-    jne     .unended
-    dec     rdi
-.unended:
-    sub     rdi, [rbx + F_LINE]
-    mov     [rbx + F_LEN], rdi
-    ret
-.eof:
-    mov     qword [rbx + F_LINE], 0
-    ret
-
-; advance: next_line, and look whether it sorts before the last one. Files that
-; match throughout need no order, so at the end of the file the last two lines
-; are looked at again.
+; lr_next can relocate or overwrite the current record. Both inputs
+; share a scratch copy because only one reader advances at a time.
 advance:
-    mov     r14, [rbx + F_LINE]
     mov     r15, [rbx + F_LEN]
-    call    next_line
-    cmp     qword [rbx + F_LINE], 0
-    jne     .moved
-    mov     rsi, [rbx + F_PREV]
-    mov     rcx, [rbx + F_PREVLEN]
-    mov     rdi, r14
-    mov     rdx, r15
-    jmp     .check
-.moved:
-    mov     rsi, r14
+    cmp     r15, [capacity]
+    jbe     .copy
+    mov     rdi, [previous]
+    mov     rsi, [capacity]
+    test    rsi, rsi
+    jz      .allocate
+    mov     eax, 11                     ;munmap
+    syscall
+.allocate:
+    mov     rdi, [rbx + LR_CAP]
+    mov     [capacity], rdi
+    call    xalloc
+    mov     [previous], rax
+.copy:
+    mov     rdi, [previous]
+    mov     rsi, [rbx + F_LINE]
     mov     rcx, r15
+    rep     movsb
+    call    next_line
     mov     rdi, [rbx + F_LINE]
+    test    rdi, rdi
+    jz      .check
+    mov     rsi, [previous]
+    mov     rcx, r15
     mov     rdx, [rbx + F_LEN]
+    call    compare
+    seta    byte [rbx + F_DESCENDING]
 .check:
-    mov     [rbx + F_PREV], r14
-    mov     [rbx + F_PREVLEN], r15
     cmp     byte [unpaired], 0
     je      .out
     cmp     byte [rbx + F_BAD], 0
     jne     .out
-    test    rsi, rsi
-    jz      .out
-    call    compare
-    jbe     .out
+    cmp     byte [rbx + F_DESCENDING], 0
+    je      .out
     mov     byte [rbx + F_BAD], 1
     mov     byte [status], 1
     call    out_flush
@@ -238,7 +238,7 @@ show:
     mov     rsi, [rbx + F_LINE]
     mov     rdx, [rbx + F_LEN]
     call    out_buf
-    mov     al, [delim]
+    mov     al, [lr_delim]
     call    out_byte
 .out:
     ret

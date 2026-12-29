@@ -28,3 +28,25 @@ load common
   run "$BIN/comm" "$TMP/1" "$TMP/nofile"
   assert_failure 1
 }
+
+@test "comm — compare long records across refills with either delimiter" {
+  python3 - "$BIN/comm" "$TMP" <<'PY'
+import subprocess, sys
+from pathlib import Path
+a, b = (Path(sys.argv[2])/name for name in ('a','b'))
+for delim, flags in [(b'\n', []), (b'\0', ['-z'])]:
+    shared = [b'', b'a'*131075, b'c'*70000]
+    a.write_bytes(delim.join([*shared,b'e']))
+    b.write_bytes(delim.join([*shared,b'd',b'f'])+delim)
+    for options in [[], ['-3'], ['-12']]:
+        args = [*flags,*options,a,b]
+        expected = subprocess.check_output(['/usr/bin/comm',*args])
+        assert subprocess.check_output([sys.argv[1],*args],timeout=5) == expected
+PY
+}
+
+@test "comm — a read error fails even after opening the operand" {
+  run "$BIN/comm" "$TMP" /dev/null
+  assert_failure 1
+  assert_output --partial "Is a directory"
+}
