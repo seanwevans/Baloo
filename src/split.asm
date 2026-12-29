@@ -32,6 +32,7 @@ section .bss
     suffix_end  resq 1
     out_fd      resq 1                  ;0 when there is none
     in_fd       resq 1
+    buffered    resq 1                  ;fallback for unknown input lengths
     mode        resb 1
     first_char  resb 1                  ;of the suffixes...
     last_char   resb 1
@@ -185,31 +186,82 @@ _start:
 
 ; -n: these are made even when there is nothing left for them
 pieces:
+    mov     eax, [st_in + 24]
+    and     eax, S_IFMT
+    cmp     eax, S_IFREG
+    jne     .unknown
+    mov     eax, SYS_LSEEK
+    mov     rdi, [in_fd]
+    xor     esi, esi
+    mov     edx, 1                      ;SEEK_CUR
+    syscall
+    test    rax, rax
+    js      .unknown
+    mov     rbp, [st_in + 48]
+    sub     rbp, rax
+    cmp     rbp, IN_CAP                 ;small synthetic files may report a false size
+    jg      .size
+.unknown:
     mov     rdi, [in_fd]
     call    slurp
-    mov     rbx, rax
+    mov     [buffered], rax
     mov     rbp, rdx
     mov     rax, [slurp_err]
     test    rax, rax
     js      _start.readfail
+.size:
     mov     rax, rbp
     xor     edx, edx
     div     qword [count]
     mov     r12, rax
+    mov     rbx, in_mem                 ;[rbx,r13) holds unread input
+    mov     r13, rbx
+    cmp     qword [buffered], 0
+    je      .piece
+    mov     rbx, [buffered]
+    lea     r13, [rbx + rbp]
 .piece:
     call    next_piece
-    mov     rdx, r12
+    mov     r14, r12
     dec     qword [count]
-    jnz     .write
-    mov     rdx, rbp
+    jnz     .copy
+    mov     r14, rbp
+.copy:
+    test    r14, r14
+    jz      .next
+    cmp     rbx, r13
+    jb      .write
+    mov     eax, SYS_READ
+    mov     rdi, [in_fd]
+    mov     rsi, in_mem
+    mov     edx, IN_CAP
+    cmp     rbp, rdx
+    cmovb   rdx, rbp
+    syscall
+    cmp     rax, -EINTR
+    je      .copy
+    test    rax, rax
+    js      _start.readfail
+    jz      .short
+    mov     rbx, in_mem
+    lea     r13, [rbx + rax]
 .write:
     mov     rsi, rbx
+    mov     rdx, r13
+    sub     rdx, rbx
+    cmp     rdx, r14
+    cmova   rdx, r14
     add     rbx, rdx
     sub     rbp, rdx
+    sub     r14, rdx
     call    put
+    jmp     .copy
+.next:
     cmp     qword [count], 0
     jne     .piece
     jmp     _start.done
+.short:
+    die     1, "input shrank while splitting"
 
 ; make_name: set out_name to the first name
 make_name:
