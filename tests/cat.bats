@@ -26,3 +26,27 @@ load common
   run bash -c "'$BIN/cat' '$TMP/f' >/dev/full"
   assert_failure 1
 }
+
+@test "cat — large regular input to files, pipes, append mode and full device" {
+  cd "$TMP"
+  head -c 1048589 /dev/urandom >f
+  "$BIN/cat" f >out
+  cmp f out
+  "$BIN/cat" f | cat >out
+  cmp f out
+  "$BIN/cat" f >>out
+  cat f f >expected
+  cmp expected out
+  run bash -c '"$1" f >/dev/full' _ "$BIN/cat"
+  assert_failure 1
+}
+
+@test "cat — rejects an output hard link without growing the file" {
+  cd "$TMP"
+  echo hello >f
+  ln f link
+  run bash -c 'ulimit -f 128; "$1" f >>link' _ "$BIN/cat"
+  assert_failure 1
+  assert_output --partial 'input file is output file'
+  assert_equal "$(cat f)" hello
+}
