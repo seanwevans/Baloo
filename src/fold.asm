@@ -10,6 +10,7 @@
     %define PROG "fold"
 
     %include "include/util.inc"
+    %include "include/window.inc"
 
 section .bss
     width       resq 1
@@ -63,12 +64,11 @@ _start:
     call    open_in
     jc      .failed
     mov     rbx, rax
-    mov     rdi, rax
-    call    slurp
     call    fold
+    push    rax
     mov     rdi, rbx
     call    close_in
-    mov     rax, [slurp_err]
+    pop     rax
     test    rax, rax
     jns     .next
     mov     rdi, r12
@@ -86,21 +86,36 @@ _start:
 .usage:
     usage   1, "fold [-bs] [-w WIDTH] [FILE...]"
 
-; fold: print the text rax, rdx wrapped. r12 = start of the output line,
+; fold: wrap input from rbx. r12 = start of the output line,
 ; r13 = the character being placed, r14 = end, r15 = column before it
 fold:
     push    r12
     push    r13
     push    r14
     push    r15
-    mov     r12, rax
-    mov     r13, rax
-    lea     r14, [rax + rdx]
+    xor     r12d, r12d
+    xor     r14d, r14d
     xor     r15d, r15d
     mov     qword [blank], 0
+.refill:
+    call    out_flush
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     rdx, r14
+    call    window_read
+    cmp     qword [blank], 0
+    je      .ready
+    sub     [blank], r12
+    add     [blank], rsi
+.ready:
+    mov     r12, rsi
+    mov     r13, rcx
+    mov     r14, rdx
+    test    rax, rax
+    jle     .end
 .char:
     cmp     r13, r14
-    jae     .end
+    jae     .refill
     cmp     byte [r13], 10
     je      .newline
     mov     al, [r13]
@@ -159,10 +174,12 @@ fold:
     mov     qword [blank], 0
     jmp     .char
 .end:
+    push    rax
     mov     rsi, r12
     mov     rdx, r14
     sub     rdx, rsi
     call    out_buf
+    pop     rax
     pop     r15
     pop     r14
     pop     r13
