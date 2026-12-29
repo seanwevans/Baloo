@@ -204,7 +204,7 @@ make test
 `scripts/baloo_toybox_tests.sh` runs the tests of Toybox against Baloo and prints a summary. Some of them fail, because they test options that are not implemented.
 
 ## 📊 Benchmark
-Run `make` to build all binaries, then execute `tests/benchmark.sh` to compare a few Baloo programs against the system implementations using `hyperfine`.
+Run `make` and `bash tests/benchmark.sh` for verified comparisons with GNU utilities. See the [protocol and sample results](docs/benchmarks.md).
 
 
 ## 📇 Catalog
