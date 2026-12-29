@@ -5,4 +5,4 @@ repos:
         name: baloo asm formatter check
         entry: python3 scripts/asmfmt.py --check
         language: system
-        files: '^(src/.*\.asm|include/.*\.inc)$'
+        files: '^(src/.*\.(asm|inc)|include/.*\.inc)$'
