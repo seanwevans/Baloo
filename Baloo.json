@@ -19,10 +19,9 @@
   },
   {
     "name": "at",
-    "description": "Executes commands after a delay",
+    "description": "Runs commands at a later time",
     "glyph": "⏰",
-    "isDone": true,
-    "missing": "only waits a number of seconds in the foreground: no clock times, queue, `-l` or `-r`"
+    "isDone": true
   },
   {
     "name": "b2sum",
@@ -56,10 +55,9 @@
   },
   {
     "name": "batch",
-    "description": "Executes commands from standard input",
+    "description": "Runs commands when the system has less to do",
     "glyph": "📚",
-    "isDone": true,
-    "missing": "runs the commands right away: no queue, and the load is not checked"
+    "isDone": true
   },
   {
     "name": "bc",
@@ -131,8 +129,7 @@
     "name": "command",
     "description": "Executes a simple command",
     "glyph": "⚡",
-    "isDone": true,
-    "missing": "`-p`, `-v` and `-V`"
+    "isDone": true
   },
   {
     "name": "cp",
@@ -142,17 +139,15 @@
   },
   {
     "name": "crontab",
-    "description": "Keeps a table of commands to run periodically",
+    "description": "Keeps a table of commands and runs them periodically",
     "glyph": "🗓️",
-    "isDone": true,
-    "missing": "`-e`; nothing runs the commands in the table"
+    "isDone": true
   },
   {
     "name": "csplit",
     "description": "Splits a file into sections determined by context lines",
     "glyph": "📂",
-    "isDone": true,
-    "missing": "groups and back references in expressions"
+    "isDone": true
   },
   {
     "name": "cut",
@@ -182,15 +177,13 @@
     "name": "diff",
     "description": "Compare two files; see also cmp",
     "glyph": "🔍",
-    "isDone": true,
-    "missing": "`-b`, `-c`, `-C`, `-e` and `-f`; the output is the default format or `-u`"
+    "isDone": true
   },
   {
     "name": "dircolors",
-    "description": "Prints colors for ls",
+    "description": "Sets up the colors of ls",
     "glyph": "🎨",
-    "isDone": true,
-    "missing": "always prints the same short list: no options, and no database file is read"
+    "isDone": true
   },
   {
     "name": "dirname",
@@ -256,8 +249,7 @@
     "name": "fmt",
     "description": "Simple optimal text formatter",
     "glyph": "📐",
-    "isDone": true,
-    "missing": "all options but `-w`"
+    "isDone": true
   },
   {
     "name": "fold",
@@ -303,10 +295,9 @@
   },
   {
     "name": "hash",
-    "description": "Prints the 64-bit FNV-1a hash of standard input",
+    "description": "Remembers where programs are",
     "glyph": "🔐",
-    "isDone": true,
-    "missing": "not the shell builtin of that name, which cannot be a program"
+    "isDone": true
   },
   {
     "name": "head",
@@ -324,8 +315,7 @@
     "name": "iconv",
     "description": "Codeset conversion",
     "glyph": "🔄",
-    "isDone": true,
-    "missing": "`-l`, and encodings other than ASCII, ISO-8859-1 and the UTF family"
+    "isDone": true
   },
   {
     "name": "id",
@@ -367,15 +357,13 @@
     "name": "locale",
     "description": "Get locale-specific information",
     "glyph": "🌍",
-    "isDone": true,
-    "missing": "`-a`, `-m`, `-c`, `-k` and names as operands"
+    "isDone": true
   },
   {
     "name": "localedef",
-    "description": "Copies a locale definition",
+    "description": "Compiles locales in the format of glibc",
     "glyph": "🌐",
-    "isDone": true,
-    "missing": "copies its input: no locale is compiled"
+    "isDone": true
   },
   {
     "name": "logger",
@@ -391,10 +379,9 @@
   },
   {
     "name": "lp",
-    "description": "Sends files to a printer device",
+    "description": "Sends files to a printer",
     "glyph": "🖨️",
-    "isDone": true,
-    "missing": "all options; writes to a printer device instead of a print queue"
+    "isDone": true
   },
   {
     "name": "ls",
@@ -406,15 +393,13 @@
     "name": "m4",
     "description": "Macro processor",
     "glyph": "🔁",
-    "isDone": true,
-    "missing": "`-s`, and the GNU builtins `format`, `patsubst`, `regexp` and some others, so it does not run Autoconf"
+    "isDone": true
   },
   {
     "name": "mailx",
-    "description": "Sends mail to a local mailbox",
+    "description": "Sends and reads mail",
     "glyph": "📧",
-    "isDone": true,
-    "missing": "can only send, and only to a local mailbox: no reading of mail"
+    "isDone": true
   },
   {
     "name": "man",
@@ -478,10 +463,9 @@
   },
   {
     "name": "ngettext",
-    "description": "Chooses between singular and plural text",
+    "description": "Translates a text that depends on a number",
     "glyph": "🗯️",
-    "isDone": true,
-    "missing": "message catalogs are not consulted"
+    "isDone": true
   },
   {
     "name": "nice",
@@ -493,8 +477,7 @@
     "name": "nl",
     "description": "Numbers lines of files",
     "glyph": "🔢",
-    "isDone": true,
-    "missing": "groups and back references in expressions"
+    "isDone": true
   },
   {
     "name": "nohup",
@@ -512,15 +495,13 @@
     "name": "numfmt",
     "description": "Reformat numbers",
     "glyph": "🔣",
-    "isDone": true,
-    "missing": "`--field`, `--delimiter`, `--format`, `--suffix` and some others"
+    "isDone": true
   },
   {
     "name": "od",
     "description": "Dumps files in octal and other formats",
     "glyph": "👁️",
-    "isDone": true,
-    "missing": "floating point types (`-t f`)"
+    "isDone": true
   },
   {
     "name": "paste",
@@ -532,8 +513,7 @@
     "name": "patch",
     "description": "Apply changes to files",
     "glyph": "🩹",
-    "isDone": true,
-    "missing": "diffs other than unified ones, and `-R`, `-b`, `-c`, `-d`, `-D`, `-e`, `-N`, `-o` and `-r`"
+    "isDone": true
   },
   {
     "name": "pathchk",
@@ -545,8 +525,7 @@
     "name": "pax",
     "description": "Portable archive interchange",
     "glyph": "📦",
-    "isDone": true,
-    "missing": "`-a`, `-i`, `-o`, `-s`, `-t`, `-X`, the cpio format and sparse files"
+    "isDone": true
   },
   {
     "name": "pinky",
@@ -558,8 +537,7 @@
     "name": "pr",
     "description": "Paginate or columnate files for printing",
     "glyph": "📄",
-    "isDone": true,
-    "missing": "several columns, merging, line numbers and all options but `-h`, `-l`, `-t` and `-w`"
+    "isDone": true
   },
   {
     "name": "printenv",
@@ -583,8 +561,7 @@
     "name": "ptx",
     "description": "Produces a permuted index of file contents",
     "glyph": "📇",
-    "isDone": true,
-    "missing": "all options"
+    "isDone": true
   },
   {
     "name": "pwd",
@@ -704,8 +681,7 @@
     "name": "stat",
     "description": "Returns data about an inode",
     "glyph": "📊",
-    "isDone": true,
-    "missing": "`-f` and `-t`"
+    "isDone": true
   },
   {
     "name": "stdbuf",
@@ -721,10 +697,9 @@
   },
   {
     "name": "stty",
-    "description": "Prints the size of the terminal",
+    "description": "Shows or changes the settings of a terminal",
     "glyph": "⌨️",
-    "isDone": true,
-    "missing": "everything but `stty size`"
+    "isDone": true
   },
   {
     "name": "sum",
@@ -788,10 +763,9 @@
   },
   {
     "name": "tput",
-    "description": "Prints the size of the terminal, from terminfo if need be",
+    "description": "Shows or uses the capabilities of a terminal",
     "glyph": "🎮",
-    "isDone": true,
-    "missing": "capabilities other than `cols` and `lines`"
+    "isDone": true
   },
   {
     "name": "tr",
@@ -897,10 +871,9 @@
   },
   {
     "name": "who",
-    "description": "Prints a list of all users currently logged in",
+    "description": "Shows who is logged in",
     "glyph": "👨‍👨‍👧‍👧",
-    "isDone": true,
-    "missing": "all options but `-H` and `-q`"
+    "isDone": true
   },
   {
     "name": "whoami",
@@ -918,8 +891,7 @@
     "name": "xargs",
     "description": "Construct argument lists and invoke utility",
     "glyph": "🔨",
-    "isDone": true,
-    "missing": "`-I`, `-L` and `-p`"
+    "isDone": true
   },
   {
     "name": "yes",
