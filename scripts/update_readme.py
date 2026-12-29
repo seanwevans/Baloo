@@ -2,7 +2,7 @@
 """Update README.md progress and catalog from Baloo.json.
 
 An entry can have a "missing" text, which says what the program lacks. It is
-then shown as partial, and listed after the catalog.
+then shown as limited, and listed after the catalog.
 """
 import json
 import re
@@ -10,9 +10,11 @@ from pathlib import Path
 
 
 def status_of(entry: dict[str, object]) -> str:
-    if not entry["isDone"]:
-        return "⛔️ Pending"
-    return "🟡 Partial" if entry.get("missing") else "✅ Done"
+    if entry["status"] == "pending":
+        return "Pending"
+    if entry["status"] != "implemented":
+        raise ValueError(f"Unknown status for {entry['name']}")
+    return "Limited" if entry.get("missing") else "Implemented"
 
 
 def catalog_entry_line(entry: dict[str, object], src_dir: Path) -> str:
@@ -35,17 +37,9 @@ def catalog_entry_line(entry: dict[str, object], src_dir: Path) -> str:
 def missing_section(data: list[dict[str, object]]) -> list[str]:
     missing = [f"- `{entry['name']}`: {entry['missing']}" for entry in data if entry.get("missing")]
     if not missing:
-        return [
-            "Done does not mean that every option of the GNU program is there: the comment at the",
-            "top of each source file says what is.",
-            "",
-        ]
+        return []
     return [
-        "### What is missing",
-        "",
-        "These programs are partial: something is missing that POSIX asks for or, for",
-        "programs that are not in POSIX, that GNU has. The others can still lack less common",
-        "options. The comment at the top of each source file says what is there.",
+        "### Known limitations",
         "",
         *missing,
         "",
@@ -60,12 +54,14 @@ def main() -> None:
 
     data = json.loads(json_path.read_text())
     total = len(data)
-    done = sum(1 for entry in data if entry.get("isDone") and not entry.get("missing"))
-    partial = sum(1 for entry in data if entry.get("isDone") and entry.get("missing"))
+    implemented = sum(entry["status"] == "implemented" for entry in data)
+    names = [entry["name"] for entry in data if entry["status"] == "implemented"]
+    if len(set(names)) != implemented or set(names) != {p.stem for p in src_dir.glob("*.asm")}:
+        raise ValueError("Implemented catalog entries must match src/*.asm")
 
     progress_badge = (
         "![Progress](https://img.shields.io/badge/progress-"
-        f"{done}%20done%2C%20{partial}%20partial%20of%20{total}-brightgreen)"
+        f"{implemented}%20of%20{total}%20implemented-blue)"
     )
 
     lines = readme_path.read_text().splitlines()
