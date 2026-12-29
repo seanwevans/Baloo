@@ -28,6 +28,9 @@ jobs:
     - name: Compile      
       run: make
 
+    - name: Compare output and exit status with GNU utilities
+      run: python3 tests/compare.py
+
     - name: Verify README catalog links
       run: make check-readme-links
 

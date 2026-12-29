@@ -42,7 +42,8 @@ skip_reason() {
     esac
 }
 
-TEST_ENV="/tmp/baloo_compliance_env"
+TEST_ENV="$(mktemp -d)"
+TOYBOX_REV=887dc6590e76e48f0f0d114730883ca2a3631cde
 FARM_DIR="$TEST_ENV/symlink_farm"
 SUMMARY_FILE="$TEST_ENV/summary_report.txt"
 TEST_OUT="$TEST_ENV/last_test.out"
@@ -55,12 +56,11 @@ export PATH="$FARM_DIR:$PATH"
 mkdir -p "$TEST_ENV/src"
 cd "$TEST_ENV/src"
 
-if [ ! -d "toybox" ]; then
-    echo "[*] Cloning Toybox..."
-    git clone --depth 1 https://github.com/landley/toybox.git
-fi
-
+git init -q toybox
 cd "$TEST_ENV/src/toybox"
+git fetch --depth 1 https://github.com/landley/toybox.git "$TOYBOX_REV"
+git checkout -q --detach FETCH_HEAD
+echo "Toybox revision $(git rev-parse HEAD), results in $TEST_ENV"
 TOTAL_PASS=0
 TOTAL_FAIL=0
 TOTAL_SKIP=0
