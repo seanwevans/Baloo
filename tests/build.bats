@@ -13,6 +13,9 @@ load common
   [ -x bin/true ] && [ -x bin/false ] && [ -x bin/yes ]
   run make -q bin/true
   assert_success
+  touch -d "1 hour" include/regex.inc
+  run make -q bin/true
+  assert_success
   touch -d "1 hour" include/sysdefs.inc
   run make -q bin/true
   assert_failure

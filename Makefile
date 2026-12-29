@@ -1,7 +1,7 @@
 # Baloo makefile
 
 SRC := $(wildcard src/*.asm)
-INC := $(wildcard include/*.inc)
+INC := $(wildcard include/*.inc src/*/*.inc)
 OBJ := $(patsubst src/%.asm,build/%.o,$(SRC))
 BIN := $(patsubst src/%.asm,bin/%,$(SRC))
 
@@ -23,8 +23,10 @@ all: $(BIN)
 build bin:
 	mkdir -p $@
 
-build/%.o: src/%.asm $(INC) | build
-	nasm -f elf64 $< -o $@
+build/%.o: src/%.asm Makefile | build
+	nasm -MD build/$*.d -MP -f elf64 $< -o $@
+
+-include $(OBJ:.o=.d)
 
 build/dircolors.o: include/dircolors.db
 
@@ -60,4 +62,4 @@ check-readme-links:
 	python3 scripts/check_readme_links.py
 
 clean:
-	rm -f build/*.o bin/*
+	rm -f build/*.o build/*.d bin/*
