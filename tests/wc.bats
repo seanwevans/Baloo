@@ -20,3 +20,15 @@ load common
   run bash -c '"$0" "$@" | tail -n 1 | tr -s " "' "$BIN/wc" "${a[@]}"
   assert_output " 700 1400 2800 total"
 }
+
+@test "wc — byte counts respect inherited offsets and consume stdin" {
+  truncate -s 1048576 "$TMP/f"
+  run bash -c 'head -c 17 >/dev/null; "$1" -c; "$1" -c' _ "$BIN/wc" <"$TMP/f"
+  assert_success
+  assert_output $'1048559\n0'
+  run bash -c 'head -c 131073 /dev/zero | "$1" -c' _ "$BIN/wc"
+  assert_success
+  assert_output 131073
+  run "$BIN/wc" -c "$TMP"
+  assert_failure 1
+}

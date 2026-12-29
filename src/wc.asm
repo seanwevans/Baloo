@@ -14,6 +14,7 @@
     %include "include/util.inc"
     %include "include/permute.inc"
 
+    %define SYS_FSTAT 5
     %define BUFCAP 65536                ;input is processed one chunk at a time
     %define FL_l 1
     %define FL_w 2
@@ -22,6 +23,7 @@
     %define FL_L 16
 
 section .bss
+    statbuf     resb 144
     inbuf       resb BUFCAP
     lengths     resq 5
     totals      resq 5
@@ -208,6 +210,50 @@ do_wc_and_print:
     mov     qword [dw_line], 0
     mov     qword [dw_word], 0
     mov     qword [dw_space], 0
+
+    cmp     qword [optflags], FL_c
+    jne     .loop
+
+; Only skip data in large regular files. Small and zero sizes can be
+; synthetic (sysfs, procfs). Leave the last block for the normal reader.
+    mov     eax, SYS_FSTAT
+    mov     rdi, [dw_fd]
+    mov     rsi, statbuf
+    syscall
+    test    rax, rax
+    js      .blocks
+    mov     eax, [statbuf + 24]
+    and     eax, 0xf000
+    cmp     eax, 0x8000
+    jne     .blocks
+    mov     r8, [statbuf + 48]
+    sub     r8, BUFCAP
+    jle     .blocks
+    mov     eax, SYS_LSEEK
+    xor     esi, esi
+    mov     edx, 1                      ;SEEK_CUR
+    syscall
+    test    rax, rax
+    js      .blocks
+    cmp     rax, r8
+    jae     .blocks
+    mov     r9, rax
+    mov     eax, SYS_LSEEK
+    mov     rsi, r8
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .blocks
+    sub     rax, r9
+    mov     [lengths + 24], rax
+.blocks:
+    call    wc_refill
+    mov     rax, [dw_len]
+    add     [lengths + 24], rax
+    mov     [dw_pos], rax
+    cmp     qword [dw_eof], 0
+    je      .blocks
+    jmp     .accum
 
 .loop:
     mov     rax, [dw_pos]
